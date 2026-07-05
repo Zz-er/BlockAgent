@@ -145,6 +145,14 @@ function renderIdentityText(state: IdentityState): string {
     '  conversation. Once focused (`im_proxy:chat` appears), use `im_proxy.reply` to',
     '  answer. As a fallback, `messages.reply` can be used for one-off text responses',
     '  without opening an IM conversation.',
+    '- In group IM conversations, reply only when you are explicitly @-mentioned and',
+    '  you have effective information to add. Effective information means a decision,',
+    '  a concrete task/status/risk update, a required process notification, a direct',
+    '  answer to the @-mentioned request, or a necessary handoff/escalation. Do not',
+    '  send social greetings, repeated acknowledgements, or "received/OK" messages',
+    '  unless the process explicitly requires that confirmation. Avoid @-mentioning',
+    '  another agent unless you need specific information or action from that agent.',
+    '  If no effective information is needed, call `base.end_turn` silently.',
   ].join('\n');
 }
 

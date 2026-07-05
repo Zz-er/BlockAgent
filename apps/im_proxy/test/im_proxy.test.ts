@@ -507,7 +507,14 @@ describe('push → coalesce → ingest → wake', () => {
     client.pushFrame({
       type: 'message',
       conv: 'g_late',
-      msg: wireMsg({ id: 'late_1', conv: 'g_late', from: 'operator', seq: 1, body: 'hello late group' }),
+      msg: wireMsg({
+        id: 'late_1',
+        conv: 'g_late',
+        from: 'operator',
+        seq: 1,
+        body: '@agent_me hello late group',
+        mentions: ['agent_me'],
+      }),
     });
 
     await vi.advanceTimersByTimeAsync(250);
@@ -516,7 +523,7 @@ describe('push → coalesce → ingest → wake', () => {
     expect(conv).toBeDefined();
     expect(conv?.kind).toBe('group');
     expect(conv?.members.map((m) => m.principal_id)).toEqual(['operator', 'agent_me', 'bob']);
-    expect(conv?.recent.map((m) => m.body)).toEqual(['hello late group']);
+    expect(conv?.recent.map((m) => m.body)).toEqual(['@agent_me hello late group']);
     expect(ctx.state.focus).toBe('g_late');
     expect(ctx.wakes).toHaveLength(1);
   });
@@ -539,6 +546,73 @@ describe('push → coalesce → ingest → wake', () => {
     const conv = ctx.state.conversations.find((c) => c.id === 'c1');
     expect(conv?.recent).toEqual([]);
     expect(ctx.wakes).toHaveLength(0);
+  });
+
+  it('folds unmentioned group messages without waking the agent', async () => {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'g1', kind: 'group', members: ['agent_me', 'operator', 'agent_other'] }];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({
+      type: 'message',
+      conv: 'g1',
+      msg: wireMsg({ id: 'g1_1', conv: 'g1', from: 'operator', seq: 1, body: 'general update' }),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    const conv = ctx.state.conversations.find((c) => c.id === 'g1');
+    expect(conv?.recent.map((m) => m.body)).toEqual(['general update']);
+    expect(ctx.wakes).toHaveLength(0);
+  });
+
+  it('wakes for group messages that explicitly mention this agent', async () => {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'g1', kind: 'group', members: ['agent_me', 'operator', 'agent_other'] }];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({
+      type: 'message',
+      conv: 'g1',
+      msg: wireMsg({
+        id: 'g1_1',
+        conv: 'g1',
+        from: 'operator',
+        seq: 1,
+        body: '@agent_me please check the risk',
+        mentions: ['agent_me'],
+      }),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    const conv = ctx.state.conversations.find((c) => c.id === 'g1');
+    expect(conv?.recent[0]?.mentioned_me).toBe(true);
+    expect(ctx.wakes).toHaveLength(1);
+  });
+
+  it('treats @all-style mentions as mentioning this agent', async () => {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'g1', kind: 'group', members: ['agent_me', 'operator', 'agent_other'] }];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({
+      type: 'message',
+      conv: 'g1',
+      msg: wireMsg({ id: 'g1_all', conv: 'g1', from: 'operator', seq: 1, body: '@所有人 sync', mentions: ['所有人'] }),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    const conv = ctx.state.conversations.find((c) => c.id === 'g1');
+    expect(conv?.recent[0]?.mentioned_me).toBe(true);
+    expect(ctx.wakes).toHaveLength(1);
   });
 });
 

@@ -412,7 +412,7 @@ function stateOf(app_ctx: AppContext | undefined): ImProxyState | null {
  */
 function projectMessage(msg: WireMessage, selfId: string | undefined): ImMessage {
   const mentionedMe =
-    selfId !== undefined && Array.isArray(msg.mentions) && msg.mentions.includes(selfId);
+    selfId !== undefined && Array.isArray(msg.mentions) && messageMentionsPrincipal(msg.mentions, selfId);
   const out: ImMessage = {
     id: msg.id,
     from_label: labelFor(msg.from),
@@ -421,6 +421,15 @@ function projectMessage(msg: WireMessage, selfId: string | undefined): ImMessage
   };
   if (mentionedMe) out.mentioned_me = true;
   return out;
+}
+
+function isAllMention(value: string): boolean {
+  const normalized = value.trim().replace(/^@/, '').toLowerCase();
+  return normalized === 'all' || normalized === 'everyone' || normalized === 'here' || normalized === '所有人';
+}
+
+function messageMentionsPrincipal(mentions: string[], principalId: string): boolean {
+  return mentions.includes(principalId) || mentions.some(isAllMention);
 }
 
 /**
@@ -1593,13 +1602,14 @@ export class ImProxyApp {
     mentions: string[] | undefined,
   ): Promise<CommandResult> {
     const clientMsgId = this.nextClientMsgId();
+    const resolvedMentions = this.resolveMentions(ctx.state, conv, mentions);
     let res: { id: string; seq: number; ts: number };
     try {
       res = await this.client.send({
         conv,
         body,
         client_msg_id: clientMsgId,
-        ...(mentions ? { mentions } : {}),
+        ...(resolvedMentions ? { mentions: resolvedMentions } : {}),
       });
     } catch (err) {
       return { ok: false, error: `im.send failed: ${(err as Error).message}` };
@@ -1612,7 +1622,7 @@ export class ImProxyApp {
       body,
       ts: res.ts,
       seq: res.seq,
-      ...(mentions ? { mentions } : {}),
+      ...(resolvedMentions ? { mentions: resolvedMentions } : {}),
     };
     const before = ctx.state;
     ctx.set_state((s) => this.foldMessages(s, [{ conv, msg: sent }]));
@@ -1620,6 +1630,27 @@ export class ImProxyApp {
     // the agent's OWN sent message is never re-surfaced as inbound after a restart.
     this.persistCursorDeltas(before, ctx.state);
     return { ok: true, data: { id: res.id, seq: res.seq, client_msg_id: clientMsgId } };
+  }
+
+  private resolveMentions(
+    state: ImProxyState,
+    conv: string,
+    mentions: string[] | undefined,
+  ): string[] | undefined {
+    if (mentions === undefined || mentions.length === 0) return undefined;
+    const conversation = state.conversations.find((c) => c.id === conv);
+    const selfId = state.account?.principal_id;
+    const out = new Set<string>();
+    for (const mention of mentions) {
+      if (isAllMention(mention)) {
+        for (const member of conversation?.members ?? []) {
+          if (member.principal_id !== selfId) out.add(member.principal_id);
+        }
+      } else {
+        out.add(mention);
+      }
+    }
+    return out.size > 0 ? Array.from(out) : undefined;
   }
 
   /** A deterministic, per-instance client_msg_id (idempotency key for im.send). */
@@ -1726,6 +1757,16 @@ export class ImProxyApp {
     });
   }
 
+  private shouldWakeForBatch(ctx: AppContext<ImProxyState>, batch: { conv: string; msg: WireMessage }[]): boolean {
+    const selfId = ctx.state.account?.principal_id;
+    for (const { conv, msg } of batch) {
+      const conversation = ctx.state.conversations.find((c) => c.id === conv);
+      if (conversation?.kind !== 'group') return true;
+      if (selfId !== undefined && Array.isArray(msg.mentions) && messageMentionsPrincipal(msg.mentions, selfId)) return true;
+    }
+    return false;
+  }
+
   /**
    * flush — drain the pending buffer: one `im.ingest` (host-stamps `invoker:'app'` — the
    * agent structurally cannot reach this front door) + one `ctx.wake` so the agent
@@ -1738,8 +1779,10 @@ export class ImProxyApp {
     const batch = this.pending;
     this.pending = [];
     await this.discoverPendingConversations(ctx, batch);
+    const shouldWake = this.shouldWakeForBatch(ctx, batch);
     // (1) ingest via invoke_command → host stamps invoker:'app' (the anti-jailbreak seam).
     await ctx.invoke_command(`${APP_ID}.ingest`, { messages: batch });
+    if (!shouldWake) return;
     // (2) one wake for the whole coalesced burst. A @-mention could raise priority, but it
     // still rides the single coalesced wake (does not break the wake-storm guard).
     const ref = batch[batch.length - 1]?.msg.id;
