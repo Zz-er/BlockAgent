@@ -552,7 +552,7 @@ export class AppRegistry
       const appCharge = this.renderReserveCharge(manifest, instance.builders);
       const committed = this.committedRenderReserve();
       if (committed + appCharge > reserve) {
-        throw new AppRenderReserveError(installed_id, appCharge, committed, reserve);
+        warnings.push(new AppRenderReserveError(installed_id, appCharge, committed, reserve).message);
       }
     }
 

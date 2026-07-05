@@ -446,6 +446,27 @@ function foldIntoConv(
   };
 }
 
+function syntheticConversationForMessage(
+  conv: string,
+  msg: WireMessage,
+  state: ImProxyState,
+): ImConversation {
+  const selfId = state.account?.principal_id;
+  const memberIds = Array.from(new Set([...(selfId !== undefined ? [selfId] : []), msg.from]));
+  return {
+    id: conv,
+    kind: memberIds.length <= 2 ? 'dm' : 'group',
+    members: memberIds.map((principal_id) => ({
+      principal_id,
+      kind: principal_id === selfId ? 'agent' : 'human',
+      display: displayName(principal_id, state.directory),
+    })),
+    recent: [],
+    unread: 0,
+    consumed_seq: 0,
+  };
+}
+
 /**
  * Resolve a principal_id to a display name via the consumed `org_directory` (its `members`),
  * preferring `display`, then `name`; falling back to the SANITIZED label when the directory
@@ -756,7 +777,7 @@ function ingestCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
       );
       if (batch.length === 0) return { ok: true, data: { ingested: 0 } };
       const before = ctx.state;
-      ctx.set_state((s) => app.foldMessages(s, batch));
+      ctx.set_state((s) => app.foldMessages(s, batch, { focusLatestInbound: true }));
       // D2d: persist the per-conv cursor for every conv this batch advanced, so a restart
       // resumes past the just-ingested (already-handled) messages — no duplicate reply.
       app.persistCursorDeltas(before, ctx.state);
@@ -1603,7 +1624,11 @@ export class ImProxyApp {
    * dropped (the service is the truth source; an unseen conv arrives via a re-bootstrap).
    * Shared by im.send (optimistic), im.ingest (inbound), and bootstrap backfill.
    */
-  foldMessages(state: ImProxyState, batch: { conv: string; msg: WireMessage }[]): ImProxyState {
+  foldMessages(
+    state: ImProxyState,
+    batch: { conv: string; msg: WireMessage }[],
+    opts: { focusLatestInbound?: boolean } = {},
+  ): ImProxyState {
     const selfId = state.account?.principal_id;
     const window = state.config.window;
     // Group projected messages by conv.
@@ -1613,11 +1638,24 @@ export class ImProxyApp {
       list.push(projectMessage(msg, selfId));
       byConv.set(conv, list);
     }
-    const conversations = state.conversations.map((c) => {
+    const known = new Set(state.conversations.map((c) => c.id));
+    const discovered: ImConversation[] = [];
+    for (const { conv, msg } of batch) {
+      if (!known.has(conv)) {
+        known.add(conv);
+        discovered.push(syntheticConversationForMessage(conv, msg, state));
+      }
+    }
+    const allConversations = [...state.conversations, ...discovered];
+    const conversations = allConversations.map((c) => {
       const incoming = byConv.get(c.id);
       return incoming === undefined ? c : foldIntoConv(c, incoming, window);
     });
-    return { ...state, conversations };
+    const latestInbound = opts.focusLatestInbound
+      ? [...batch].reverse().find(({ msg }) => msg.from !== selfId)?.conv
+      : undefined;
+    const focus = latestInbound ?? discovered[0]?.id ?? state.focus;
+    return { ...state, conversations, ...(focus !== undefined ? { focus } : {}) };
   }
 
   /**

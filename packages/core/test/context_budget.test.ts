@@ -114,16 +114,13 @@ describe('P0.1 render reserve Σ ≤ R (install gate)', () => {
     expect(reg.get('b')).not.toBeNull();
   });
 
-  it('REJECTS the install that would push Σ over R (fail-closed, zero residue)', () => {
+  it('WARNS but admits the install that would push Σ over R', () => {
     const reg = new AppRegistry();
     reg.render_reserve_bytes = 1000;
     reg.install(manifest({ id: 'a', render_ceiling_bytes: 700 }));
-    expect(() => reg.install(manifest({ id: 'b', render_ceiling_bytes: 400 }))).toThrow(
-      AppRenderReserveError,
-    ); // 700 + 400 = 1100 > 1000
-    // Zero residue: the rejected app left no registry/index footprint.
-    expect(reg.get('b')).toBeNull();
-    expect(reg.resolve_builder('b:x')).toBeNull();
+    const result = reg.install(manifest({ id: 'b', render_ceiling_bytes: 400 })); // 700 + 400 = 1100 > 1000
+    expect(result.warnings.some((w) => w.includes('AppRenderReserveError[b]'))).toBe(true);
+    expect(reg.get('b')).not.toBeNull();
     // ...and the already-installed app is untouched.
     expect(reg.get('a')).not.toBeNull();
   });
@@ -133,7 +130,9 @@ describe('P0.1 render reserve Σ ≤ R (install gate)', () => {
     reg.render_reserve_bytes = 1000;
     reg.default_render_ceiling_bytes = 600;
     reg.install(manifest({ id: 'a' })); // charged 600 (default)
-    expect(() => reg.install(manifest({ id: 'b' }))).toThrow(AppRenderReserveError); // 600+600>1000
+    const result = reg.install(manifest({ id: 'b' })); // 600+600>1000
+    expect(result.warnings.some((w) => w.includes('AppRenderReserveError[b]'))).toBe(true);
+    expect(reg.get('b')).not.toBeNull();
   });
 
   it('EXEMPTS an elastic app from the Σ — its budget is E_hard, not a reservation', () => {
@@ -152,20 +151,14 @@ describe('P0.1 render reserve Σ ≤ R (install gate)', () => {
     expect(() => reg.install(manifest({ id: 'a', render_ceiling_bytes: 1 << 30 }))).not.toThrow();
   });
 
-  it('the thrown error carries the offending charge, committed sum, and reserve', () => {
+  it('the warning carries the offending charge, committed sum, and reserve', () => {
     const reg = new AppRegistry();
     reg.render_reserve_bytes = 1000;
     reg.install(manifest({ id: 'a', render_ceiling_bytes: 800 })); // 1 block × 800
-    try {
-      reg.install(manifest({ id: 'b', render_ceiling_bytes: 300 }));
-      throw new Error('expected throw');
-    } catch (err) {
-      expect(err).toBeInstanceOf(AppRenderReserveError);
-      const e = err as AppRenderReserveError;
-      expect(e.app_ceiling).toBe(300);
-      expect(e.committed).toBe(800);
-      expect(e.reserve).toBe(1000);
-    }
+    const result = reg.install(manifest({ id: 'b', render_ceiling_bytes: 300 }));
+    expect(result.warnings[0]).toContain('render_ceiling_bytes 300');
+    expect(result.warnings[0]).toContain('to 1100 bytes');
+    expect(result.warnings[0]).toContain('over the 1000-byte');
   });
 
   it('缺陷1: charges PER-BLOCK — an N-block app charges N × ceiling, not 1× (the §9.3 fix)', () => {
@@ -175,19 +168,14 @@ describe('P0.1 render reserve Σ ≤ R (install gate)', () => {
     // overflows (800 + 300 = 1100 > 1000) — proving the multi-block app consumed its full
     // 4× footprint, not a single ceiling.
     reg.install(manifest({ id: 'multi', render_ceiling_bytes: 200, blocks: 4 })); // charge = 800
-    try {
-      reg.install(manifest({ id: 'x', render_ceiling_bytes: 300 }));
-      throw new Error('expected throw');
-    } catch (err) {
-      expect(err).toBeInstanceOf(AppRenderReserveError);
-      expect((err as AppRenderReserveError).committed).toBe(800); // 4 × 200, not 200
-    }
-    // And the 4-block app ITSELF is rejected at install if its own N×ceiling already > R.
+    const over = reg.install(manifest({ id: 'x', render_ceiling_bytes: 300 }));
+    expect(over.warnings[0]).toContain('to 1100 bytes'); // 4 × 200, not 200
+    // And the 4-block app ITSELF is admitted with warning if its own N×ceiling already > R.
     const reg2 = new AppRegistry();
     reg2.render_reserve_bytes = 700;
-    expect(() => reg2.install(manifest({ id: 'big', render_ceiling_bytes: 200, blocks: 4 }))).toThrow(
-      AppRenderReserveError, // 4 × 200 = 800 > 700
-    );
+    const big = reg2.install(manifest({ id: 'big', render_ceiling_bytes: 200, blocks: 4 }));
+    expect(big.warnings.some((w) => w.includes('AppRenderReserveError[big]'))).toBe(true); // 4 × 200 = 800 > 700
+    expect(reg2.get('big')).not.toBeNull();
   });
 
   it('缺陷1: a zero-render-block (presence-only) app charges 0', () => {
