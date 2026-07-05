@@ -349,6 +349,38 @@ describe('B1 bookkeeping projection (state → builder, no tree writes)', () => 
     expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
+  it('converts raw text from an im_proxy wake into im_proxy.reply', async () => {
+    const provider = new MockProvider([{ text: '收到，我来处理。' }]);
+    const tree = makeEmptyTree();
+    const registry = new TestCommandRegistry();
+    const replies: unknown[] = [];
+    registry.register(
+      'im_proxy.reply',
+      {
+        name: 'reply',
+        description: 'reply to focused IM conversation',
+        args_schema: { type: 'object', properties: { body: { type: 'string' } } },
+        capabilities: [],
+        invoke: async () => ({ ok: false, error: 'fixture command is routed by TestCommandRegistry' }),
+      },
+      async (args) => {
+        replies.push(args);
+        return { ok: true, end_turn: true };
+      },
+    );
+    const policy = new PolicyEngine({ capability_resolver: registry.capabilityResolver() });
+    const ops = new TestOperations(tree, policy, registry);
+    const builders = new TestBuilderRegistry();
+    const renderer = new TestRenderer(builders);
+    const runtime = new AgentRuntime({ operations: ops, renderer, provider, registry: builders });
+
+    await runtime.on_wake({ kind: 'app_event', source: 'im_proxy', reason: 'im_message_arrived', ref: 'm1' });
+
+    expect(replies).toEqual([{ body: '收到，我来处理。' }]);
+    const text = await seedAndRenderText(ops, runtime, builders, renderer);
+    expect(text).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+  });
+
   it('a clean turn projects nothing — the feedback builder returns null', async () => {
     // No violation, no command: pending_feedback stays null → builder build()→null.
     const provider = new MockProvider([{}]);

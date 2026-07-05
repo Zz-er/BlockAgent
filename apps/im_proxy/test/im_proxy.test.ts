@@ -490,6 +490,56 @@ describe('push → coalesce → ingest → wake', () => {
     expect(c2.recent.map((m) => m.body)).toEqual(['b']);
     expect(c1.consumed_seq).toBe(2);
   });
+
+  it('discovers a conversation created after bootstrap before folding its message', async () => {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'c1', kind: 'dm', members: ['agent_me', 'alice'] }];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    expect(ctx.state.conversations.map((c) => c.id)).toEqual(['c1']);
+
+    client.conversations = [
+      { id: 'c1', kind: 'dm', members: ['agent_me', 'alice'] },
+      { id: 'g_late', kind: 'group', title: 'late group', members: ['operator', 'agent_me', 'bob'] },
+    ];
+    client.pushFrame({
+      type: 'message',
+      conv: 'g_late',
+      msg: wireMsg({ id: 'late_1', conv: 'g_late', from: 'operator', seq: 1, body: 'hello late group' }),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    const conv = ctx.state.conversations.find((c) => c.id === 'g_late');
+    expect(conv).toBeDefined();
+    expect(conv?.kind).toBe('group');
+    expect(conv?.members.map((m) => m.principal_id)).toEqual(['operator', 'agent_me', 'bob']);
+    expect(conv?.recent.map((m) => m.body)).toEqual(['hello late group']);
+    expect(ctx.state.focus).toBe('g_late');
+    expect(ctx.wakes).toHaveLength(1);
+  });
+
+  it('ignores messages sent by self so replies do not wake the agent again', async () => {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'c1', kind: 'dm', members: ['agent_me', 'operator'] }];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({
+      type: 'message',
+      conv: 'c1',
+      msg: wireMsg({ id: 'self_1', conv: 'c1', from: 'agent_me', seq: 1, body: 'my own reply' }),
+    });
+
+    await vi.advanceTimersByTimeAsync(250);
+
+    const conv = ctx.state.conversations.find((c) => c.id === 'c1');
+    expect(conv?.recent).toEqual([]);
+    expect(ctx.wakes).toHaveLength(0);
+  });
 });
 
 // ============================================================================
@@ -597,6 +647,8 @@ describe('im.reply (send to the focused conversation)', () => {
     );
     const res = await cmd.invoke({ body: 'an answer' }, ctx, { invoker: 'agent' });
     expect(res.ok).toBe(true);
+    expect(res.end_turn).toBe(true);
+    expect(res.end_turn_kind).toBe('reply');
     // It went to the focused conversation (the one the agent is reading), no conv arg needed.
     expect(client.sendCalls).toHaveLength(1);
     expect(client.sendCalls[0]!.conv).toBe('c1');

@@ -45,6 +45,8 @@ export interface WireConversation {
   kind: ConvKind;
   /** group may carry a title; dm leaves it undefined. */
   title?: string;
+  /** group may carry a description; dm leaves it undefined. */
+  description?: string;
   /** group owner principal_id (membership-edit authority); undefined for dm. */
   owner_id?: string;
   /** principal_id[]. */

@@ -67,7 +67,7 @@ import type {
   JsonSchema,
 } from '@block-agent/core/app/types.js';
 import { fenceRecalledContentBounded } from '@block-agent/core/apps/memory_store.js';
-import type { ConvKind, ImPushFrame, WireMessage } from './wire.js';
+import type { ConvKind, ImPushFrame, WireConversation, WireMessage } from './wire.js';
 import { ImClient, type ImClientApi } from './im_client.js';
 
 // ============================================================================
@@ -224,6 +224,8 @@ export interface ImMessage {
 export interface ImConversation {
   id: string;
   kind: ConvKind;
+  title?: string;
+  owner_id?: string;
   members: ImMember[];
   recent: ImMessage[];
   unread: number;
@@ -341,6 +343,8 @@ const STATE_SCHEMA: JsonSchema = {
         properties: {
           id: { type: 'string' },
           kind: { type: 'string' },
+          title: { type: 'string' },
+          owner_id: { type: 'string' },
           members: { type: 'array' },
           recent: { type: 'array' },
           unread: { type: 'number' },
@@ -467,6 +471,23 @@ function syntheticConversationForMessage(
   };
 }
 
+function conversationFromWire(c: WireConversation, state: ImProxyState, consumedSeq = 0): ImConversation {
+  return {
+    id: c.id,
+    kind: c.kind,
+    ...(c.title !== undefined ? { title: c.title } : {}),
+    ...(c.owner_id !== undefined ? { owner_id: c.owner_id } : {}),
+    members: c.members.map((principal_id) => ({
+      principal_id,
+      kind: principal_id === state.account?.principal_id ? 'agent' : 'human',
+      display: displayName(principal_id, state.directory),
+    })),
+    recent: [],
+    unread: 0,
+    consumed_seq: consumedSeq,
+  };
+}
+
 /**
  * Resolve a principal_id to a display name via the consumed `org_directory` (its `members`),
  * preferring `display`, then `name`; falling back to the SANITIZED label when the directory
@@ -576,13 +597,14 @@ function renderChat(conv: ImConversation, state: ImProxyState): string {
       ? `# Chat — group ${displayName(conv.id, state.directory)} (${conv.members.length})`
       : `# Chat — dm ${conversationPeerName(conv, state)}`;
   const window = conv.recent.slice(-state.config.window);
-  if (window.length === 0) return `${header}\n(no messages)`;
+  const instruction = 'Reply to this IM conversation with the im_proxy.reply tool; do not answer with plain assistant text.';
+  if (window.length === 0) return `${header}\n${instruction}\n(no messages)`;
   const lines = window.map((m) => {
     const who = selfLabel !== null && m.from_label === selfLabel ? '[me]' : `[${m.from_label}]`;
     const mention = m.mentioned_me ? ' @me' : '';
     return `${who}${mention} ${m.body}`;
   });
-  return [header, ...lines].join('\n');
+  return [header, instruction, ...lines].join('\n');
 }
 
 /**
@@ -726,7 +748,8 @@ function replyCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
       const conv = ctx.state.focus;
       if (conv === undefined || conv.length === 0)
         return { ok: false, error: 'reply: no conversation is focused (open one first)' };
-      return app.forwardSend(ctx, conv, body, readMentions(a?.mentions));
+      const result = await app.forwardSend(ctx, conv, body, readMentions(a?.mentions));
+      return result.ok ? { ...result, end_turn: true, end_turn_kind: 'reply' } : result;
     },
   };
 }
@@ -1476,18 +1499,7 @@ export class ImProxyApp {
       const focus = s.focus ?? limited[0]?.id;
       return {
         ...s,
-        conversations: limited.map((c) => ({
-          id: c.id,
-          kind: c.kind,
-          members: c.members.map((pid) => ({
-            principal_id: pid,
-            kind: 'human' as const,
-            display: displayName(pid, s.directory),
-          })),
-          recent: [],
-          unread: 0,
-          consumed_seq: this.restoredCursors.get(c.id) ?? 0,
-        })),
+        conversations: limited.map((c) => conversationFromWire(c, s, this.restoredCursors.get(c.id) ?? 0)),
         ...(focus !== undefined ? { focus } : {}),
       };
     });
@@ -1665,6 +1677,8 @@ export class ImProxyApp {
    */
   onFrame(frame: ImPushFrame): void {
     if (frame.type === 'message') {
+      const selfId = this.ctx?.state.account?.principal_id;
+      if (selfId !== undefined && frame.msg.from === selfId) return;
       this.pending.push({ conv: frame.conv, msg: frame.msg });
       this.scheduleFlush();
     }
@@ -1685,6 +1699,33 @@ export class ImProxyApp {
     }, ms);
   }
 
+  private async discoverPendingConversations(
+    ctx: AppContext<ImProxyState>,
+    batch: { conv: string; msg: WireMessage }[],
+  ): Promise<void> {
+    const known = new Set(ctx.state.conversations.map((c) => c.id));
+    const unknown = new Set(batch.map((item) => item.conv).filter((conv) => !known.has(conv)));
+    if (unknown.size === 0) return;
+
+    const { conversations } = await this.client.listConversations();
+    const discovered = conversations.filter((conv) => unknown.has(conv.id));
+    if (discovered.length === 0) return;
+
+    const cap = ctx.state.config.max_conversations;
+    ctx.set_state((s) => {
+      const present = new Set(s.conversations.map((c) => c.id));
+      const additions = discovered
+        .filter((conv) => !present.has(conv.id))
+        .map((conv) => conversationFromWire(conv, s, this.restoredCursors.get(conv.id) ?? 0));
+      if (additions.length === 0) return s;
+      return {
+        ...s,
+        conversations: [...s.conversations, ...additions].slice(-cap),
+        ...(s.focus === undefined && additions[0] !== undefined ? { focus: additions[0].id } : {}),
+      };
+    });
+  }
+
   /**
    * flush — drain the pending buffer: one `im.ingest` (host-stamps `invoker:'app'` — the
    * agent structurally cannot reach this front door) + one `ctx.wake` so the agent
@@ -1696,6 +1737,7 @@ export class ImProxyApp {
     if (ctx === null || this.pending.length === 0) return;
     const batch = this.pending;
     this.pending = [];
+    await this.discoverPendingConversations(ctx, batch);
     // (1) ingest via invoke_command → host stamps invoker:'app' (the anti-jailbreak seam).
     await ctx.invoke_command(`${APP_ID}.ingest`, { messages: batch });
     // (2) one wake for the whole coalesced burst. A @-mention could raise priority, but it
