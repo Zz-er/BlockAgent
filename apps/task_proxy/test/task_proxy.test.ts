@@ -567,6 +567,39 @@ describe('task_count contract via', () => {
 });
 
 describe('gates', () => {
+  it('detail is readonly and available to agents for one explicit task id', async () => {
+    const manifest = new TaskProxyApp({ client: new FakeTaskClient() }).manifest();
+    const cmd = getCommand(manifest, 'detail');
+    expect(cmd.readonly).toBe(true);
+    expect(cmd.allowed_invokers).toEqual(['agent', 'user', 'app']);
+
+    const task = makeTask({
+      id: 't_detail',
+      title: 'Implement file parser',
+      description: 'Read the attached resource and update the parser.',
+      status: 'in_progress',
+      owner: 'p_self',
+      priority: 2,
+      due: '2026-07-08T10:00:00+08:00',
+      tags: ['parser', 'release'],
+      estimate: 6,
+      spent: 2,
+      left: 4,
+    });
+    const res = await cmd.invoke({ id: 't_detail' }, makeCtx(emptyState({ tasks: [task] })), makeInvoker('agent'));
+    expect(res.ok).toBe(true);
+    expect(res.data).toEqual({ task });
+  });
+
+  it('detail rejects a missing or unknown task id without falling back to list', async () => {
+    const manifest = new TaskProxyApp({ client: new FakeTaskClient() }).manifest();
+    const cmd = getCommand(manifest, 'detail');
+    expect((await cmd.invoke({}, makeCtx(emptyState()), makeInvoker('agent'))).ok).toBe(false);
+    const missing = await cmd.invoke({ id: 'ghost' }, makeCtx(emptyState()), makeInvoker('agent'));
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toContain('task not found');
+  });
+
   it('remove_physical is block:delete_physical + [user,app] (agent denied), local-only', async () => {
     const manifest = new TaskProxyApp({ client: new FakeTaskClient() }).manifest();
     const cmd = getCommand(manifest, 'remove_physical');
@@ -653,7 +686,7 @@ describe('degraded shell (no client configured)', () => {
     // builders still present
     expect(manifest.builders).toHaveLength(2);
     // read-only / app commands present
-    for (const name of ['ingest', 'list', 'count', 'remove_physical', 'set_config']) {
+    for (const name of ['ingest', 'list', 'detail', 'count', 'remove_physical', 'set_config']) {
       expect(hasCommand(manifest, name)).toBe(true);
     }
     // net commands absent

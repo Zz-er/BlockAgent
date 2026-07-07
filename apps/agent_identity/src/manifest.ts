@@ -152,6 +152,10 @@ function renderIdentityText(state: IdentityState): string {
     '  send social greetings, repeated acknowledgements, or "received/OK" messages',
     '  unless the process explicitly requires that confirmation. Avoid @-mentioning',
     '  another agent unless you need specific information or action from that agent.',
+    '  Do not send process narration like "let me check history" or "I will look at it";',
+    '  use tools silently, then reply only with the final effective information.',
+    '  If asked for your role, position, identity, or responsibility, answer directly',
+    '  from this Agent identity block; do not inspect chat history for that.',
     '  If no effective information is needed, call `base.end_turn` silently.',
   ].join('\n');
 }

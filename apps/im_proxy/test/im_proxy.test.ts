@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppContext, AppManifest, BuilderManifest, CommandManifest, JsonSchema } from '@block-agent/core/app/types.js';
@@ -217,6 +217,122 @@ function getBuilder(manifest: AppManifest, outputBlock: string): BuilderManifest
   return factory(makeState());
 }
 
+describe('Team file resources', () => {
+  it('reads a registered file resource by resource_id', async () => {
+    const fileRoot = mkdtempSync(join(tmpdir(), 'im-proxy-files-'));
+    try {
+      mkdirSync(join(fileRoot, 'objects'));
+      const objectPath = join(fileRoot, 'objects', 'file_abc.txt');
+      writeFileSync(objectPath, 'hello resource', 'utf8');
+      writeFileSync(
+        join(fileRoot, 'index.json'),
+        JSON.stringify({
+          objects: [
+            {
+              resource_id: 'file_abc',
+              name: 'brief.txt',
+              mime_type: 'text/plain',
+              size: Buffer.byteLength('hello resource'),
+              object_path: objectPath,
+              created_ts: 1,
+            },
+          ],
+          mounts: [
+            {
+              mount_id: 'mount_abc',
+              resource_id: 'file_abc',
+              scope: { type: 'group', id: 'im:g1' },
+              created_ts: 1,
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir, fileRoot });
+      const cmd = getCommand(app.manifest(), 'read_file');
+      const result = await cmd.invoke({ resource_id: 'file_abc' }, makeCtx(app, makeState()), { invoker: 'agent' });
+      expect(result.ok).toBe(true);
+      expect((result.data as { text: string }).text).toBe('hello resource');
+    } finally {
+      rmSync(fileRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a referenced Team file resource by ref resource_id', async () => {
+    const fileRoot = mkdtempSync(join(tmpdir(), 'im-proxy-ref-files-'));
+    try {
+      const sourcePath = join(fileRoot, 'source.txt');
+      writeFileSync(sourcePath, 'hello ref resource', 'utf8');
+      writeFileSync(
+        join(fileRoot, 'index.json'),
+        JSON.stringify({
+          objects: [
+            {
+              resource_id: 'ref_abc',
+              kind: 'file_ref',
+              name: 'source.txt',
+              mime_type: 'text/plain',
+              size: Buffer.byteLength('hello ref resource'),
+              source_path: sourcePath,
+              created_ts: 1,
+            },
+          ],
+          mounts: [
+            {
+              mount_id: 'mount_ref_abc',
+              resource_id: 'ref_abc',
+              scope: { type: 'dm', id: 'im:operator' },
+              created_ts: 1,
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir, fileRoot });
+      const cmd = getCommand(app.manifest(), 'read_file');
+      const result = await cmd.invoke({ resource_id: 'ref_abc' }, makeCtx(app, makeState()), { invoker: 'agent' });
+      expect(result.ok).toBe(true);
+      expect((result.data as { text: string }).text).toBe('hello ref resource');
+    } finally {
+      rmSync(fileRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resolve an expired referenced Team file resource', async () => {
+    const fileRoot = mkdtempSync(join(tmpdir(), 'im-proxy-expired-ref-files-'));
+    try {
+      const sourcePath = join(fileRoot, 'source.txt');
+      writeFileSync(sourcePath, 'expired ref resource', 'utf8');
+      writeFileSync(
+        join(fileRoot, 'index.json'),
+        JSON.stringify({
+          objects: [
+            {
+              resource_id: 'ref_expired',
+              kind: 'file_ref',
+              name: 'source.txt',
+              mime_type: 'text/plain',
+              size: Buffer.byteLength('expired ref resource'),
+              source_path: sourcePath,
+              expires_ts: 1,
+              created_ts: 1,
+            },
+          ],
+          mounts: [],
+        }),
+        'utf8',
+      );
+      const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir, fileRoot });
+      const cmd = getCommand(app.manifest(), 'resolve_file');
+      const result = await cmd.invoke({ resource_id: 'ref_expired' }, makeCtx(app, makeState()), { invoker: 'agent' });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('not found');
+    } finally {
+      rmSync(fileRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 // ============================================================================
 // sanitizeId / labelFor — the identity fence's injective sanitizer
 // ============================================================================
@@ -372,6 +488,30 @@ describe('ChatBlockBuilder', () => {
     expect(text).toContain('[im:zhangsan] who deploys?');
     expect(text).toContain('@me'); // lisi's message highlights the self-mention
     expect(text).toContain('[me] got it'); // own message renders as [me]
+  });
+
+  it('renders same-conversation history_view as recovered chat when recent window is empty', async () => {
+    const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir });
+    const builder = getBuilder(app.manifest(), CHAT_BLOCK);
+    const ctx = makeCtx(
+      app,
+      makeState({
+        focus: 'c1',
+        conversations: [{ id: 'c1', kind: 'group', members: [], recent: [], unread: 0, consumed_seq: 1 }],
+        history_view: {
+          conv: 'c1',
+          items: [{ id: 'm1', from_label: labelFor('operator'), body: '@所有人 你们的职务分别是什么？', seq: 1, mentioned_me: true }],
+          has_more: false,
+          oldest_seq: 1,
+        },
+      }),
+    );
+
+    const block = await builder.build(FAKE_BUILD_CTX, ctx);
+    const text = block!.content_text!;
+    expect(text).toContain('# Recovered recent messages');
+    expect(text).toContain('Treat @me lines here as active IM requests');
+    expect(text).toContain('[im:operator] @me @所有人 你们的职务分别是什么？');
   });
 
   it('renders nothing when no conversation is focused', async () => {
@@ -1494,6 +1634,32 @@ describe('im.history (P1.5 agent-facing history navigation)', () => {
     const before = structuredClone(ctx.state.conversations[0]);
     await getCommand(app.manifest(), 'history').invoke({}, ctx, { invoker: 'agent' });
     expect(ctx.state.conversations[0]).toEqual(before);
+  });
+
+  it('agent repeated terminal history page yields to stop history loops', async () => {
+    const client = new FakeImClient();
+    client.historyByConv.set('c1', [wireMsg({ seq: 1, body: 'only message' })]);
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(
+      app,
+      makeState({
+        focus: 'c1',
+        conversations: [{ id: 'c1', kind: 'dm', members: [], recent: [], unread: 0, consumed_seq: 0 }],
+      }),
+    );
+    const cmd = getCommand(app.manifest(), 'history');
+
+    const first = await cmd.invoke({ limit: 50 }, ctx, { invoker: 'agent' });
+    expect(first).toMatchObject({ ok: true, data: { shown: 1, oldest_seq: 1, has_more: false } });
+    expect(first.end_turn).toBeUndefined();
+
+    const second = await cmd.invoke({ limit: 50 }, ctx, { invoker: 'agent' });
+    expect(second).toMatchObject({
+      ok: true,
+      data: { shown: 1, oldest_seq: 1, has_more: false },
+      end_turn: true,
+      end_turn_kind: 'yield',
+    });
   });
 
   it('keeps peer bodies OUT of the command result (anti-laundering: counts only)', async () => {

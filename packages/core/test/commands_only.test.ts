@@ -349,7 +349,7 @@ describe('B1 bookkeeping projection (state → builder, no tree writes)', () => 
     expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
-  it('converts raw text from an im_proxy wake into im_proxy.reply', async () => {
+  it('does NOT convert raw text from an im_proxy wake into im_proxy.reply', async () => {
     const provider = new MockProvider([{ text: '收到，我来处理。' }]);
     const tree = makeEmptyTree();
     const registry = new TestCommandRegistry();
@@ -376,9 +376,9 @@ describe('B1 bookkeeping projection (state → builder, no tree writes)', () => 
 
     await runtime.on_wake({ kind: 'app_event', source: 'im_proxy', reason: 'im_message_arrived', ref: 'm1' });
 
-    expect(replies).toEqual([{ body: '收到，我来处理。' }]);
+    expect(replies).toEqual([]);
     const text = await seedAndRenderText(ops, runtime, builders, renderer);
-    expect(text).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+    expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
   it('a clean turn projects nothing — the feedback builder returns null', async () => {

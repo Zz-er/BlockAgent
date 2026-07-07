@@ -678,15 +678,7 @@ export class AgentRuntime {
 
     // 4c) plain text (not in thinking, not a tool_use) → commands-only REJECTION
     //     (§4.2). Write the feedback block; the agent self-corrects next turn.
-    const imTextFallback = await this.tryImProxyRawTextFallback(raw_text, tool_calls);
-    if (imTextFallback === 'replied') {
-      this.stall_turns = 0;
-      this.pending_loop_feedback = null;
-      this.emitTurn({ ...this.turnEnvelope('reply'), ...telemetry, ...usage });
-      return false;
-    }
-
-    const disallowed = imTextFallback === 'not_applicable' && this.hasDisallowedText(raw_text);
+    const disallowed = this.hasDisallowedText(raw_text);
     if (disallowed) {
       await this.writeCommandsOnlyFeedback();
       progressed = true;
@@ -1100,23 +1092,6 @@ export class AgentRuntime {
    * rejection and park; any other error is written into the tree as a result the
    * agent can see next turn (§8.1 error handling).
    */
-  private async tryImProxyRawTextFallback(
-    raw_text: string,
-    tool_calls: ToolCall[],
-  ): Promise<'replied' | 'not_applicable'> {
-    const body = raw_text.trim();
-    if (body.length === 0) return 'not_applicable';
-    const wake = this.current_wake_event;
-    if (wake?.kind !== 'app_event' || wake.source !== 'im_proxy') return 'not_applicable';
-    if (tool_calls.some((call) => call.name === 'im_proxy.reply')) return 'not_applicable';
-
-    const result = await this.invokeCommand(
-      { id: 'im_proxy_raw_text_fallback', name: 'im_proxy.reply', args: { body } },
-      { invoker: 'agent' },
-    );
-    return result === 'end_turn' ? 'replied' : 'not_applicable';
-  }
-
   private async invokeCommand(
     call: ToolCall,
     invoker: InvokerContext,

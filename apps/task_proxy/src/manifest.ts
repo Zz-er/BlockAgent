@@ -746,6 +746,35 @@ function listCommand(): CommandManifest<TaskProxyState> {
 }
 
 /**
+ * task_proxy.detail — read a single projected task with all fields currently known to the
+ * proxy. Unlike list, this is safe for agents: it is bounded by an explicit task id and
+ * does not expose the whole board in one tool call.
+ */
+function detailCommand(): CommandManifest<TaskProxyState> {
+  return {
+    name: 'detail',
+    description: 'Get full details for one projected task by id. Use this after seeing a task id in task_proxy:mine or task_proxy:board.',
+    readonly: true,
+    allowed_invokers: ['agent', 'user', 'app'],
+    args_schema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: { type: 'string' },
+      },
+    },
+    invoke: async (args, ctx): Promise<CommandResult> => {
+      const a = (typeof args === 'object' && args !== null ? args : {}) as { id?: unknown };
+      const id = readString(a.id);
+      if (id === null) return { ok: false, error: 'detail requires a non-empty string `id`' };
+      const task = (ctx.state as TaskProxyState).tasks.find((t) => t.id === id);
+      if (task === undefined) return { ok: false, error: `task_proxy.detail: task not found: ${id}` };
+      return { ok: true, data: { task } };
+    },
+  };
+}
+
+/**
  * task_proxy.count — the `task_count` contract's via. Returns the scalar ACTIVE
  * (open+in_progress) task count from this proxy's OWN state (INV #11). `readonly` +
  * `result_schema:{type:'number'}` (matches TASK_COUNT.output_schema, R-1). `['app','user']`
@@ -919,6 +948,7 @@ export class TaskProxyApp {
         ...netCommands,
         () => ingestCommand(),
         () => listCommand(),
+        () => detailCommand(),
         () => countCommand(),
         () => removePhysicalCommand(),
         () => setConfigCommand(),

@@ -53,7 +53,7 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 
 import type { Block, BlockName, InvokerContext, WakeEvent } from '@block-agent/core/core/types.js';
 import type {
@@ -83,6 +83,44 @@ const CONVERSATIONS_BLOCK: BlockName = 'im_proxy:conversations';
 const CHAT_BLOCK: BlockName = 'im_proxy:chat';
 /** P1.5: the focused conversation's older-than-window history, on demand (im.history). */
 const HISTORY_BLOCK: BlockName = 'im_proxy:history';
+
+interface FileScope {
+  type: 'workspace' | 'conversation' | 'dm' | 'group' | 'task';
+  id: string;
+}
+
+interface FileObjectRecord {
+  resource_id: string;
+  kind?: 'file_blob' | 'file_ref';
+  name: string;
+  mime_type: string;
+  size: number;
+  object_path?: string;
+  source_path?: string;
+  expires_ts?: number;
+  created_ts: number;
+}
+
+interface FileMountRecord {
+  mount_id: string;
+  resource_id: string;
+  scope: FileScope;
+  created_ts: number;
+}
+
+interface FileIndex {
+  objects: FileObjectRecord[];
+  mounts: FileMountRecord[];
+}
+
+interface ResolvedFileResource {
+  resource_id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  scope: FileScope | null;
+  local_path: string;
+}
 
 /**
  * Per-block render ceiling (declared on the manifest so install() charges (block count)×this
@@ -606,14 +644,27 @@ function renderChat(conv: ImConversation, state: ImProxyState): string {
       ? `# Chat — group ${displayName(conv.id, state.directory)} (${conv.members.length})`
       : `# Chat — dm ${conversationPeerName(conv, state)}`;
   const window = conv.recent.slice(-state.config.window);
-  const instruction = 'Reply to this IM conversation with the im_proxy.reply tool; do not answer with plain assistant text.';
-  if (window.length === 0) return `${header}\n${instruction}\n(no messages)`;
-  const lines = window.map((m) => {
+  const instruction = [
+    'Use tools only: reply with im_proxy.reply, inspect older messages with im_proxy.history, or stay silent with base.end_turn.',
+    'Do not send process/status filler such as "let me check", "I will look at history", "received", or greetings.',
+    'Only send effective information: a direct answer, decision, task/status/risk update, required process notice, handoff, or escalation.',
+    'Call im_proxy.history at most once for a request; after history is visible, answer from it or end silently.',
+    'For `[资源: file_xxx]` attachments, use im_proxy.read_file or im_proxy.resolve_file with the resource_id; do not pass the resource_id to base.read_file.',
+  ].join('\n');
+  const recovered =
+    window.length === 0 && state.history_view?.conv === conv.id ? state.history_view.items.slice(-state.config.window) : [];
+  const visible = window.length > 0 ? window : recovered;
+  if (visible.length === 0) return `${header}\n${instruction}\n(no messages)`;
+  const recoveredNote =
+    window.length === 0 && recovered.length > 0
+      ? ['# Recovered recent messages', 'The chat window is empty; these messages were recovered from im_proxy.history for this same focused conversation. Treat @me lines here as active IM requests.']
+      : [];
+  const lines = visible.map((m) => {
     const who = selfLabel !== null && m.from_label === selfLabel ? '[me]' : `[${m.from_label}]`;
     const mention = m.mentioned_me ? ' @me' : '';
     return `${who}${mention} ${m.body}`;
   });
-  return [header, instruction, ...lines].join('\n');
+  return [header, instruction, ...recoveredNote, ...lines].join('\n');
 }
 
 /**
@@ -686,6 +737,104 @@ function readString(v: unknown): string | null {
 /** A positive integer arg, else null. */
 function readPositiveInt(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const rootAbs = resolve(root);
+  const candidateAbs = resolve(candidate);
+  return candidateAbs === rootAbs || candidateAbs.startsWith(`${rootAbs}${sep}`);
+}
+
+function readFileIndex(fileRoot: string): FileIndex {
+  const raw = JSON.parse(readFileSync(join(fileRoot, 'index.json'), 'utf8')) as Partial<FileIndex>;
+  return {
+    objects: Array.isArray(raw.objects) ? (raw.objects as FileObjectRecord[]) : [],
+    mounts: Array.isArray(raw.mounts) ? (raw.mounts as FileMountRecord[]) : [],
+  };
+}
+
+function resolveFileResource(fileRoot: string | undefined, resourceId: string): ResolvedFileResource | null {
+  if (fileRoot === undefined || fileRoot.trim() === '') return null;
+  if (!/^(file|ref)_[a-zA-Z0-9-]+$/.test(resourceId)) return null;
+  const root = resolve(fileRoot);
+  if (!existsSync(join(root, 'index.json'))) return null;
+  const index = readFileIndex(root);
+  const object = index.objects.find((item) => item.resource_id === resourceId);
+  if (object === undefined) return null;
+  const kind = object.kind ?? 'file_blob';
+  if (kind === 'file_ref' && typeof object.expires_ts === 'number' && object.expires_ts <= Date.now()) return null;
+  const objectPath =
+    kind === 'file_ref' && typeof object.source_path === 'string'
+      ? resolve(object.source_path)
+      : typeof object.object_path === 'string'
+        ? resolve(object.object_path)
+        : '';
+  if (objectPath === '') return null;
+  if (kind !== 'file_ref' && !isInsideRoot(root, objectPath)) return null;
+  if (!existsSync(objectPath)) return null;
+  const mount = index.mounts.find((item) => item.resource_id === resourceId) ?? null;
+  return {
+    resource_id: object.resource_id,
+    name: object.name,
+    mime_type: object.mime_type,
+    size: object.size,
+    scope: mount?.scope ?? null,
+    local_path: objectPath,
+  };
+}
+
+function resolveFileCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
+  return {
+    name: 'resolve_file',
+    description: 'Resolve a Team file resource id like `file_xxx` from chat into metadata and a local path. Use this for `[资源: file_xxx]` messages.',
+    readonly: true,
+    args_schema: {
+      type: 'object',
+      required: ['resource_id'],
+      properties: {
+        resource_id: { type: 'string', description: 'The Team file resource id, e.g. file_xxx.' },
+      },
+    },
+    invoke: async (args): Promise<CommandResult> => {
+      const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
+      if (resourceId === null) return { ok: false, error: 'resolve_file requires string `resource_id`' };
+      try {
+        const file = resolveFileResource(app.fileRoot, resourceId);
+        if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
+        return { ok: true, data: file };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  };
+}
+
+function readFileResourceCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
+  return {
+    name: 'read_file',
+    description: 'Read a text Team file resource from chat by resource id. Use this instead of base.read_file for `[资源: file_xxx]`.',
+    readonly: true,
+    args_schema: {
+      type: 'object',
+      required: ['resource_id'],
+      properties: {
+        resource_id: { type: 'string', description: 'The Team file resource id, e.g. file_xxx.' },
+      },
+    },
+    invoke: async (args): Promise<CommandResult> => {
+      const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
+      if (resourceId === null) return { ok: false, error: 'read_file requires string `resource_id`' };
+      try {
+        const file = resolveFileResource(app.fileRoot, resourceId);
+        if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
+        if (file.size > 1024 * 1024) return { ok: false, error: `file '${resourceId}' is too large to read as text` };
+        const text = readFileSync(file.local_path, 'utf8');
+        return { ok: true, data: { resource_id: file.resource_id, name: file.name, mime_type: file.mime_type, size: file.size, text } };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  };
 }
 
 /**
@@ -916,7 +1065,7 @@ function historyCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
       required: ['shown', 'has_more'],
       properties: { shown: { type: 'number' }, oldest_seq: { type: 'number' }, has_more: { type: 'boolean' } },
     },
-    invoke: async (args, ctx): Promise<CommandResult> => {
+    invoke: async (args, ctx, invoker): Promise<CommandResult> => {
       const focus = ctx.state.focus;
       if (focus === undefined)
         return { ok: false, error: 'im.history: no conversation is focused (open one first)' };
@@ -964,9 +1113,20 @@ function historyCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
       }
       const has_more = totalBelow > tail.length || truncated;
       const oldest_seq = tail.length > 0 ? tail[0]!.seq : (beforeArg ?? 0);
+      const repeatedTerminalPage =
+        invoker.invoker === 'agent' &&
+        ctx.state.history_view?.conv === focus &&
+        ctx.state.history_view.has_more === false &&
+        has_more === false &&
+        ctx.state.history_view.oldest_seq === oldest_seq &&
+        ctx.state.history_view.items.length === tail.length &&
+        ctx.state.history_view.items.every((item, index) => item.seq === tail[index]?.seq);
       // Route the page THROUGH the fenced block — never as `data` (the anti-laundering line).
       ctx.set_state((s) => ({ ...s, history_view: { conv: focus, items: tail, has_more, oldest_seq } }));
-      return { ok: true, data: { shown: tail.length, oldest_seq, has_more } };
+      const data = { shown: tail.length, oldest_seq, has_more };
+      return repeatedTerminalPage
+        ? { ok: true, data, end_turn: true, end_turn_kind: 'yield' }
+        : { ok: true, data };
     },
   };
 }
@@ -1285,6 +1445,7 @@ export interface ImProxyAppOptions {
   token?: string;
   /** Injected client — tests pass a fake (no network); production omits it (real ImClient). */
   client?: ImClientApi;
+  fileRoot?: string;
   /** Pre-bound account (principal_id + display); usually set on register/boot. */
   account?: { principal_id: string; display: string };
   /**
@@ -1313,6 +1474,7 @@ export interface ImProxyAppOptions {
  */
 export class ImProxyApp {
   readonly client: ImClientApi;
+  readonly fileRoot: string | undefined;
   private ctx: AppContext<ImProxyState> | null = null;
   /** Monotonic counter for deterministic client_msg_ids within this instance. */
   private clientMsgSeq = 0;
@@ -1329,6 +1491,7 @@ export class ImProxyApp {
   private readonly restoredCursors: Map<string, number>;
 
   constructor(opts: ImProxyAppOptions = {}) {
+    this.fileRoot = opts.fileRoot ?? process.env['BLOCKAI_FILE_ROOT'];
     this.client =
       opts.client ??
       // Real client: endpoint + token from ENV (uniform with oa_proxy / task_proxy — the
@@ -1427,6 +1590,8 @@ export class ImProxyApp {
         () => openCommand(),
         () => listCommand(),
         () => historyCommand(app),
+        () => resolveFileCommand(app),
+        () => readFileResourceCommand(app),
         () => unreadCountCommand(),
         () => setConfigCommand(),
         () => createGroupCommand(app),
