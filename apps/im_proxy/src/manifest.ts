@@ -124,7 +124,7 @@ interface ResolvedFileResource {
   mime_type: string;
   size: number;
   scope: FileScope | null;
-  local_path: string;
+  local_path?: string;
 }
 
 interface ResolvedGitResource { reference: { id: string; kind: 'git_ref'; commit: string; path: string; display_name?: string }; workspace_id: string; repository_root: string; local_path?: string; git_spec: string; commit_available: boolean }
@@ -801,6 +801,11 @@ async function resolveGitResource(app: ImProxyApp, resourceId: string): Promise<
   if (!response.ok) throw new Error(`git resource '${resourceId}' resolve failed: HTTP ${response.status}`); return await response.json() as ResolvedGitResource;
 }
 
+function focusedFileScope(state: ImProxyState): FileScope | null { if (state.focus === undefined) return null; const conversation = state.conversations.find((item) => item.id === state.focus); return conversation === undefined ? null : { type: conversation.kind, id: conversation.id }; }
+function organizationFilePath(resourceId: string, scope: FileScope, operation: 'resolve' | 'content'): string { return `/api/org/v1/agent-svc/files/${encodeURIComponent(resourceId)}/${operation}?scope_type=${encodeURIComponent(scope.type)}&scope_id=${encodeURIComponent(scope.id)}`; }
+async function resolveOrganizationFile(app: ImProxyApp, resourceId: string, scope: FileScope): Promise<ResolvedFileResource> { if (app.organizationUrl === undefined || app.organizationSession === undefined) throw new Error('organization resource service not configured'); const response = await app.organizationFetch(`${app.organizationUrl.replace(/\/$/, '')}${organizationFilePath(resourceId, scope, 'resolve')}`, { headers: { authorization: `Bearer ${app.organizationSession}` } }); if (!response.ok) throw new Error(`file resource '${resourceId}' resolve failed: HTTP ${response.status}`); return await response.json() as ResolvedFileResource; }
+async function readOrganizationFile(app: ImProxyApp, resourceId: string, scope: FileScope): Promise<{ resource_id: string; name: string; mime_type: string; size: number; text: string }> { if (app.organizationUrl === undefined || app.organizationSession === undefined) throw new Error('organization resource service not configured'); const response = await app.organizationFetch(`${app.organizationUrl.replace(/\/$/, '')}${organizationFilePath(resourceId, scope, 'content')}`, { headers: { authorization: `Bearer ${app.organizationSession}` } }); if (!response.ok) throw new Error(`file resource '${resourceId}' read failed: HTTP ${response.status}`); const data = new Uint8Array(await response.arrayBuffer()); if (data.byteLength > 1024 * 1024) throw new Error(`file '${resourceId}' is too large to read as text`); const disposition = response.headers.get('content-disposition'); const rawName = disposition === null ? undefined : /filename="([^"]+)"/.exec(disposition)?.[1]; let name = resourceId; if (rawName !== undefined) { try { name = decodeURIComponent(rawName); } catch { name = rawName; } } return { resource_id: resourceId, name, mime_type: response.headers.get('content-type') ?? 'application/octet-stream', size: data.byteLength, text: new TextDecoder().decode(data) }; }
+
 function resolveFileCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
   return {
     name: 'resolve_file',
@@ -814,11 +819,12 @@ function resolveFileCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
         resource_id: { type: 'string', description: 'The Team file resource id, e.g. file_xxx.' },
       },
     },
-    invoke: async (args): Promise<CommandResult> => {
+    invoke: async (args, ctx): Promise<CommandResult> => {
       const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
       if (resourceId === null) return { ok: false, error: 'resolve_file requires string `resource_id`' };
       try {
         if (/^git_[a-zA-Z0-9-]+$/.test(resourceId)) return { ok: true, data: await resolveGitResource(app, resourceId) };
+        const scope = focusedFileScope(ctx.state); if (app.organizationUrl !== undefined && app.organizationSession !== undefined) { if (scope === null) return { ok: false, error: 'open the conversation containing this resource before resolving it' }; return { ok: true, data: await resolveOrganizationFile(app, resourceId, scope) }; }
         const file = resolveFileResource(app.fileRoot, resourceId);
         if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
         return { ok: true, data: file };
@@ -842,15 +848,16 @@ function readFileResourceCommand(app: ImProxyApp): CommandManifest<ImProxyState>
         resource_id: { type: 'string', description: 'The Team file resource id, e.g. file_xxx.' },
       },
     },
-    invoke: async (args): Promise<CommandResult> => {
+    invoke: async (args, ctx): Promise<CommandResult> => {
       const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
       if (resourceId === null) return { ok: false, error: 'read_file requires string `resource_id`' };
       try {
         if (/^git_[a-zA-Z0-9-]+$/.test(resourceId)) { const resolved = await resolveGitResource(app, resourceId); const text = resolved.local_path === undefined ? execFileSync('git', ['-C', resolved.repository_root, 'show', resolved.git_spec], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 }) : readFileSync(resolved.local_path, 'utf8'); return { ok: true, data: { resource_id: resourceId, name: resolved.reference.display_name ?? resolved.reference.path, mime_type: 'text/plain', text, git_spec: resolved.git_spec } }; }
+        const scope = focusedFileScope(ctx.state); if (app.organizationUrl !== undefined && app.organizationSession !== undefined) { if (scope === null) return { ok: false, error: 'open the conversation containing this resource before reading it' }; return { ok: true, data: await readOrganizationFile(app, resourceId, scope) }; }
         const file = resolveFileResource(app.fileRoot, resourceId);
         if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
         if (file.size > 1024 * 1024) return { ok: false, error: `file '${resourceId}' is too large to read as text` };
-        const text = readFileSync(file.local_path, 'utf8');
+        if (file.local_path === undefined) return { ok: false, error: `file resource '${resourceId}' has no local path` }; const text = readFileSync(file.local_path, 'utf8');
         return { ok: true, data: { resource_id: file.resource_id, name: file.name, mime_type: file.mime_type, size: file.size, text } };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };

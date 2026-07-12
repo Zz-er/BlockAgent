@@ -344,6 +344,12 @@ describe('Team file resources', () => {
       const read = await getCommand(app.manifest(), 'read_file').invoke({ resource_id: 'git_abc' }, makeCtx(app, makeState()), { invoker: 'agent' }); expect(read.ok).toBe(true); expect(read.data).toMatchObject({ name: 'app.ts', text: 'export const value = 1;\n' }); expect(calls).toEqual([{ input: 'http://org-node/api/org/v1/agent-svc/git-refs/git_abc/resolve', authorization: 'Bearer ons-secret' }, { input: 'http://org-node/api/org/v1/agent-svc/git-refs/git_abc/resolve', authorization: 'Bearer ons-secret' }]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('resolves and reads chat files through Organization Node with the focused conversation scope', async () => {
+    const calls: string[] = []; const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir, organizationUrl: 'http://org-node', organizationSession: 'ons-secret', organizationFetch: async (input) => { const url = String(input); calls.push(url); if (url.includes('/content?')) return new Response('requirements', { status: 200, headers: { 'content-type': 'text/markdown', 'content-length': '12', 'content-disposition': 'attachment; filename="requirements.md"' } }); return new Response(JSON.stringify({ resource_id: 'file_req', name: 'requirements.md', mime_type: 'text/markdown', size: 12, scope: { type: 'group', id: 'group-a' } }), { status: 200, headers: { 'content-type': 'application/json' } }); } });
+    const state = makeState({ focus: 'group-a', conversations: [{ id: 'group-a', kind: 'group', members: [], recent: [], unread: 0, consumed_seq: 0 }] }); const appCtx = makeCtx(app, state);
+    await expect(getCommand(app.manifest(), 'resolve_file').invoke({ resource_id: 'file_req' }, appCtx, { invoker: 'agent' })).resolves.toMatchObject({ ok: true, data: { name: 'requirements.md' } }); await expect(getCommand(app.manifest(), 'read_file').invoke({ resource_id: 'file_req' }, appCtx, { invoker: 'agent' })).resolves.toMatchObject({ ok: true, data: { name: 'requirements.md', text: 'requirements' } }); expect(calls).toEqual(['http://org-node/api/org/v1/agent-svc/files/file_req/resolve?scope_type=group&scope_id=group-a', 'http://org-node/api/org/v1/agent-svc/files/file_req/content?scope_type=group&scope_id=group-a']);
+  });
 });
 
 // ============================================================================
