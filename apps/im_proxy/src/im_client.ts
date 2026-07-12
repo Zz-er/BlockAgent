@@ -214,3 +214,25 @@ export class ImClient implements ImClientApi {
     this.socket = null;
   }
 }
+
+/** Organization Node implementation used by BlockAI-team deployments. */
+export class OrganizationImClient implements ImClientApi {
+  private readonly baseUrl: string;
+  private readonly session: string;
+  private readonly cursors = new Map<string, number>();
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private polling = false;
+  constructor(opts: { baseUrl: string; session: string }) { this.baseUrl = opts.baseUrl.replace(/\/+$/, ''); this.session = opts.session; }
+  private headers(): Record<string, string> { return { authorization: `Bearer ${this.session}`, 'content-type': 'application/json' }; }
+  private async getJson<T>(path: string, fallback: T): Promise<T> { try { const response = await fetch(`${this.baseUrl}${path}`, { headers: this.headers() }); return response.ok ? await response.json() as T : fallback; } catch { return fallback; } }
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> { const response = await fetch(`${this.baseUrl}${path}`, { method, headers: this.headers(), ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); if (!response.ok) throw new Error(`Organization collaboration ${path} failed: HTTP ${response.status}`); return await response.json() as T; }
+  async listConversations(): Promise<ImConversationsResponse> { return this.getJson('/api/org/v1/collaboration/conversations', { conversations: [] }); }
+  async history(conv: string, since: number, limit?: number): Promise<ImHistoryResponse> { const query = new URLSearchParams({ since: String(since), limit: String(limit ?? 50) }); return this.getJson(`/api/org/v1/collaboration/conversations/${encodeURIComponent(conv)}/history?${query}`, { messages: [], latest_seq: since }); }
+  async send(req: { conv: string; body: string; client_msg_id: string; mentions?: string[] }): Promise<ImSendResponse> { return this.request('POST', '/api/org/v1/collaboration/messages', { conversation_id: req.conv, body: req.body, client_msg_id: req.client_msg_id, ...(req.mentions === undefined ? {} : { mentions: req.mentions }) }); }
+  async createGroup(req: { title: string; members: string[] }): Promise<ImGroupCreateResponse> { return { conv: await this.request('POST', '/api/org/v1/collaboration/groups', req) } as ImGroupCreateResponse; }
+  async addMember(req: { conv: string; principal_id: string }): Promise<ImGroupMemberResponse> { return { conv: await this.request('POST', `/api/org/v1/collaboration/groups/${encodeURIComponent(req.conv)}/members`, { principal_id: req.principal_id }) } as ImGroupMemberResponse; }
+  async removeMember(req: { conv: string; principal_id: string }): Promise<ImGroupMemberResponse> { return { conv: await this.request('DELETE', `/api/org/v1/collaboration/groups/${encodeURIComponent(req.conv)}/members/${encodeURIComponent(req.principal_id)}`) } as ImGroupMemberResponse; }
+  async setOwner(req: { conv: string; owner_id: string }): Promise<ImGroupSetOwnerResponse> { return { conv: await this.request('PUT', `/api/org/v1/collaboration/groups/${encodeURIComponent(req.conv)}/owner`, { owner_id: req.owner_id }) } as ImGroupSetOwnerResponse; }
+  subscribe(onFrame: (frame: ImPushFrame) => void): () => void { if (this.pollTimer !== null) return () => this.close(); const poll = async (): Promise<void> => { if (this.polling) return; this.polling = true; try { const { conversations } = await this.listConversations(); for (const conversation of conversations) { const since = this.cursors.get(conversation.id) ?? 0; const page = await this.history(conversation.id, since, 100); for (const msg of page.messages) onFrame({ type: 'message', conv: conversation.id, msg }); this.cursors.set(conversation.id, Math.max(since, page.latest_seq)); } } finally { this.polling = false; } }; void poll(); this.pollTimer = setInterval(() => void poll(), 2000); this.pollTimer.unref?.(); return () => this.close(); }
+  close(): void { if (this.pollTimer !== null) clearInterval(this.pollTimer); this.pollTimer = null; }
+}

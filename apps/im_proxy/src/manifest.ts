@@ -71,7 +71,7 @@ import type {
 } from '@block-agent/core/app/types.js';
 import { fenceRecalledContentBounded } from '@block-agent/core/apps/memory_store.js';
 import type { ConvKind, ImPushFrame, WireConversation, WireMessage } from './wire.js';
-import { ImClient, type ImClientApi } from './im_client.js';
+import { ImClient, OrganizationImClient, type ImClientApi } from './im_client.js';
 
 // ============================================================================
 // Identity + block names
@@ -1530,8 +1530,9 @@ export class ImProxyApp {
     this.organizationUrl = opts.organizationUrl ?? process.env['ORGANIZATION_NODE_URL'];
     this.organizationSession = opts.organizationSession ?? process.env['ORGANIZATION_NODE_SESSION'];
     this.organizationFetch = opts.organizationFetch ?? fetch;
-    this.client =
-      opts.client ??
+    this.client = opts.client ?? (this.organizationUrl !== undefined && this.organizationSession !== undefined
+      ? new OrganizationImClient({ baseUrl: this.organizationUrl, session: this.organizationSession })
+      :
       // Real client: endpoint + token from ENV (uniform with oa_proxy / task_proxy — the
       // token is env-ONLY, never config/flag/log, the ANTHROPIC_API_KEY rule). `IM_SERVICE_URL`
       // / `IM_SERVICE_TOKEN`; an explicit opt (tests) overrides. Unset → placeholder + empty
@@ -1540,7 +1541,7 @@ export class ImProxyApp {
       new ImClient({
         baseUrl: opts.baseUrl ?? process.env['IM_SERVICE_URL'] ?? 'http://localhost:8083',
         token: opts.token ?? process.env['IM_SERVICE_TOKEN'] ?? '',
-      });
+      }));
     // Self principal_id from ENV (symmetric with IM_SERVICE_URL/TOKEN above; mirrors
     // task_proxy's TASK_SERVICE_SELF). This is the agent's OWN principal_id — it seeds
     // `account` so the pure builder can render the agent's own messages as `[me]` and judge
