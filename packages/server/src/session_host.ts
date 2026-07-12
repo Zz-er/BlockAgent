@@ -181,8 +181,12 @@ export class SessionHost {
     return () => this.sinks.delete(sink);
   }
 
-  /** Deliver a trusted control-plane wake without creating a synthetic chat message. */
-  dispatchExternalWake(event: Extract<WakeEvent, { kind: 'app_event' }>): void {
+  /** Refresh declared external context, then wake without creating a synthetic chat message. */
+  async dispatchExternalWake(event: Extract<WakeEvent, { kind: 'app_event' }>, refreshCommands: string[] = []): Promise<void> {
+    for (const command of refreshCommands) {
+      const result = await this.agent.operations.invoke_command(command, {}, { invoker: 'app' });
+      if (!result.ok) throw new Error(result.error ?? `${command} failed`);
+    }
     this.agent.registry.wakeHook?.(event);
   }
 

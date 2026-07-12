@@ -52,6 +52,23 @@ describe('SessionHost — handshake', () => {
   });
 });
 
+describe('SessionHost — external wake', () => {
+  it('completes declared refresh commands before waking the runtime', async () => {
+    const { host, agent } = await makeHost(); const order: string[] = [];
+    vi.spyOn(agent.operations, 'invoke_command').mockImplementation(async () => { order.push('refresh'); return { ok: true }; });
+    agent.registry.wakeHook = () => { order.push('wake'); };
+    await host.dispatchExternalWake({ kind: 'app_event', source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-1' }, ['project_proxy.refresh']);
+    expect(order).toEqual(['refresh', 'wake']);
+  });
+
+  it('does not wake when a refresh command fails', async () => {
+    const { host, agent } = await makeHost(); const wake = vi.fn(); agent.registry.wakeHook = wake;
+    vi.spyOn(agent.operations, 'invoke_command').mockResolvedValue({ ok: false, error: 'organization unavailable' });
+    await expect(host.dispatchExternalWake({ kind: 'app_event', source: 'blockai_team', ref: 'wake-1' }, ['project_proxy.refresh'])).rejects.toThrow('organization unavailable');
+    expect(wake).not.toHaveBeenCalled();
+  });
+});
+
 describe('SessionHost — submit', () => {
   it('routes submit to invoke_command as invoker:user and emits a turn frame', async () => {
     const { host, agent } = await makeHost();

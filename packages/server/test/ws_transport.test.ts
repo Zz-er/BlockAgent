@@ -133,5 +133,7 @@ describe('WS transport — frame round-trip end to end', () => {
     expect(denied.status).toBe(401);
     const accepted = await fetch(`http://127.0.0.1:${transport.port}/control/wake`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-block-agent-control': 'control-secret' }, body: JSON.stringify({ source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-1' }) });
     expect(accepted.status).toBe(202);
+    const invalidRefresh = await fetch(`http://127.0.0.1:${transport.port}/control/wake`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-block-agent-control': 'control-secret' }, body: JSON.stringify({ source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-2', refresh_commands: ['base.end_turn'] }) });
+    expect(invalidRefresh.status).toBe(400);
   });
 });

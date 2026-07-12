@@ -269,8 +269,8 @@ async function handleHttp(
     }
     try {
       const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-      const source = requiredControlString(body['source'], 'source'); const reason = optionalControlString(body['reason'], 'reason'); const ref = optionalControlString(body['ref'], 'ref');
-      host.dispatchExternalWake({ kind: 'app_event', source, ...(reason === undefined ? {} : { reason }), ...(ref === undefined ? {} : { ref }) });
+      const source = requiredControlString(body['source'], 'source'); const reason = optionalControlString(body['reason'], 'reason'); const ref = optionalControlString(body['ref'], 'ref'); const refreshCommands = refreshCommandList(body['refresh_commands']);
+      await host.dispatchExternalWake({ kind: 'app_event', source, ...(reason === undefined ? {} : { reason }), ...(ref === undefined ? {} : { ref }) }, refreshCommands);
       res.writeHead(202, { 'content-type': 'application/json' }); res.end('{"ok":true}'); return;
     } catch {
       res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":"invalid wake event"}'); return;
@@ -283,4 +283,5 @@ async function handleHttp(
 function safeSecret(value: string | string[] | undefined, expected: string): boolean { if (typeof value !== 'string') return false; const a = Buffer.from(value); const b = Buffer.from(expected); return a.length === b.length && timingSafeEqual(a, b); }
 function requiredControlString(value: unknown, name: string): string { if (typeof value !== 'string' || value.trim() === '' || value.length > 256) throw new Error(`${name} invalid`); return value.trim(); }
 function optionalControlString(value: unknown, name: string): string | undefined { return value === undefined ? undefined : requiredControlString(value, name); }
+function refreshCommandList(value: unknown): string[] { if (value === undefined) return []; if (!Array.isArray(value) || value.length > 8 || !value.every((item) => typeof item === 'string' && /^[a-z][a-z0-9_]*\.refresh$/.test(item))) throw new Error('refresh_commands invalid'); return [...new Set(value)]; }
 async function readBody(req: IncomingMessage): Promise<string> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { const buffer = Buffer.from(chunk); size += buffer.length; if (size > 16 * 1024) throw new Error('body too large'); chunks.push(buffer); } return Buffer.concat(chunks).toString('utf8'); }
