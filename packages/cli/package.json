@@ -33,6 +33,7 @@
     "@block-agent/app-im_proxy": "*",
     "@block-agent/app-oa_proxy": "*",
     "@block-agent/app-task_proxy": "*",
+    "@block-agent/app-project_proxy": "*",
     "@block-agent/app-turn_log": "*",
     "@block-agent/app-focus": "*",
     "ink": "^5.1.0",

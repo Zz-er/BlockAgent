@@ -209,6 +209,7 @@ export interface LauncherConfig {
     im_proxy: ServiceProxyConfig;
     oa_proxy: ServiceProxyConfig;
     task_proxy: ServiceProxyConfig;
+    project_proxy?: ServiceProxyConfig;
     /** §2 skill progressive-disclosure mechanism; enabled by default (trusted in-process). */
     skill: SkillConfig;
   };
