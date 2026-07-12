@@ -56,6 +56,7 @@ export const DEFAULTS: LauncherConfig = {
     oa_proxy: { enabled: false },
     task_proxy: { enabled: false },
     project_proxy: { enabled: false },
+    organization_assistant: { enabled: false },
     // skill: progressive-disclosure skill mechanism; trusted in-process, zero dependency →
     // on by default like memory/task.
     skill: { enabled: true },
@@ -475,6 +476,7 @@ export function loadConfig(
       oa_proxy: resolveServiceProxy('oa_proxy', flags, fileApps),
       task_proxy: resolveServiceProxy('task_proxy', flags, fileApps),
       project_proxy: resolveServiceProxy('project_proxy', flags, fileApps),
+      organization_assistant: resolveServiceProxy('organization_assistant', flags, fileApps),
       skill: resolveSkill(flags, fileApps),
     },
     // storage_dir is now ALWAYS set (= root at minimum), so this is unconditional —
@@ -780,7 +782,7 @@ function resolveMemoryLetta(
  * `*_SERVICE_TOKEN`, the token env-only per the ANTHROPIC_API_KEY rule), never config/flag.
  */
 function resolveServiceProxy(
-  id: 'im_proxy' | 'oa_proxy' | 'task_proxy' | 'project_proxy',
+  id: 'im_proxy' | 'oa_proxy' | 'task_proxy' | 'project_proxy' | 'organization_assistant',
   flags: ParsedFlags,
   fileApps: Record<string, unknown>,
 ): LauncherConfig['apps']['im_proxy'] {

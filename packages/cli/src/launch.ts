@@ -53,6 +53,7 @@ import { ImProxyApp } from '@block-agent/app-im_proxy/manifest.js';
 import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js';
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
+import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -663,6 +664,9 @@ function installEnabledApps(
   }
   if (config.apps.project_proxy?.enabled) {
     registry.install(new ProjectProxyApp().manifest() as Parameters<typeof registry.install>[0]);
+  }
+  if (config.apps.organization_assistant?.enabled) {
+    registry.install(new OrganizationAssistantApp().manifest() as Parameters<typeof registry.install>[0]);
   }
 
   return { messages };
