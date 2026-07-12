@@ -335,6 +335,15 @@ describe('Team file resources', () => {
       rmSync(fileRoot, { recursive: true, force: true });
     }
   });
+
+  it('resolves and reads scoped git references through Organization Node', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'im-proxy-git-ref-')); const sourcePath = join(root, 'app.ts'); writeFileSync(sourcePath, 'export const value = 1;\n', 'utf8'); const calls: unknown[] = [];
+    try {
+      const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir, organizationUrl: 'http://org-node', organizationSession: 'ons-secret', organizationFetch: async (input, init) => { calls.push({ input: String(input), authorization: (init?.headers as Record<string, string> | undefined)?.authorization }); return new Response(JSON.stringify({ reference: { id: 'git_abc', kind: 'git_ref', commit: 'a'.repeat(40), path: 'src/app.ts', display_name: 'app.ts' }, workspace_id: 'workspace-a', repository_root: root, local_path: sourcePath, git_spec: `${'a'.repeat(40)}:src/app.ts`, commit_available: true }), { status: 200, headers: { 'content-type': 'application/json' } }); } });
+      const resolved = await getCommand(app.manifest(), 'resolve_file').invoke({ resource_id: 'git_abc' }, makeCtx(app, makeState()), { invoker: 'agent' }); expect(resolved.ok).toBe(true); expect(resolved.data).toMatchObject({ workspace_id: 'workspace-a', local_path: sourcePath });
+      const read = await getCommand(app.manifest(), 'read_file').invoke({ resource_id: 'git_abc' }, makeCtx(app, makeState()), { invoker: 'agent' }); expect(read.ok).toBe(true); expect(read.data).toMatchObject({ name: 'app.ts', text: 'export const value = 1;\n' }); expect(calls).toEqual([{ input: 'http://org-node/api/org/v1/agent-svc/git-refs/git_abc/resolve', authorization: 'Bearer ons-secret' }, { input: 'http://org-node/api/org/v1/agent-svc/git-refs/git_abc/resolve', authorization: 'Bearer ons-secret' }]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });
 
 // ============================================================================

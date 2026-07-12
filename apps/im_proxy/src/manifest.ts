@@ -55,6 +55,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { join, resolve, sep } from 'node:path';
 
 import type { Block, BlockName, InvokerContext, WakeEvent } from '@block-agent/core/core/types.js';
@@ -125,6 +126,8 @@ interface ResolvedFileResource {
   scope: FileScope | null;
   local_path: string;
 }
+
+interface ResolvedGitResource { reference: { id: string; kind: 'git_ref'; commit: string; path: string; display_name?: string }; workspace_id: string; repository_root: string; local_path?: string; git_spec: string; commit_available: boolean }
 
 /**
  * Per-block render ceiling (declared on the manifest so install() charges (block count)×this
@@ -792,11 +795,18 @@ function resolveFileResource(fileRoot: string | undefined, resourceId: string): 
   };
 }
 
+async function resolveGitResource(app: ImProxyApp, resourceId: string): Promise<ResolvedGitResource> {
+  if (app.organizationUrl === undefined || app.organizationSession === undefined) throw new Error('organization resource service not configured');
+  const response = await app.organizationFetch(`${app.organizationUrl.replace(/\/$/, '')}/api/org/v1/agent-svc/git-refs/${encodeURIComponent(resourceId)}/resolve`, { headers: { authorization: `Bearer ${app.organizationSession}` } });
+  if (!response.ok) throw new Error(`git resource '${resourceId}' resolve failed: HTTP ${response.status}`); return await response.json() as ResolvedGitResource;
+}
+
 function resolveFileCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
   return {
     name: 'resolve_file',
     description: 'Resolve a Team file resource id like `file_xxx` from chat into metadata and a local path. Use this for `[资源: file_xxx]` messages.',
     readonly: true,
+    capabilities: [CAP_NET_HTTP],
     args_schema: {
       type: 'object',
       required: ['resource_id'],
@@ -808,6 +818,7 @@ function resolveFileCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
       const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
       if (resourceId === null) return { ok: false, error: 'resolve_file requires string `resource_id`' };
       try {
+        if (/^git_[a-zA-Z0-9-]+$/.test(resourceId)) return { ok: true, data: await resolveGitResource(app, resourceId) };
         const file = resolveFileResource(app.fileRoot, resourceId);
         if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
         return { ok: true, data: file };
@@ -823,6 +834,7 @@ function readFileResourceCommand(app: ImProxyApp): CommandManifest<ImProxyState>
     name: 'read_file',
     description: 'Read a text Team file resource from chat by resource id. Use this instead of base.read_file for `[资源: file_xxx]`.',
     readonly: true,
+    capabilities: [CAP_NET_HTTP],
     args_schema: {
       type: 'object',
       required: ['resource_id'],
@@ -834,6 +846,7 @@ function readFileResourceCommand(app: ImProxyApp): CommandManifest<ImProxyState>
       const resourceId = readString((args as { resource_id?: unknown } | undefined)?.resource_id);
       if (resourceId === null) return { ok: false, error: 'read_file requires string `resource_id`' };
       try {
+        if (/^git_[a-zA-Z0-9-]+$/.test(resourceId)) { const resolved = await resolveGitResource(app, resourceId); const text = resolved.local_path === undefined ? execFileSync('git', ['-C', resolved.repository_root, 'show', resolved.git_spec], { encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 }) : readFileSync(resolved.local_path, 'utf8'); return { ok: true, data: { resource_id: resourceId, name: resolved.reference.display_name ?? resolved.reference.path, mime_type: 'text/plain', text, git_spec: resolved.git_spec } }; }
         const file = resolveFileResource(app.fileRoot, resourceId);
         if (file === null) return { ok: false, error: `file resource '${resourceId}' not found or file root not configured` };
         if (file.size > 1024 * 1024) return { ok: false, error: `file '${resourceId}' is too large to read as text` };
@@ -1455,6 +1468,9 @@ export interface ImProxyAppOptions {
   /** Injected client — tests pass a fake (no network); production omits it (real ImClient). */
   client?: ImClientApi;
   fileRoot?: string;
+  organizationUrl?: string;
+  organizationSession?: string;
+  organizationFetch?: typeof fetch;
   /** Pre-bound account (principal_id + display); usually set on register/boot. */
   account?: { principal_id: string; display: string };
   /**
@@ -1484,6 +1500,9 @@ export interface ImProxyAppOptions {
 export class ImProxyApp {
   readonly client: ImClientApi;
   readonly fileRoot: string | undefined;
+  readonly organizationUrl: string | undefined;
+  readonly organizationSession: string | undefined;
+  readonly organizationFetch: typeof fetch;
   private ctx: AppContext<ImProxyState> | null = null;
   /** Monotonic counter for deterministic client_msg_ids within this instance. */
   private clientMsgSeq = 0;
@@ -1501,6 +1520,9 @@ export class ImProxyApp {
 
   constructor(opts: ImProxyAppOptions = {}) {
     this.fileRoot = opts.fileRoot ?? process.env['BLOCKAI_FILE_ROOT'];
+    this.organizationUrl = opts.organizationUrl ?? process.env['ORGANIZATION_NODE_URL'];
+    this.organizationSession = opts.organizationSession ?? process.env['ORGANIZATION_NODE_SESSION'];
+    this.organizationFetch = opts.organizationFetch ?? fetch;
     this.client =
       opts.client ??
       // Real client: endpoint + token from ENV (uniform with oa_proxy / task_proxy — the
