@@ -50,9 +50,11 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
 
 import type { Block, BlockName, InvokerContext, WakeEvent } from '@block-agent/core/core/types.js';
@@ -95,8 +97,10 @@ interface FileObjectRecord {
   name: string;
   mime_type: string;
   size: number;
+  sha256?: string;
   object_path?: string;
   source_path?: string;
+  mtime_ms?: number;
   expires_ts?: number;
   created_ts: number;
 }
@@ -772,6 +776,11 @@ function resolveFileResource(fileRoot: string | undefined, resourceId: string): 
   if (objectPath === '') return null;
   if (kind !== 'file_ref' && !isInsideRoot(root, objectPath)) return null;
   if (!existsSync(objectPath)) return null;
+  if (kind === 'file_ref') {
+    const info = statSync(objectPath);
+    if (info.size !== object.size || (typeof object.mtime_ms === 'number' && Math.abs(info.mtimeMs - object.mtime_ms) > 1)) throw new Error(`file resource '${resourceId}' changed since it was referenced`);
+    if (typeof object.sha256 === 'string' && createHash('sha256').update(readFileSync(objectPath)).digest('hex') !== object.sha256) throw new Error(`file resource '${resourceId}' hash mismatch`);
+  }
   const mount = index.mounts.find((item) => item.resource_id === resourceId) ?? null;
   return {
     resource_id: object.resource_id,

@@ -15,6 +15,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import type { AppContext, AppManifest, BuilderManifest, CommandManifest, JsonSchema } from '@block-agent/core/app/types.js';
 import type { BlockSnapshot, BlockName, WakeEvent } from '@block-agent/core/core/types.js';
 // The REAL validator consume-refresh uses to check the folded value against the `as`
@@ -273,6 +274,7 @@ describe('Team file resources', () => {
               name: 'source.txt',
               mime_type: 'text/plain',
               size: Buffer.byteLength('hello ref resource'),
+              sha256: createHash('sha256').update('hello ref resource').digest('hex'),
               source_path: sourcePath,
               created_ts: 1,
             },
@@ -293,6 +295,8 @@ describe('Team file resources', () => {
       const result = await cmd.invoke({ resource_id: 'ref_abc' }, makeCtx(app, makeState()), { invoker: 'agent' });
       expect(result.ok).toBe(true);
       expect((result.data as { text: string }).text).toBe('hello ref resource');
+      writeFileSync(sourcePath, 'changed ref resource', 'utf8');
+      const changed = await cmd.invoke({ resource_id: 'ref_abc' }, makeCtx(app, makeState()), { invoker: 'agent' }); expect(changed.ok).toBe(false); expect(changed.error).toContain('changed since it was referenced');
     } finally {
       rmSync(fileRoot, { recursive: true, force: true });
     }
