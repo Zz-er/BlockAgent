@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { AppRegistry, AppRenderReserveError } from '../src/app/registry.js';
+import { AppRegistry } from '../src/app/registry.js';
 import { Operations } from '../src/core/operations.js';
 import { Renderer } from '../src/core/renderer.js';
 import { BlockTree } from '../src/core/block.js';
@@ -492,7 +492,7 @@ describe('memory builders — byte-identical rendering (INV #1 / #16)', () => {
     }
   });
 
-  it('缺陷1: the real memory app charges the reserve PER-BLOCK (6 blocks × ceiling), not 1×', () => {
+  it('the real memory app warns with the PER-BLOCK reserve charge without blocking install', () => {
     // Concrete coverage of the per-block charge against the REAL memory manifest (not a
     // synthetic N-block stub): memory renders 6 blocks (pinned/notes/user/recalled/index + the
     // P1#1 pressure nudge), so its reserve charge is 6 × MEMORY_RENDER_CEILING_BYTES. A
@@ -502,10 +502,12 @@ describe('memory builders — byte-identical rendering (INV #1 / #16)', () => {
     try {
       const sixBlockCharge = 6 * MEMORY_RENDER_CEILING_BYTES;
 
-      // R one byte short of the 6-block charge → install REJECTED (proves it charges 6×, not 1×).
+      // R one byte short of the 6-block charge produces an operator warning but remains runnable.
       const tight = new AppRegistry();
       tight.render_reserve_bytes = sixBlockCharge - 1;
-      expect(() => tight.install(new MemoryApp({ dir }).manifest())).toThrow(AppRenderReserveError);
+      const tightResult = tight.install(new MemoryApp({ dir }).manifest());
+      expect(tightResult.warnings[0]).toContain(`render_ceiling_bytes ${sixBlockCharge}`);
+      expect(tight.get('memory')).not.toBeNull();
 
       // R exactly the 6-block charge → admitted.
       const ok = new AppRegistry();
@@ -513,13 +515,12 @@ describe('memory builders — byte-identical rendering (INV #1 / #16)', () => {
       expect(() => ok.install(new MemoryApp({ dir }).manifest())).not.toThrow();
       expect(ok.get('memory')).not.toBeNull();
 
-      // Sanity: a 1×-ceiling reserve (what the OLD per-app charge would have allowed) is NOT
-      // enough — the regression the per-block fix closes.
+      // A 1× reserve still reports the full 6× charge rather than silently under-counting it.
       const oldWrong = new AppRegistry();
-      oldWrong.render_reserve_bytes = MEMORY_RENDER_CEILING_BYTES; // 1× — the buggy sizing
-      expect(() => oldWrong.install(new MemoryApp({ dir }).manifest())).toThrow(
-        AppRenderReserveError,
-      );
+      oldWrong.render_reserve_bytes = MEMORY_RENDER_CEILING_BYTES;
+      const warned = oldWrong.install(new MemoryApp({ dir }).manifest());
+      expect(warned.warnings[0]).toContain(`render_ceiling_bytes ${sixBlockCharge}`);
+      expect(oldWrong.get('memory')).not.toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
