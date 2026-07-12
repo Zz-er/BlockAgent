@@ -24,10 +24,10 @@ afterEach(async () => {
   cleanup = [];
 });
 
-async function startServer(): Promise<{ transport: WsTransport; host: SessionHost; agent: LaunchedAgent }> {
+async function startServer(controlToken?: string): Promise<{ transport: WsTransport; host: SessionHost; agent: LaunchedAgent }> {
   const agent = await launch(mockConfig());
   const host = new SessionHost(agent);
-  const transport = await startWsTransport(host, { port: 0 });
+  const transport = await startWsTransport(host, { port: 0, ...(controlToken === undefined ? {} : { controlToken }) });
   cleanup.push(() => transport.close(), () => host.close());
   return { transport, host, agent };
 }
@@ -125,5 +125,13 @@ describe('WS transport — frame round-trip end to end', () => {
     client.send({ kind: 'hello', v: '0', client: 'x', understands: [] });
     const caps = await client.waitFor('capabilities');
     expect(caps.kind).toBe('capabilities');
+  });
+
+  it('accepts a token-gated structured wake without using submit', async () => {
+    const { transport } = await startServer('control-secret');
+    const denied = await fetch(`http://127.0.0.1:${transport.port}/control/wake`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-1' }) });
+    expect(denied.status).toBe(401);
+    const accepted = await fetch(`http://127.0.0.1:${transport.port}/control/wake`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-block-agent-control': 'control-secret' }, body: JSON.stringify({ source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-1' }) });
+    expect(accepted.status).toBe(202);
   });
 });

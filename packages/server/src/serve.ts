@@ -29,6 +29,8 @@ export interface ServeOptions {
    * membrane is deferred to D4 §7-4). Absent + loopback (the default) is the v0 local case.
    */
   authenticate?: AuthenticateFn;
+  /** Random secret for the loopback-only structured wake endpoint. */
+  controlToken?: string;
 }
 
 /** A running server: the host, the WS transport, and a combined shutdown. */
@@ -61,6 +63,7 @@ export async function serve(config: LauncherConfig, opts: ServeOptions): Promise
     // Serve the §8 liveness probe (GET /health) on the same port, reading the host's
     // runtime snapshot. Always wired — it exposes only liveness counters (no tree content).
     health: () => host.health(),
+    ...(opts.controlToken !== undefined ? { controlToken: opts.controlToken } : {}),
   });
   return {
     host,

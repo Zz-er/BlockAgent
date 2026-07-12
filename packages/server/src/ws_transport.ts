@@ -16,6 +16,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -72,6 +73,8 @@ export interface WsTransportOptions {
    * no HTTP route is served (every request 426-upgrades, the prior WS-only behavior).
    */
   health?: () => HealthSnapshot;
+  /** Random per-instance secret required by the loopback control wake endpoint. */
+  controlToken?: string;
 }
 
 /** Loopback hosts that need no auth membrane in v0 (a local operator connection, §4.3). */
@@ -165,7 +168,7 @@ export function startWsTransport(
     // port (D6 §8 seam 3). `ws` would otherwise create its own bare server; we pass ours so a
     // plain HTTP request can be answered (health) while upgrades still reach the WS server.
     const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-      handleHttp(req, res, opts.health);
+      void handleHttp(req, res, host, opts.health, opts.controlToken);
     });
     const wss = new WebSocketServer({ server: httpServer });
 
@@ -240,11 +243,13 @@ export function startWsTransport(
  * (404 too), preserving the prior WS-only posture. A throwing probe degrades to 500 rather
  * than crashing the server loop. No auth: the probe is read-only liveness, no tree content.
  */
-function handleHttp(
+async function handleHttp(
   req: IncomingMessage,
   res: ServerResponse,
+  host: SessionHost,
   health: (() => HealthSnapshot) | undefined,
-): void {
+  controlToken: string | undefined,
+): Promise<void> {
   // Strip any query string; we only match the path.
   const path = (req.url ?? '').split('?')[0];
   if (health !== undefined && req.method === 'GET' && path === '/health') {
@@ -258,6 +263,24 @@ function handleHttp(
     }
     return;
   }
+  if (req.method === 'POST' && path === '/control/wake') {
+    if (controlToken === undefined || !safeSecret(req.headers['x-block-agent-control'], controlToken)) {
+      res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"unauthorized"}'); return;
+    }
+    try {
+      const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+      const source = requiredControlString(body['source'], 'source'); const reason = optionalControlString(body['reason'], 'reason'); const ref = optionalControlString(body['ref'], 'ref');
+      host.dispatchExternalWake({ kind: 'app_event', source, ...(reason === undefined ? {} : { reason }), ...(ref === undefined ? {} : { ref }) });
+      res.writeHead(202, { 'content-type': 'application/json' }); res.end('{"ok":true}'); return;
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' }); res.end('{"error":"invalid wake event"}'); return;
+    }
+  }
   res.writeHead(404, { 'content-type': 'application/json' });
   res.end('{"error":"not found"}');
 }
+
+function safeSecret(value: string | string[] | undefined, expected: string): boolean { if (typeof value !== 'string') return false; const a = Buffer.from(value); const b = Buffer.from(expected); return a.length === b.length && timingSafeEqual(a, b); }
+function requiredControlString(value: unknown, name: string): string { if (typeof value !== 'string' || value.trim() === '' || value.length > 256) throw new Error(`${name} invalid`); return value.trim(); }
+function optionalControlString(value: unknown, name: string): string | undefined { return value === undefined ? undefined : requiredControlString(value, name); }
+async function readBody(req: IncomingMessage): Promise<string> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { const buffer = Buffer.from(chunk); size += buffer.length; if (size > 16 * 1024) throw new Error('body too large'); chunks.push(buffer); } return Buffer.concat(chunks).toString('utf8'); }

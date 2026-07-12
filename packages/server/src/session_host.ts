@@ -181,6 +181,11 @@ export class SessionHost {
     return () => this.sinks.delete(sink);
   }
 
+  /** Deliver a trusted control-plane wake without creating a synthetic chat message. */
+  dispatchExternalWake(event: Extract<WakeEvent, { kind: 'app_event' }>): void {
+    this.agent.registry.wakeHook?.(event);
+  }
+
   /** Fan one outbound frame to every subscribed sink, isolating a throwing sink. */
   private broadcast(frame: OutboundFrame): void {
     for (const sink of this.sinks) {

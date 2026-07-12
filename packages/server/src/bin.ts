@@ -119,7 +119,7 @@ export async function main(
 
   let server: RunningServer;
   try {
-    server = await serve(config, { port, host });
+    server = await serve(config, { port, host, ...(env['BLOCK_AGENT_CONTROL_TOKEN'] ? { controlToken: env['BLOCK_AGENT_CONTROL_TOKEN'] } : {}) });
   } catch (err) {
     // A missing provider key (or a non-loopback bind without auth) surfaces here. Print
     // actionable guidance to stderr and exit non-zero — never a key value.
