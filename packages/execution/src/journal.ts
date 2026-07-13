@@ -15,8 +15,7 @@ import {
   unionCompletionContracts,
 } from './model.js';
 import {
-  assertCommandReceiptMatchesAuthority,
-  observationAuthoritySnapshot,
+  assertObservationEventMatchesAuthority,
   type ObservationAppendAuthority,
 } from './observation_authority.js';
 import type {
@@ -53,6 +52,7 @@ export class ExecutionJournal {
     const initialEvents = options.initial_events ?? [];
     for (const event of initialEvents) {
       const immutableEvent = immutableClone(event);
+      assertObservationEventMatchesAuthority(immutableEvent, options.observation_authority);
       this.#state = reduceExecutionEvent(this.#state, immutableEvent);
       this.#events = Object.freeze([...this.#events, immutableEvent]);
     }
@@ -81,10 +81,16 @@ export class ExecutionJournal {
   appendEvent(
     event: UnhashedExecutionEventEnvelopeV1,
   ): Promise<ExecutionEventEnvelopeV1> {
-    if (isManagedObservationEvent(event)) {
+    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
+    try {
+      eventSnapshot = immutableClone(event);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (isManagedObservationEvent(eventSnapshot)) {
       return Promise.reject(new Error('managed observation events require an authoritative append capability'));
     }
-    return this.enqueueEvent(event);
+    return this.enqueueSnapshot(eventSnapshot);
   }
 
   appendAuthoritativeEvent(
@@ -94,31 +100,26 @@ export class ExecutionJournal {
     if (authority !== this.#options.observation_authority) {
       return Promise.reject(new Error('invalid authoritative append capability'));
     }
-    if (!isManagedObservationEvent(event)) {
-      return Promise.reject(new Error('authoritative append lane only accepts managed observation events'));
-    }
-    if (event.payload.type === 'command.receipt_committed') {
-      try {
-        assertCommandReceiptMatchesAuthority(
-          event.payload.receipt,
-          observationAuthoritySnapshot(authority),
-        );
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    }
-    return this.enqueueEvent(event);
-  }
-
-  private enqueueEvent(
-    event: UnhashedExecutionEventEnvelopeV1,
-  ): Promise<ExecutionEventEnvelopeV1> {
     let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
     try {
       eventSnapshot = immutableClone(event);
     } catch (error) {
       return Promise.reject(error);
     }
+    if (!isManagedObservationEvent(eventSnapshot)) {
+      return Promise.reject(new Error('authoritative append lane only accepts managed observation events'));
+    }
+    try {
+      assertObservationEventMatchesAuthority(eventSnapshot, authority);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.enqueueSnapshot(eventSnapshot);
+  }
+
+  private enqueueSnapshot(
+    eventSnapshot: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
     const result = this.#operationQueue.then(() => this.append(eventSnapshot));
     this.#operationQueue = result.then(() => undefined, () => undefined);
     return result;

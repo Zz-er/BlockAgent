@@ -13,10 +13,12 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 import { AgentRuntime } from '@block-agent/core/runtime/agent_runtime.js';
 import { MockProvider } from '@block-agent/core/provider/mock.js';
+import type { ModelProvider, SendOpts } from '@block-agent/core/provider/types.js';
 import type { BuilderRegistry } from '@block-agent/core/app/types.js';
-import type { Operations, Renderer } from '@block-agent/core/core/types.js';
+import type { Operations, RenderedPrompt, Renderer } from '@block-agent/core/core/types.js';
 import { JsonlExecutionJournal, createNodeJournalIo } from '../src/jsonl_journal.js';
 import type { JournalIo } from '../src/jsonl_journal.js';
+import { ExecutionJournal } from '../src/journal.js';
 import {
   DurableObservationCommitter,
   type DiagnosticTraceSink,
@@ -290,6 +292,101 @@ describe('durable observation barrier', () => {
     await journal.close();
   });
 
+  it.each([
+    ['synchronous throw', () => { throw new Error('generation consumer failed'); }],
+    ['asynchronous rejection', async () => { throw new Error('generation consumer failed'); }],
+  ])('releases the authority queue after a generation consumer %s', async (_label, consumer) => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const port = committer(journal);
+    await port.commit_observation(request());
+
+    await expect(port.with_generation_projection('run-1', consumer)).rejects.toThrow(
+      'generation consumer failed',
+    );
+    await expect(port.commit_command_receipt({
+      version: 1,
+      command: {
+        name: 'effects.inspect',
+        args: { query: 'after-failure', profile: { private: 'secret', visible: 'visible' } },
+      },
+      envelope: {
+        ...ENVELOPE, turn_id: 'turn-2', call_id: 'call-2', idempotency_key: 'key-2',
+      },
+      receipt: {
+        kind: 'succeeded', call_id: 'call-2',
+        result: { value: 'committed', profile: { private: 'secret', visible: 'visible' } },
+      },
+    })).resolves.toMatchObject({ call_id: 'call-2', committed: true });
+    await journal.close();
+  });
+
+  it('releases a real generation lease after provider send_failed so a queued receipt continues', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const port = committer(journal);
+    await port.commit_observation(request());
+    const entered = deferred();
+    const release = deferred();
+    const baseProvider = new MockProvider([{}]);
+    const provider: ModelProvider = {
+      id: baseProvider.id,
+      capabilities: baseProvider.capabilities,
+      thinking_adapter: baseProvider.thinking_adapter,
+      estimateTokens: baseProvider.estimateTokens.bind(baseProvider),
+      cache_hint: baseProvider.cache_hint.bind(baseProvider),
+      send: async function* (_prompt: RenderedPrompt, _options: SendOpts) {
+        entered.resolve();
+        await release.promise;
+        throw new Error('provider transport failed');
+      },
+    };
+    const runtime = new AgentRuntime({
+      operations: { snapshot: () => ({}) } as unknown as Operations,
+      renderer: {
+        render: async () => ({
+          segments: [], snapshot_hash: 'snapshot-1', segment_hashes: new Map(),
+        }),
+      },
+      provider,
+      registry: { registerSystemBuilder: () => undefined } as unknown as BuilderRegistry,
+      execution_driver: {
+        execute_admission: async () => ({ wake_seq: 1, stop_reason: 'completed', turns: 0 }),
+      },
+      observation_commit_port: port,
+    });
+
+    const generation = runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'run-1', turn_id: 'turn-2',
+    });
+    await entered.promise;
+    const queuedReceipt = runtime.commit_command_receipt({
+      version: 1,
+      command: {
+        name: 'effects.inspect',
+        args: { query: 'queued', profile: { private: 'secret', visible: 'visible' } },
+      },
+      envelope: {
+        ...ENVELOPE, turn_id: 'turn-2', call_id: 'call-2', idempotency_key: 'key-2',
+      },
+      receipt: {
+        kind: 'succeeded', call_id: 'call-2',
+        result: { value: 'committed', profile: { private: 'secret', visible: 'visible' } },
+      },
+    });
+    await Promise.resolve();
+    expect(journal.state.command_receipts_by_call_id['call-2']).toBeUndefined();
+
+    release.resolve();
+    await expect(generation).resolves.toMatchObject({
+      kind: 'send_failed', turn_id: 'turn-2', error: 'provider transport failed',
+    });
+    await expect(queuedReceipt).resolves.toMatchObject({ call_id: 'call-2', committed: true });
+    await journal.close();
+  });
+
   it('publishes neither projection nor receipt while write or datasync is pending', async () => {
     const root = await tempRoot();
     const base = testIo();
@@ -379,6 +476,23 @@ describe('durable observation barrier', () => {
     await expect(port.commit_observation(request())).rejects.toThrow('observation sync fault');
     expect(() => journal.state).toThrow('poisoned');
     await expect(port.commit_observation(request())).rejects.toThrow('poisoned');
+    await expect(port.with_generation_projection('run-1', async (value) => value)).rejects.toThrow(
+      'poisoned',
+    );
+    await expect(port.commit_command_receipt({
+      version: 1,
+      command: {
+        name: 'effects.inspect',
+        args: { query: 'after-poison', profile: { private: 'secret', visible: 'visible' } },
+      },
+      envelope: {
+        ...ENVELOPE, turn_id: 'turn-2', call_id: 'call-2', idempotency_key: 'key-2',
+      },
+      receipt: {
+        kind: 'succeeded', call_id: 'call-2',
+        result: { value: 'blocked', profile: { private: 'secret', visible: 'visible' } },
+      },
+    })).rejects.toThrow('poisoned');
     await journal.close();
   });
 });
@@ -576,6 +690,104 @@ describe('observation binding and recovery', () => {
 });
 
 describe('observation serialization and replay authority', () => {
+  it.each([
+    ['missing authority', undefined, /observation authority/],
+    ['mismatched authority', createObservationAppendAuthority({
+      managed_declarations: {
+        'effects.inspect': { effect: 'read', idempotency: 'intrinsic', reconciliation: 'none' },
+      },
+    }), /does not match observation authority/],
+  ])('rejects constructor replay with %s', async (_label, authority, expected) => {
+    const root = await tempRoot();
+    const source = await open(root);
+    await seedCommand(source);
+    await committer(source).commit_observation(request());
+    const initialEvents = source.events;
+    await source.close();
+
+    expect(() => new ExecutionJournal({
+      journal_id: 'journal-1', create_id: ids(), hash_event: () => 'unused',
+      initial_events: initialEvents,
+      ...(authority === undefined ? {} : { observation_authority: authority }),
+    })).toThrow(expected);
+  });
+
+  it('rejects observation-only constructor replay without authority before reducer binding', async () => {
+    const root = await tempRoot();
+    const source = await open(root);
+    await seedCommand(source);
+    await committer(source).commit_observation(request());
+    const observation = source.events.find(
+      (candidate) => candidate.payload.type === 'observation.receipt_committed',
+    )!;
+    await source.close();
+
+    expect(() => new ExecutionJournal({
+      journal_id: 'journal-1', create_id: ids(), hash_event: () => 'unused',
+      initial_events: [observation],
+    })).toThrow('observation authority');
+  });
+
+  it('rejects observation-only constructor replay when its command is absent from the authority snapshot', async () => {
+    const root = await tempRoot();
+    const source = await open(root);
+    await seedCommand(source);
+    await committer(source).commit_observation(request());
+    const observation = source.events.find(
+      (candidate) => candidate.payload.type === 'observation.receipt_committed',
+    )!;
+    await source.close();
+    const mismatched = createObservationAppendAuthority({
+      managed_declarations: {
+        'other.inspect': { effect: 'read', idempotency: 'intrinsic', reconciliation: 'none' },
+      },
+    });
+
+    expect(() => new ExecutionJournal({
+      journal_id: 'journal-1', create_id: ids(), hash_event: () => 'unused',
+      initial_events: [observation], observation_authority: mismatched,
+    })).toThrow('observation receipt command does not match observation authority');
+  });
+
+  it('snapshots once before generic-lane classification so a changing type getter cannot bypass it', async () => {
+    const root = await tempRoot();
+    const source = await open(root);
+    await seedCommand(source);
+    const authority = authorityOf(source);
+    const initialEvents = source.events;
+    const stored = source.state.command_receipts_by_call_id['call-1']!;
+    const { command_receipt_event_id: _eventId, journal_seq: _seq, ...record } = stored;
+    await source.close();
+    const direct = new ExecutionJournal({
+      journal_id: 'journal-1', create_id: ids(), hash_event: () => 'hash-next',
+      initial_events: initialEvents, observation_authority: authority,
+    });
+    let reads = 0;
+    const payload = {
+      get type() {
+        reads += 1;
+        return reads === 1 ? 'run.started' : 'command.receipt_committed';
+      },
+      receipt: {
+        ...record,
+        envelope: {
+          ...record.envelope, turn_id: 'turn-2', call_id: 'call-2', idempotency_key: 'key-2',
+        },
+        receipt: { ...record.receipt, call_id: 'call-2' },
+      },
+    };
+    const candidate = {
+      format_version: EXECUTION_FORMAT_VERSION,
+      journal_id: 'journal-1', seq: direct.state.seq + 1, event_id: 'event-changing-type',
+      aggregate_id: 'objective-1', causation_id: 'call-2', payload,
+      previous_hash: direct.state.hash,
+    } as unknown as UnhashedExecutionEventEnvelopeV1;
+
+    await expect(direct.appendEvent(candidate)).rejects.toThrow();
+    expect(direct.state.command_receipts_by_call_id['call-2']).toBeUndefined();
+    expect(reads).toBe(1);
+  });
+
   it('keeps the append capability non-serializable', () => {
     const authority = createObservationAppendAuthority({
       managed_declarations: { 'effects.inspect': COMMAND.declaration },

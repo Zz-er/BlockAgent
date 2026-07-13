@@ -25,9 +25,7 @@ import {
   upcastExecutionEventEnvelopeAfterHashVerification,
 } from './model.js';
 import {
-  assertCommandReceiptMatchesAuthority,
   createObservationAppendAuthority,
-  observationAuthoritySnapshot,
   type ObservationAppendAuthority,
 } from './observation_authority.js';
 import type {
@@ -204,12 +202,6 @@ export class JsonlExecutionJournal {
       const events = parseAndVerifyJournal(raw.subarray(0, completeLength), options.journal_id);
       const observationAuthority = options.observation_authority
         ?? createObservationAppendAuthority({ managed_declarations: {} });
-      const authoritySnapshot = observationAuthoritySnapshot(observationAuthority);
-      for (const event of events) {
-        if (event.payload.type === 'command.receipt_committed') {
-          assertCommandReceiptMatchesAuthority(event.payload.receipt, authoritySnapshot);
-        }
-      }
       const snapshotCursor = await validatedSnapshotCursor(
         io,
         join(canonicalDirectory, 'snapshot.json'),
@@ -304,12 +296,6 @@ export class JsonlExecutionJournal {
       this.assertAuthoritative();
       if (authority !== this.#observationAuthority) {
         throw new Error('invalid observation authoritative append capability');
-      }
-      if (event.payload.type === 'command.receipt_committed') {
-        assertCommandReceiptMatchesAuthority(
-          event.payload.receipt,
-          observationAuthoritySnapshot(authority),
-        );
       }
       eventSnapshot = immutableClone(event);
     } catch (error) {

@@ -1,6 +1,11 @@
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 
-import { immutableClone, type CommandReceiptRecordV1 } from './model.js';
+import {
+  immutableClone,
+  type CommandReceiptRecordV1,
+  type ExecutionEventEnvelopeV1,
+  type UnhashedExecutionEventEnvelopeV1,
+} from './model.js';
 
 const BUILTIN_CREDENTIAL_KEYS = [
   'access_token', 'api_key', 'apikey', 'authorization', 'cookie', 'credential',
@@ -58,6 +63,23 @@ export function assertCommandReceiptMatchesAuthority(
   if (!sameDeclaration(receipt.declaration, declaration)
       || !sameStrings(receipt.sanitization.credential_keys, snapshot.credential_keys)) {
     throw new Error('command receipt sanitization metadata does not match observation authority');
+  }
+}
+
+export function assertObservationEventMatchesAuthority(
+  event: ExecutionEventEnvelopeV1 | UnhashedExecutionEventEnvelopeV1,
+  authority: ObservationAppendAuthority | undefined,
+): void {
+  if (event.payload.type !== 'command.receipt_committed'
+      && event.payload.type !== 'observation.receipt_committed') return;
+  if (authority === undefined) {
+    throw new Error('managed observation event replay requires observation authority');
+  }
+  const snapshot = observationAuthoritySnapshot(authority);
+  if (event.payload.type === 'command.receipt_committed') {
+    assertCommandReceiptMatchesAuthority(event.payload.receipt, snapshot);
+  } else if (snapshot.managed_declarations[event.payload.receipt.command_name] === undefined) {
+    throw new Error('observation receipt command does not match observation authority');
   }
 }
 
