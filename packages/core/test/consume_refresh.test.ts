@@ -437,7 +437,11 @@ describe('consume-refresh (real runtime + Operations + registry + renderer)', ()
       [makeCountProvider({ id: 'prov', contract: COUNT_SUM.name, value: 1 })],
       [COUNT_SUM],
     );
-    await expect(w.runtime.on_wake(WAKE)).resolves.toBeUndefined();
+    await expect(w.runtime.on_wake(WAKE)).resolves.toEqual({
+      wake_seq: 1,
+      stop_reason: 'completed',
+      turns: 1,
+    });
     expect(w.runtime.state.kind).toBe('idle');
   });
 

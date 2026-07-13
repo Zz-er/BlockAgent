@@ -441,6 +441,23 @@ export interface RuntimeErrorEvent {
   spawn_depth: number;
 }
 
+/** Deterministic reason the legacy wake loop stopped. */
+export type RuntimeStopReason =
+  | 'completed'
+  | 'yielded'
+  | 'max_turns'
+  | 'no_progress'
+  | 'approval_required'
+  | 'provider_failed'
+  | 'internal_error';
+
+/** Result of one legacy AgentRuntime wake loop. */
+export interface WakeResult {
+  wake_seq: number;
+  stop_reason: RuntimeStopReason;
+  turns: number;
+}
+
 /**
  * TurnEndReason — which branch of the runtime's turn loop ended a turn (one value per
  * real exit; see AgentRuntime.runTurn / on_wake). Feeds TurnRecord.ended_by.

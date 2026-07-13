@@ -40,6 +40,7 @@ import type {
   TurnEndReason,
   TurnRecord,
   WakeEvent,
+  WakeResult,
 } from '../core/types.js';
 import type {
   ModelProvider,
@@ -213,6 +214,11 @@ class ProviderSendTimeoutError extends Error {
  * its previous state). 200ms matches the RPC channel's default deadline (rpc/channel).
  */
 const CONSUME_PULL_DEADLINE_MS = 200;
+
+interface LegacyTurnResult {
+  progressed: boolean;
+  stop_reason?: WakeResult['stop_reason'];
+}
 
 /**
  * AgentRuntime — the §8.1 state machine + the §4.2 commands-only main loop.
@@ -452,7 +458,7 @@ export class AgentRuntime {
    * turn's commands mutate the tree, and the agent gets to see the result next
    * turn (e.g. a tool_result block, or the commands-only feedback block).
    */
-  async on_wake(event: WakeEvent): Promise<void> {
+  async on_wake(event: WakeEvent): Promise<WakeResult> {
     // idle is the only state from which a fresh wake starts a turn loop. If we are
     // parked (waiting_external / paused_for_approval) a wake is the resumption
     // signal for that park; we fall through into the loop either way, but never
@@ -464,7 +470,7 @@ export class AgentRuntime {
       // return-to-idle below. Coalesced: the most-recent wake wins (one extra loop sees
       // every already-applied tree change), so a burst can never queue unboundedly.
       this.pending_wake = event;
-      return;
+      return { wake_seq: this._wake_seq, stop_reason: 'completed', turns: 0 };
     }
 
     this.state = { kind: 'running', current_event: event };
@@ -478,19 +484,23 @@ export class AgentRuntime {
     this.wake_signatures = new Set<string>();
     this.stall_turns = 0;
 
+    let turns = 0;
+    let stop_reason: WakeResult['stop_reason'] = 'completed';
     try {
-      let turns = 0;
       // Loop: each turn renders the current tree and processes the response.
       // We stop when a turn neither invoked a command nor queued feedback —
       // i.e. the agent had nothing more to do.
       for (;;) {
-        if (turns >= this.max_turns_per_wake) break;
+        if (turns >= this.max_turns_per_wake) {
+          stop_reason = 'max_turns';
+          break;
+        }
         turns += 1;
         this._turn_index = turns;
 
-        let progressed: boolean;
+        let turn_result: LegacyTurnResult;
         try {
-          progressed = await this.runTurn();
+          turn_result = await this.runTurn();
         } catch (err) {
           // Safety net for an unexpected turn failure OUTSIDE the send path (which
           // runTurn already catches and reports as phase 'send'). Surface it and end
@@ -498,14 +508,20 @@ export class AgentRuntime {
           // the runtime in 'running'.
           this.emitError(err, 'turn');
           this.emitTurn(this.turnEnvelope('turn_error'));
+          stop_reason = 'internal_error';
           break;
+        }
+        if (turn_result.stop_reason !== undefined) {
+          stop_reason = turn_result.stop_reason;
         }
 
         // If the turn parked the runtime (approval pending), stop the loop here;
         // resumption happens via a later on_wake once the approval resolves.
         // (read via stateKind() so TS does not narrow away the mutation runTurn
         // performed — `this.state` was 'running' on entry but runTurn may park.)
-        if (this.stateKind() === 'paused_for_approval') return;
+        if (this.stateKind() === 'paused_for_approval') {
+          return { wake_seq: this._wake_seq, stop_reason, turns };
+        }
 
         // Stall-guard (§8.1): a THIRD early-exit, alongside max_turns (:429) and
         // !progressed below. runTurn set `stall_turns` per turn (incremented on a
@@ -513,9 +529,12 @@ export class AgentRuntime {
         // already projected the loop-feedback nudge; on the 2nd CONSECUTIVE stall we
         // break the wake (the agent ignored the nudge), bounding a runaway to ~3 turns
         // instead of max_turns. The loop feedback persists and projects next wake.
-        if (this.stall_turns >= 2) break;
+        if (this.stall_turns >= 2) {
+          stop_reason = 'no_progress';
+          break;
+        }
 
-        if (!progressed) break;
+        if (!turn_result.progressed) break;
       }
     } finally {
       // Only return to idle if we did not park. (A park already set state and
@@ -538,6 +557,7 @@ export class AgentRuntime {
       this.pending_wake = null;
       await this.on_wake(next);
     }
+    return { wake_seq: this._wake_seq, stop_reason, turns };
   }
 
   /**
@@ -547,7 +567,7 @@ export class AgentRuntime {
    * meaning another turn is warranted; false if the agent produced no commands and
    * no feedback (it is done).
    */
-  private async runTurn(): Promise<boolean> {
+  private async runTurn(): Promise<LegacyTurnResult> {
     // 0) Consume-refresh (§3.5 / R-4): BEFORE the snapshot, pull each consumer App's
     //    declared contracts from their providers and fold the merged result into the
     //    consumer's state[as]. It runs OUTSIDE the builder sandbox and BEFORE the
@@ -563,6 +583,7 @@ export class AgentRuntime {
     //    being a frozen COW capture (INV #1).
     const snapshot = this.ops.snapshot();
     const prompt = await this.renderer.render(snapshot);
+    this.pending_feedback = null;
     // Telemetry copied straight off the render OUTPUT (no re-hash, no re-render) for
     // this turn's TurnRecord. Captured here so even a failed send still reports the
     // prompt it tried to send (INV #1 untouched — this reads render output).
@@ -602,7 +623,7 @@ export class AgentRuntime {
     } catch (err) {
       this.emitError(err, 'send');
       this.emitTurn({ ...this.turnEnvelope('send_error'), ...telemetry });
-      return false;
+      return { progressed: false, stop_reason: 'provider_failed' };
     } finally {
       if (idleTimer !== null) clearTimeout(idleTimer);
     }
@@ -646,7 +667,7 @@ export class AgentRuntime {
     if (tool_calls.length > 0) progressed = true;
     if (parked) {
       this.emitTurn({ ...this.turnEnvelope('parked'), ...telemetry, ...usage });
-      return true; // parked → caller stops the loop; resumed via on_wake.
+      return { progressed: true, stop_reason: 'approval_required' };
     }
     // The agent finished responding (a command set end_turn): stop the loop and return to
     // idle to await the next event, instead of running another turn and re-replying.
@@ -657,7 +678,7 @@ export class AgentRuntime {
       this.stall_turns = 0;
       this.pending_loop_feedback = null;
       this.emitTurn({ ...this.turnEnvelope(yielded ? 'yield' : 'reply'), ...telemetry, ...usage });
-      return false;
+      return { progressed: false, stop_reason: yielded ? 'yielded' : 'completed' };
     }
 
     // Stall-guard verdict (§8.1): this turn made NO progress iff it issued tool_calls
@@ -692,7 +713,7 @@ export class AgentRuntime {
         ? 'tool_calls'
         : 'idle';
     this.emitTurn({ ...this.turnEnvelope(ended_by), ...telemetry, ...usage });
-    return progressed;
+    return { progressed };
   }
 
   /**
@@ -1071,11 +1092,10 @@ export class AgentRuntime {
     for (const call of tool_calls) {
       const result = await this.invokeCommand(call, invoker);
       if (result === 'parked') return { parked: true, end_turn, yielded };
-      if (result === 'end_turn') end_turn = true;
+      if (result === 'end_turn') return { parked: false, end_turn: true, yielded: false };
       // A silent yield (base.end_turn) also ends the turn, but reports as 'yield'.
       if (result === 'yield') {
-        end_turn = true;
-        yielded = true;
+        return { parked: false, end_turn: true, yielded: true };
       }
     }
     return { parked: false, end_turn, yielded };

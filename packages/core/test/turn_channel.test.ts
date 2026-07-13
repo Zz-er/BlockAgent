@@ -196,7 +196,11 @@ describe('onTurn — per-turn telemetry channel', () => {
     });
     runtime.onTurn((r) => good.push(r));
 
-    await expect(runtime.on_wake(WAKE)).resolves.toBeUndefined();
+    await expect(runtime.on_wake(WAKE)).resolves.toEqual({
+      wake_seq: 1,
+      stop_reason: 'completed',
+      turns: 2,
+    });
 
     expect(good.map((r) => r.ended_by)).toEqual(['tool_calls', 'idle']);
     expect(runtime.state.kind).toBe('idle');

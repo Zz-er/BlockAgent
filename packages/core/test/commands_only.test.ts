@@ -89,7 +89,7 @@ async function seedAndRenderText(
 }
 
 describe('commands-only', () => {
-  it('rejects plain text and writes the feedback block', async () => {
+  it('rejects plain text and shows feedback for exactly the corrective render', async () => {
     // Turn 1: the model returns ONLY plain text (a commands-only violation).
     // Turn 2: it returns nothing, so the loop ends after writing feedback.
     const provider = new MockProvider([
@@ -97,16 +97,21 @@ describe('commands-only', () => {
       {},
     ]);
     const { ops, runtime, builders, renderer } = wire(provider);
+    await seedAndRenderText(ops, runtime, builders, renderer);
 
     await runtime.on_wake(WAKE);
 
+    const correctiveText = provider.last_prompt?.segments
+      .map((s) => (typeof s.rendered === 'string' ? s.rendered : ''))
+      .join('\n') ?? '';
+    expect(correctiveText).toContain(COMMANDS_ONLY_FEEDBACK_BLOCK);
+    expect(correctiveText).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+
     // B1: the runtime no longer writes the feedback block to the tree — it sets state
-    // that its system builder PROJECTS. Seed the placeholders + render: the feedback
-    // text must appear in the rendered prompt (what the agent sees next turn), under
-    // the runtime:commands_only_feedback block.
+    // that its system builder projects into the corrective prompt above. A later
+    // render must not repeat the consumed feedback.
     const text = await seedAndRenderText(ops, runtime, builders, renderer);
-    expect(text).toContain(COMMANDS_ONLY_FEEDBACK_BLOCK);
-    expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+    expect(text).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
 
     // And the runtime is back to idle (it parked nowhere).
     expect(runtime.state.kind).toBe('idle');
@@ -244,7 +249,11 @@ describe('error channel (a failed turn surfaces instead of silent no-op)', () =>
     const provider = new MockProvider([]);
     const { runtime } = wire(provider);
 
-    await expect(runtime.on_wake(WAKE)).resolves.toBeUndefined();
+    await expect(runtime.on_wake(WAKE)).resolves.toEqual({
+      wake_seq: 1,
+      stop_reason: 'provider_failed',
+      turns: 1,
+    });
     expect(runtime.state.kind).toBe('idle');
   });
 });
@@ -344,9 +353,9 @@ describe('B1 bookkeeping projection (state → builder, no tree writes)', () => 
     // the feedback block exists in the tree ONLY after the boot seeds its placeholder.
     expect(tree.get(COMMANDS_ONLY_FEEDBACK_BLOCK)).toBeNull();
 
-    // After seeding + render the builder projects the pending feedback text.
+    // The corrective render consumed the runtime-only feedback state.
     const text = await seedAndRenderText(ops, runtime, builders, renderer);
-    expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+    expect(text).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
   it('does NOT convert raw text from an im_proxy wake into im_proxy.reply', async () => {
@@ -378,7 +387,7 @@ describe('B1 bookkeeping projection (state → builder, no tree writes)', () => 
 
     expect(replies).toEqual([]);
     const text = await seedAndRenderText(ops, runtime, builders, renderer);
-    expect(text).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
+    expect(text).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
   it('a clean turn projects nothing — the feedback builder returns null', async () => {
