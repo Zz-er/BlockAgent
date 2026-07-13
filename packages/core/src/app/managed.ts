@@ -52,16 +52,22 @@ export function snapshotManagedCatalogEntry(entry: ManagedCommandCatalogEntry): 
       readonly_handler: entry.readonly,
     });
   }
+  const full_name = entry.full_name;
   const adapter = entry.external;
-  if (!adapter || typeof adapter.dispatch !== 'function' || typeof adapter.status !== 'function') {
-    throw new Error(`managed catalog '${entry.full_name}' external adapter requires dispatch/status`);
+  if (!adapter) {
+    throw new Error(`managed catalog '${full_name}' external adapter requires dispatch/status`);
+  }
+  const dispatch = adapter.dispatch;
+  const status = adapter.status;
+  if (typeof dispatch !== 'function' || typeof status !== 'function') {
+    throw new Error(`managed catalog '${full_name}' external adapter requires dispatch/status`);
   }
   const external_adapter: ManagedExternalAdapter = Object.freeze({
     protocol: snapshotProtocol(adapter.protocol),
-    dispatch: adapter.dispatch.bind(adapter),
-    status: adapter.status.bind(adapter),
+    dispatch: dispatch.bind(adapter),
+    status: status.bind(adapter),
   });
-  return Object.freeze({ full_name: entry.full_name, declaration, external_adapter });
+  return Object.freeze({ full_name, declaration, external_adapter });
 }
 
 /** Correlate static host authority with ordinary command metadata at install. */
@@ -321,6 +327,10 @@ function validateConflict(
   if (!nonEmpty(value.existing_call_id) || value.existing_idempotency_key !== expected.idempotency_key ||
       !isSha256(value.existing_request_sha256)) {
     throw new Error('managed conflict has an invalid existing binding');
+  }
+  if (value.existing_request_sha256 === expected.request_sha256 &&
+      value.existing_call_id !== expected.call_id) {
+    throw new Error('managed conflict digest is inconsistent with its existing call binding');
   }
   if (value.existing_call_id === expected.call_id &&
       value.existing_request_sha256 === expected.request_sha256) {

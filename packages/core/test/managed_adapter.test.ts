@@ -202,6 +202,36 @@ describe('atomic managed external adapter', () => {
     expect(adapter.effects).toBe(1);
   });
 
+  it('maps a dispatch conflict with different call and current digest to uncertainty', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    adapter.dispatch = async (request) => ({
+      ...requestBinding(request),
+      kind: 'conflict',
+      existing_call_id: 'other-call',
+      existing_idempotency_key: request.idempotency_key,
+      existing_request_sha256: request.request_sha256,
+    });
+
+    await expect(operations(registry(adapter)).invoke_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'uncertain', safe_to_retry: false });
+  });
+
+  it('maps a status conflict with different call and current digest to unknown', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    adapter.status = async (request) => ({
+      ...request,
+      kind: 'conflict',
+      existing_call_id: 'other-call',
+      existing_idempotency_key: request.idempotency_key,
+      existing_request_sha256: request.request_sha256,
+    });
+
+    await expect(operations(registry(adapter)).reconcile_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'unknown', safe_to_retry: false });
+  });
+
   it('uses status only for reconciliation and maps not_found to unknown', async () => {
     const adapter = new AtomicInMemoryAdapter();
     const dispatch = vi.spyOn(adapter, 'dispatch');
@@ -300,6 +330,44 @@ describe('atomic managed external adapter', () => {
     invalid.protocol = { ...PROTOCOL, retention: 'expires' };
     expect(() => new AppRegistry({ managed_catalog: [externalEntry(invalid as ManagedExternalAdapter)] })
       .install(manifest())).toThrow(AppManifestError);
+  });
+
+  it('captures each adapter method once before validation and never executes a later getter value', async () => {
+    const validatedDispatch = vi.fn(async (request: ManagedExternalDispatch) => ({
+      ...requestBinding(request), kind: 'receipt' as const, receipt: terminalReceipt(request.call_id),
+    }));
+    const unvalidatedDispatch = vi.fn(async () => { throw new Error('unvalidated dispatch'); });
+    const validatedStatus = vi.fn(async (request: ManagedExternalStatus) => ({
+      ...request, kind: 'not_found' as const,
+    }));
+    const unvalidatedStatus = vi.fn(async () => { throw new Error('unvalidated status'); });
+    let dispatchReads = 0;
+    let statusReads = 0;
+    const adapter = {
+      protocol: { ...PROTOCOL, retention: 'no_expiry' as const },
+      get dispatch() {
+        dispatchReads += 1;
+        return dispatchReads === 1 ? validatedDispatch : unvalidatedDispatch;
+      },
+      get status() {
+        statusReads += 1;
+        return statusReads === 1 ? validatedStatus : unvalidatedStatus;
+      },
+    } as ManagedExternalAdapter;
+    const ops = operations(registry(adapter));
+
+    await expect(ops.invoke_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'receipt' });
+    await expect(ops.reconcile_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'unknown', safe_to_retry: false });
+    expect(dispatchReads).toBe(1);
+    expect(statusReads).toBe(1);
+    expect(validatedDispatch).toHaveBeenCalledOnce();
+    expect(validatedStatus).toHaveBeenCalledOnce();
+    expect(unvalidatedDispatch).not.toHaveBeenCalled();
+    expect(unvalidatedStatus).not.toHaveBeenCalled();
   });
 
   it.each(['file', 'store', 'database', 'outbox', 'git', 'network', 'state'])
