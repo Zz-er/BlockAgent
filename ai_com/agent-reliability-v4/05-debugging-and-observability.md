@@ -12,6 +12,8 @@
 6. 为什么回复、静默、等待、阻塞、失败或停止？
 7. 同样输入能否在隔离环境中复现？
 
+调试系统不是执行事实库。Execution Journal 负责恢复与正确性；本文件的 Trace/API 是 Journal 和运行事件的只读诊断投影。
+
 ## 2. Debug Protocol v1
 
 在 SessionProtocol v0 上兼容扩展，不立即删除现有 frame。采用 **HTTP 只读分页查询 + WS/SSE 可续传事件流**：HTTP 负责稳定读取与接口测试，事件流负责实时 UI。调试控制面不直接在生产会话中执行 replay。
@@ -50,6 +52,9 @@ verification_recorded
 run_waiting
 run_finished
 run_recovered
+final_candidate_received
+delivery_attempted
+delivery_receipted
 ```
 
 统一事件 envelope 使用单会话单调递增 `seq`，并带 `event_id`、`parent_event_id`、`provenance`。客户端重连时提交 `resume_after_seq`，服务端补发缺失事件，避免 Web 依赖偶然到达顺序拼装一次运行。
@@ -69,8 +74,11 @@ interface RunTrace {
   final_summary?: string;
   budget: BudgetSnapshot;
   diagnosis_codes: string[];
+  delivery_status: 'not_required' | 'pending' | 'delivered' | 'failed';
 }
 ```
+
+`accepted`、`run completed` 和 `delivered` 是三个不同事实：Trigger 接受只表示持久化；Run terminal 表示执行终态；Delivery Receipt 表示结果送达。工作已完成但通知暂未送达必须可表达，不能回滚业务结果，也不能谎报已通知。
 
 ### 2.4 Command 记录
 
@@ -173,7 +181,7 @@ Trigger -> Objective -> Plan -> Turn 1 -> Commands -> Progress
 - 当前目标和步骤。
 - 选择动作时使用的事实引用。
 - Policy/Kernel 的允许或拒绝结果。
-- Progress Evaluator 的判定。
+- Progress Evidence Vector 的确定性判定。
 - Stop reason 和 Completion Contract 检查结果。
 
 ## 5. Replay

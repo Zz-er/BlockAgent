@@ -1,6 +1,6 @@
 # BlockAgent Agent 可靠执行能力方案
 
-状态：设计评审稿
+状态：v4.1 架构收敛稿（实现前）
 
 日期：2026-07-13
 
@@ -18,7 +18,7 @@ BlockAgent 当前具备可靠的底层积木：Block Tree、统一命令入口�
 4. 基于证据的完成条件与验证门禁。
 5. 可解释、可回放、可归因的运行记录。
 
-推荐在现有 Block Tree 和 Command Chokepoint 之上增加 **Execution Kernel（执行内核）**。Block Tree 继续负责上下文投影，Command Chokepoint 继续负责所有副作用；Execution Kernel 负责“为什么做、做到哪、是否完成、失败后怎么办”。
+推荐在现有 Block Tree 和 Command Chokepoint 之上增加唯一的特殊宿主结构 **Execution Kernel（执行内核）**。它是控制面特权，不是领域能力特权：Block Tree 继续承载全部模型可见上下文，Command Chokepoint 继续约束全部领域副作用；Execution Kernel 只负责 Run/Objective、预算、调用顺序、Observation Receipt、恢复和完成门禁。
 
 ## 2. 设计目标
 
@@ -37,6 +37,7 @@ BlockAgent 当前具备可靠的底层积木：Block Tree、统一命令入口�
 4. [任务执行状态机与上下文策略](./04-execution-and-context.md)
 5. [调试协议、Web 工作台与回放](./05-debugging-and-observability.md)
 6. [评测体系与实施路线](./06-evaluation-and-roadmap.md)
+7. [多 Agent 收敛审查与最终裁决](./07-convergence-review.md)
 
 ## 4. 核心架构决定
 
@@ -44,11 +45,15 @@ BlockAgent 当前具备可靠的底层积木：Block Tree、统一命令入口�
 |---|---|
 | Block Tree | 保留，作为模型可见上下文与 BlockApp 投影层 |
 | Command Chokepoint | 保留，所有副作用仍通过结构化命令和 PolicyEngine |
-| 纯文本输出 | 副作用仍禁止从文本解析；允许将纯文本作为“候选最终答复”安全归一化 |
+| Execution Kernel | 允许唯一特殊宿主控制面；不得内置 IM/OA/Task/File/Git 领域逻辑 |
+| 纯文本输出 | 文本永不解释为动作；满足严格条件时可成为 `FinalCandidate`，仍经领域 delivery command 投递 |
 | Focus App | 不再承担完整任务执行；作为执行状态的上下文投影视图 |
-| 任务状态 | 由宿主 Execution Kernel 持久化，不依赖模型主动记得调用 `focus.set_goal` |
-| 进度 | 用状态、产物、验证和沟通增量判断，不用“是否调用了新参数工具”判断 |
+| 状态权威 | Kernel 持久化执行状态；Organization Node 持有业务任务状态；不依赖模型主动设置 `focus.goal` |
+| Plan | 简单问答不创建 Plan；多步骤、等待、外部副作用或需验证时才创建 |
+| 进度 | 使用确定性证据向量，不使用模糊加权分数，也不用“是否调用了新参数工具”判断 |
 | 完成 | 必须满足 Completion Contract，并产生证据或明确说明无需证据 |
+| 执行存储 | 正确性关键的 Execution Journal 与可降级的 Diagnostic Trace 分离 |
+| 数据权威 | Organization Node 权威业务任务；Kernel 权威执行 Run，两者版本化映射、不双写同一状态 |
 | 调试 | 从“上下文查看器”升级为“运行追踪与诊断系统” |
 | 多 Agent | 后置到单 Agent 执行闭环稳定后；子 Agent 通过任务包和结果包隔离上下文 |
 
@@ -59,3 +64,5 @@ BlockAgent 当前具备可靠的底层积木：Block Tree、统一命令入口�
 - 不把聊天消息、任务、定时唤醒统一成没有语义的字符串。
 - 不在没有可靠评测基线前引入复杂多 Agent 自组织。
 - 不把完整密钥、敏感工具参数和文件内容无条件写入调试日志。
+- 不让 Kernel 解释组织、会话、任务、文件或项目领域规则。
+- 不把“已接收唤醒”“工作已完成”“结果已送达”合并成一个成功状态。

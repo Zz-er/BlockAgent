@@ -22,8 +22,8 @@ Channels / Task / Scheduler / Human / Sub-agent
               Objective Resolver
                      |
      +--------- Execution Kernel ----------+
-     | Run | Plan | Step | Budget | Verify |
-     | Progress | Recovery | Completion    |
+     | Run | Objective | Budget | Deadline |
+     | Receipt | Recovery | Completion     |
      +----------------+---------------------+
                       |
                Context Compiler
@@ -36,8 +36,12 @@ Channels / Task / Scheduler / Human / Sub-agent
                       |
              Observation Normalizer
                       |
-         Trace Store + Block Tree Projection
+       Execution Journal + Block Projection
+                       |
+            Diagnostic Trace (旁路)
 ```
+
+Execution Kernel 是 v4.1 唯一允许的特殊宿主控制面。它属于小型可信计算基，不作为第三方扩展点，也不承载领域能力。该决定正式取代 v3.1 “没有特殊内核模块”的绝对表述，但不改变 Block Tree、结构化命令和 PolicyEngine 的安全边界。
 
 ## 3. 新增核心组件
 
@@ -49,8 +53,15 @@ Channels / Task / Scheduler / Human / Sub-agent
 interface TriggerEnvelope {
   trigger_id: string;
   kind: 'message' | 'task' | 'schedule' | 'manual' | 'subtask_result' | 'system';
+  authority: string;
+  organization_id: string;
   source_ref: string;
-  actor?: string;
+  source_version?: string;
+  idempotency_key: string;
+  actor_principal?: string;
+  role_assignment_version?: string;
+  policy_version?: string;
+  resource_scope?: string;
   occurred_at: string;
   payload_ref: string;
   delivery_policy: 'must_handle' | 'mention_only' | 'best_effort';
@@ -63,6 +74,7 @@ interface TriggerEnvelope {
 
 决定本次触发对应哪个目标：
 
+- Kernel 负责去重、关联、恢复和执行状态；领域 BlockApp/Adapter 提议 intent、优先级与完成模板。
 - 新任务创建持久目标。
 - 已有任务更新恢复对应目标。
 - 私聊问题创建短生命周期对话目标。
@@ -85,6 +97,10 @@ interface ObjectiveRecord {
   completion_contract: CompletionContract;
   active_plan_id?: string;
   assignee: string;
+  organization_id: string;
+  authority: string;
+  source_version?: string;
+  authorization_snapshot_ref: string;
   created_at: string;
   updated_at: string;
 }
@@ -106,11 +122,13 @@ interface PlanStep {
 }
 ```
 
-状态是宿主事实，模型通过结构化命令提议变更，Kernel 校验转换是否合法。
+Objective 与 Run 状态是 Kernel 权威事实；业务任务、会话和项目状态仍由对应企业服务权威持有。模型通过结构化命令提议变更，Kernel 校验转换是否合法；每次真实副作用仍按当前权限重新鉴权，授权快照只用于审计和恢复判断。
+
+PlanRecord 不是每个 Objective 的必需项。简单问答使用隐式单步；出现多步骤、外部副作用、等待或领域验证时才建立显式 Plan。
 
 ### 3.4 Context Compiler
 
-不再简单把所有可见 Block 串接，而是根据 Objective 生成上下文包：
+Context Compiler 是确定性编排器，不拥有领域投影权。领域 BlockApp 通过 Builder/Registry 声明 `relevance`、`freshness`、`required_for_phase`，这些属性不写入 Block 数据结构；Compiler 只做执行协议固定区、预算、排序、去重和裁剪：
 
 1. Kernel Policy：短且稳定，只定义安全与执行协议。
 2. Identity：姓名、职位、职责和组织边界。
@@ -120,7 +138,7 @@ interface PlanStep {
 6. Recent Observations：结构化的近期动作和结果。
 7. Tool Catalog：经过目标、权限和阶段过滤后的工具。
 
-Block Tree 仍是来源，Context Compiler 负责选择、排序、预算和去重。
+全部模型可见字节仍来自冻结的 Block Tree/Block 投影。Kernel 执行协议也必须投影为受信任的 `execution:protocol` Block，不允许隐藏提示词。相同 `BlockSnapshot + CompilePolicySnapshot` 必须 byte-identical。
 
 ### 3.5 Observation Normalizer
 
@@ -143,9 +161,11 @@ interface Observation {
 
 模型不再面对不可预测的错误字符串，而是面对稳定错误类别与原始摘要。
 
-### 3.6 Trace Store
+### 3.6 Execution Journal 与 Diagnostic Trace
 
-Trace 与业务状态分离，采用 append-only 事件。首选 SQLite，支持 JSONL 导出。所有事件关联：
+Execution Journal 是正确性关键的提交日志，持久化 Objective/Run 转换、Command Receipt、Observation Receipt、checkpoint、终止和恢复游标。下一模型回合必须等待对应 Observation Receipt 提交完成。
+
+Diagnostic Trace 是可降级、可重建的调试投影；其写入失败不能阻断正常执行。两者均采用 append-only 事件，首选 SQLite，支持 JSONL 导出，并关联：
 
 ```text
 agent_id / run_id / objective_id / wake_id / turn_id / call_id
@@ -156,11 +176,12 @@ agent_id / run_id / objective_id / wake_id / turn_id / call_id
 | 现有组件 | 调整后职责 |
 |---|---|
 | AgentRuntime | 模型回合执行器，不再独自决定整个任务生命周期 |
+| Execution Kernel | 特殊宿主控制面，拥有执行状态，不拥有领域状态与副作用 |
 | Focus App | 投影 Active Objective、Current Step 和近期进度 |
-| Base actions | 保留短期 action-observation 视图，详细历史进入 Trace Store |
+| Base actions | 保留短期 action-observation 视图，权威 receipt 进入 Execution Journal |
 | Task Proxy | 外部任务服务适配器；任务是 Objective 的来源之一 |
 | IM Proxy | 消息通道与回复工具；mention 决策前移到通道层 |
-| Renderer | 演进为 Context Compiler 的确定性渲染后端 |
+| Renderer | 保持确定性渲染；Context Compiler 只编排声明式候选投影 |
 | SessionHost | 承载 Debug Protocol v1 和运行控制 |
 | Web UI | 从上下文查看扩展为 Run Debugger |
 
@@ -174,13 +195,15 @@ agent_id / run_id / objective_id / wake_id / turn_id / call_id
 
 能覆盖企业任务，但无法自然覆盖私聊问答、定时巡检、文件处理和内部子步骤。Task 是输入域，不应成为运行时内核。不采用。
 
-### C. 独立 Execution Kernel
+### C. 特殊薄 Execution Kernel
 
-新增明确边界，同时复用 Block Tree、Command 和 BlockApp。开发量较大，但能长期支持企业任务、对话、定时与多 Agent。采用。
+新增封闭的宿主控制面，同时复用 Block Tree、Command 和 BlockApp。开发量较大，但能可靠持有执行事实、恢复和完成门禁。采用；领域逻辑进入 Kernel 一律视为架构越界。
 
 ## 6. 权限与安全
 
-- 文本永远不解析为命令。
+- 文本永远不解析为命令。普通文本最多成为无权限 `FinalCandidate`。
+- Kernel 使用独立 `invoker:'kernel'` 和窄能力（例如 `reply:current_trigger`），不得伪造 `agent` 或复用宽泛 `app` 权限。
+- `FinalCandidate` 只能原样作为专用 delivery command 的 payload，经 Operations 和 PolicyEngine 投递。
 - 模型只能通过 Kernel/Command 暴露的结构化动作改变状态。
 - Debug API 默认脱敏 `api_key`、Authorization、Cookie、文件敏感内容和工具参数。
 - 完整 Trace 需要 `debug:trace:read`；包含敏感字段的导出需要二次授权。

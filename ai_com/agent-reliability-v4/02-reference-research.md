@@ -6,9 +6,9 @@
 
 ### 值得借鉴
 
-- 复杂工作必须使用结构化 Todo/Task。
-- 同时只允许一个步骤处于 `in_progress`。
-- 完成前必须有验证步骤，状态更新与真实工作同步。
+- 复杂工作通过结构化 Todo/Task 提高可恢复性。
+- “同时只允许一个 `in_progress`”主要由提示协议约束，不应误写成所有实现都由 schema 强制。
+- 验证提醒和任务状态同步值得借鉴，但不能等同于通用 Completion Contract。
 - 最大回合、最大预算和压缩边界是显式事件。
 - 工具包含并发性、破坏性、权限、结果体积等元数据。
 - 子 Agent 上下文隔离；协调者只接收任务结果，不接收全部过程噪声。
@@ -23,10 +23,10 @@
 
 ### 值得借鉴
 
-- 统一 `IterationBudget`，并让父任务与子任务共享预算。
+- 统一 `IterationBudget`；Hermes 的父子预算并非严格共享总额，BlockAgent 需要自行定义预算继承和总额约束。
 - 重复工具调用去重，委派次数单独限额。
 - 会话恢复时从持久记录恢复 Todo 状态。
-- 达到最大迭代后，禁用工具并强制生成最终总结，而不是静默停止。
+- 达到最大迭代后，禁用工具并生成总结，但运行仍可判定为未完成；BlockAgent 不得把该总结误当作成功完成。
 - 对空输出、畸形工具参数、Provider 差异、压缩和故障转移有专门恢复路径。
 
 ### 不应照搬
@@ -58,7 +58,7 @@
 - 摘要明确保留 goals、constraints、decisions、facts。
 - heartbeat/subconscious 任务拥有独立生命周期和决策日志。
 - 每个工具有最大结果尺寸，工具目录在发送 Provider 前去重。
-- 通过 stop hook 和端到端 harness 验证完成质量。
+- 通过 stop hook 控制预算/迭代并使用端到端 harness；stop hook 本身不等于领域完成验证。
 - planner、critic、researcher、executor、archivist 是可选角色，不污染基础执行循环。
 
 ## 5. Claw Code
@@ -69,7 +69,7 @@
 - Runtime 输出 session trace、prompt cache、hook 和 progress 事件。
 - Task packet、lane event、report schema 让委派具备输入输出契约。
 - 终端事件使用 fingerprint 去重，并在传输断开后做结果 reconciliation。
-- 完成使用 green contract 和 verification report。
+- coding 场景使用 green contract 和 verification report；BlockAgent 只借鉴“证据化契约”形态，不直接泛化其领域规则。
 - 对测试挂起、命令超时和不确定结果提供恢复配方。
 
 ## 6. 机制对照

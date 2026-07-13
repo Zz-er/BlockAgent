@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-block-agent is a single-agent runtime where **all of the agent's context is a Block tree**, behavior lives **outside** blocks (in builders), and **commands are the only mutation entry point**. The thesis: iterate an agent by recomposing its context (modular `BlockApp`s), not by rewriting its architecture. There are no privileged "kernel" modules — built-in capabilities and third-party ones use the same shape, the same entry point, the same constraints.
+block-agent is a single-agent runtime where **all of the agent's context is a Block tree**, behavior lives **outside** blocks (in builders), and **commands are the only mutation entry point**. The thesis: iterate an agent by recomposing its context (modular `BlockApp`s), not by rewriting its architecture. There are no privileged domain-capability modules: built-in capabilities and third-party ones use the same shape, entry point, and constraints. The v4.1 reliability architecture permits one constrained host-side **Execution Kernel** for Run/Objective state, receipts, budgets, recovery, and completion gates; it is not a domain extension point, and every model-visible byte and domain side effect still follows the BlockTree/Operations/PolicyEngine boundaries. See `ai_com/agent-reliability-v4/07-convergence-review.md`.
 
 Authoritative design docs live in `ai_com/` (notably `ai_com/block-agent-architecture-v3.1.md`). Source files cite the relevant section (e.g. `§4.2`, `INV #1`) in their header comments — those citations are accurate and worth reading before changing behavior. User-facing docs are in `doc/` and `README.md` (Chinese primary, `README.en.md` English).
 

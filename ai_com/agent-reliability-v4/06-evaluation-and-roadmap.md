@@ -104,34 +104,42 @@ CI 必须以“任务结果断言”为主，不能只断言调用了某个工�
 ### Phase 1：结束语义与可靠回复
 
 - 增加显式 stop reason 和 budget exhausted。
-- 实现“结构化动作、容错最终文本”。
+- 实现受控 `FinalCandidate`：无 tool call、唯一通道、无未决副作用，并经 Kernel 专用 delivery command 投递。
 - must_handle 输入不允许无解释 yield。
 - 上限耗尽执行 forced finalization。
 - 工具错误标准化和基础恢复策略。
 
 退出标准：简单问答、群聊 @、Provider 文本输出和接口 404 场景稳定通过。
 
-### Phase 2：Execution Kernel
+### Phase 2：工具执行协议
 
-- 实现 Objective、Plan、Step、Completion Contract 存储。
+- call ID、deadline、AbortSignal、idempotency key 和可选 fencing。
+- Observation Receipt 与 Execution Journal 提交屏障。
+- `uncertain` 与 reconciliation，禁止不安全自动重试。
+
+退出标准：超时和进程崩溃故障注入中不出现重复副作用和假完成。
+
+### Phase 3：最小 Execution Kernel
+
+- 实现 Objective/Run、Completion Contract，以及可选 Plan/Step 存储。
 - Trigger Normalizer 与 Objective Resolver。
-- Task Proxy 映射到 Objective 生命周期。
+- 先只接入 Organization Node 权威项目任务；legacy Task 只读。
 - Focus App 改为 Kernel 投影，不再依赖模型自觉设目标。
 - 持久 checkpoint 和重启恢复。
 
-退出标准：Agent 可稳定完成一个多步骤任务，并在重启后继续。
+第一版 Plan 可选，只要求单 Agent、单 Objective、IM 简单问答和权威项目任务。退出标准：Agent 可稳定完成一个多步骤任务，并在重启后继续。
 
-### Phase 3：进度、验证与恢复
+### Phase 4：进度、验证与恢复
 
 - Observation Normalizer 和 semantic fingerprint。
-- Progress Evaluator。
+- 确定性 Progress Evidence Vector，不使用 LLM 评分。
 - Verification Engine 与 stop hooks。
 - 重试、退避、reconciliation 和阻塞升级。
 - 多维预算。
 
 退出标准：重复读取、暂时故障、超时和假完成测试通过。
 
-### Phase 4：上下文编译优化
+### Phase 5：上下文编译优化
 
 - 拆分全局 identity 与领域规则。
 - Objective-first 上下文。
@@ -141,7 +149,7 @@ CI 必须以“任务结果断言”为主，不能只断言调用了某个工�
 
 退出标准：成功率不下降，平均输入 token 和无关工具调用显著下降。
 
-### Phase 5：回放与多 Agent
+### Phase 6：回放与多 Agent
 
 - View/Model/Sandbox replay。
 - Regression trace corpus。
@@ -179,12 +187,12 @@ packages/context-compiler/
   src/observation_compactor.ts
 ```
 
-`packages/core` 只保留模型回合、Block/Command 基础协议和必要接口；领域适配仍位于 BlockApp。
+`packages/execution` 是特殊宿主控制面，但不得反向成为 `packages/core` 的运行时依赖。CLI/server 在 core 之上装配 Kernel、Journal、Trace 与 BlockApp。领域适配仍位于 BlockApp。
 
 ## 6. 迁移策略
 
 1. 先以 feature flag 启用 Trace，不改变行为。
-2. Execution Kernel 先只接管 task wake，再扩展 IM 和 schedule。
+2. Execution Kernel 首批只接入 Organization Node task wake 与 IM 简单问答，再扩展 schedule。
 3. Focus 同时支持 legacy 和 kernel projection，完成迁移后删除 legacy 写入。
 4. Debug Protocol v0/v1 并行一个版本周期。
 5. 每阶段用固定 regression corpus 对比成功率、成本和延迟。
@@ -195,10 +203,10 @@ packages/context-compiler/
 第一开发批次应只包含：
 
 1. Trace 数据模型与 SQLite Store。
-2. SessionProtocol 的 runs/turns/commands/prompt 查询。
+2. SessionProtocol 的 runs/turns/commands/prompt 查询，并区分 delivery 与 run 状态。
 3. `turn_history` 修复。
 4. `pending_feedback` 单次消费修复。
-5. stop reason 与 budget exhaustion 事件。
+5. stop reason、terminal command 顺序与 budget exhaustion 事件。
 6. 8 个核心回归场景及当前基线报告。
 
 这批工作不会解决全部任务执行问题，但会建立后续架构改造所需的证据基础，并立即消除两个已确认缺陷。

@@ -31,7 +31,7 @@ failed  -> planning（人工或策略允许重试）
 
 ## 2. Completion Contract
 
-每个目标在执行前必须有完成契约。简单问答由 Resolver 自动生成，复杂任务可由模型提议、Kernel 校验。
+每个目标在执行前必须有完成契约，但简单问答使用 Resolver 生成的隐式模板，不创建 Plan。复杂任务由领域 BlockApp 提供模板，模型只能提议增加要求，不能降低外部系统或用户给定的要求。
 
 ```ts
 interface CompletionContract {
@@ -56,7 +56,7 @@ interface CompletionContract {
 
 ## 3. 每回合决策协议
 
-模型每回合只需要选择一种结构化意图：
+模型每回合优先选择一种结构化意图：
 
 ```text
 ACT       执行一个或一组允许并行的工具
@@ -67,14 +67,17 @@ BLOCK     提交阻塞原因和所需帮助
 FINAL     输出最终答复
 ```
 
-副作用动作仍是 tool calls。普通文本只可被 Provider Adapter 归一化为 `FINAL` 候选，满足以下全部条件时才由宿主投递：
+副作用动作仍是 tool calls。普通文本只可被 Provider Adapter 标记为无权限 `FinalCandidate`，满足以下全部条件时才由 Kernel 通过专用领域 delivery command 投递：
 
 - 当前 Objective 只有一个明确回复通道。
+- 本响应没有 tool call。
 - 本回合没有未确认副作用。
+- 所有既往副作用都有 Observation Receipt，且没有 `uncertain`、待审批或执行中调用。
 - 文本不被解释为命令。
 - Completion Contract 允许 reply 作为交付物。
+- Kernel 只能使用宿主绑定的当前组织、AgentPrincipal、会话和收件人，模型不能指定发送主体或任意目标。
 
-不满足时只允许一次结构化纠正，不能无限反馈。
+投递命令仍经过 Operations 和 PolicyEngine；Kernel 使用独立、窄权限 `invoker:'kernel'`，候选文本原样作为 payload。投递失败不得把 Objective 标为 completed。不满足条件时只允许一次结构化纠正，不能无限反馈。
 
 当一个工具返回 end-turn 后，运行时必须停止执行同一响应中的后续工具；若模型需要“先执行再回复”，回复工具必须位于最后。Kernel 对违反顺序的响应记录 `INVALID_TERMINAL_ORDER`。
 
@@ -82,15 +85,20 @@ FINAL     输出最终答复
 
 每回合结束后由宿主计算进展，不让模型自报：
 
+第一版不使用权重不明的 `progress_score`，只计算确定性证据向量：
+
 ```text
-progress_score =
-  objective_state_delta
-  + plan_state_delta
-  + external_state_delta
-  + new_artifact
-  + new_verification_evidence
-  + required_communication
+progressed = any(
+  objective_transition,
+  step_transition,
+  novel_external_version,
+  new_artifact_ref,
+  new_verification_receipt,
+  required_delivery_receipt
+)
 ```
+
+领域 BlockApp 提供版本、产物和验证 receipt；Kernel 只做去重和机械判定，不调用 LLM 评价“是否有效进展”。
 
 以下不算进展：
 
@@ -146,7 +154,9 @@ interface RunBudget {
 | contract_mismatch | 立即标记平台缺陷，不让模型猜接口 |
 | unsafe_or_denied | 不绕过，报告拒绝原因 |
 
-所有工具必须有宿主 deadline。工具完成与 observation 持久化之间建立 happens-before：只有 Observation 已被 Trace Store 接受并投影到下一回合上下文后，运行时才允许开始下一模型回合。遥测持久化失败应进入降级或失败状态，不能静默吞掉。
+所有工具必须有宿主 deadline，但外层 `Promise.race` 不足以保证安全。Command 调用协议需携带 `call_id`、deadline、idempotency key 和可选 fencing token；超时后 Kernel 拒绝迟到的本地提交。无法 fencing 的外部副作用标为 `uncertain`，先 reconciliation，禁止自动重试。
+
+工具完成与 Observation Receipt 持久化之间建立 happens-before：只有正确性关键的 Execution Journal 已接受 receipt，运行时才允许开始下一模型回合。Diagnostic Trace 写入可以降级，不得成为执行提交屏障。
 
 ## 7. 上下文组织
 
@@ -198,9 +208,10 @@ Context Compiler 只暴露当前阶段可能使用的工具。例如简单身份
 
 ## 8. 任务与 IM 的协调
 
-- Task 更新创建或恢复持久 Objective。
+- Organization Node 项目任务是新业务权威；旧 Task Service/task_proxy 进入 legacy 只读迁移，不得与 project_proxy 双写。
+- Task 更新按 `authority + organization_id + object_type + object_id + source_version` 创建或恢复唯一 Objective。
 - Task 的 `open -> in_progress -> closed` 不等同 Objective 状态，但由协调器映射。
-- Agent 接受任务后应自动设置 `in_progress`，若无权限则 Objective blocked。
+- “接受任务后设置 in_progress”由 Task 协调 BlockApp 执行，不写死在 Kernel；若无权限则 Objective blocked。
 - 完成 Objective 前必须更新 Task，并向来源会话或负责人发送完成报告。
 - IM 中的临时问答是短 Objective，不污染长期任务计划。
 - 群聊只有通道层判定被 @ 或系统策略要求响应时才创建 Objective。
@@ -210,3 +221,9 @@ Context Compiler 只暴露当前阶段可能使用的工具。例如简单身份
 子 Agent 接收 `TaskPacket`：目标、输入引用、允许工具、预算、完成契约。返回 `ResultPacket`：状态、产物、证据、风险、摘要。主 Agent 不接收子 Agent 的完整上下文和思考过程。
 
 第一阶段不做自由互聊和自组织；先保证每个 TaskPacket 都有可验证闭环。
+
+## 10. 定时与离线
+
+Cron 不直接唤醒模型，只向 durable trigger inbox 写入带计划时间、业务时区、过期时间和幂等键的 Trigger。组织宿主在线后领取 lease，再创建或恢复 Run。
+
+每个计划必须显式选择漏执行策略：`skip`、`coalesce` 或 `catch_up`，并设置最大迟到时间。离线恢复不得形成无界唤醒风暴。
