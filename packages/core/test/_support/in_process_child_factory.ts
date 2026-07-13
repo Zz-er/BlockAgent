@@ -25,12 +25,27 @@ import { InProcessHost } from '../../src/app/in_process_host.js';
 import type { AppHost } from '../../src/app/app_host.js';
 import type { AppContext, CommandResult } from '../../src/app/types.js';
 import type { InvokerContext } from '../../src/core/types.js';
+import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../../src/runtime/execution_contract.js';
 
 /** The registry-built pieces handed to a child_host_factory (mirror of registry's type). */
 interface InProcessParts {
   ctx: AppContext;
   run_uninstall: () => void;
   run_command: (command: string, args: unknown, invoker: InvokerContext) => Promise<CommandResult>;
+  run_managed_command: (
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ) => Promise<InvocationOutcome>;
+  reconcile_managed: (
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ) => Promise<ReconciliationOutcome>;
 }
 
 /**
@@ -45,5 +60,12 @@ export function inProcessChildFactory(
   _manifest: unknown,
   parts: InProcessParts,
 ): AppHost {
-  return new InProcessHost(app_id, parts.ctx, parts.run_uninstall, parts.run_command);
+  return new InProcessHost(
+    app_id,
+    parts.ctx,
+    parts.run_uninstall,
+    parts.run_command,
+    parts.run_managed_command,
+    parts.reconcile_managed,
+  );
 }

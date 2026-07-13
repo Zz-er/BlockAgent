@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { AppRegistry, AppManifestError } from '../src/app/registry.js';
 import type {
   AppManifest,
+  ManagedAdapterDispatchOutcome,
+  ManagedAdapterStatusOutcome,
+  ManagedCommandCatalogEntry,
   ManagedExternalAdapter,
-  ManagedExternalInvocation,
-  ManagedExternalReservation,
+  ManagedExternalDispatch,
   ManagedExternalStatus,
 } from '../src/app/types.js';
 import { BlockTree } from '../src/core/block.js';
@@ -22,7 +24,7 @@ const ENVELOPE: InvocationEnvelopeV1 = {
 
 const PROTOCOL = {
   version: 1,
-  reservation: 'atomic',
+  dispatch: 'atomic_reserve_and_enqueue',
   request_digest: 'sha256',
   status_consistency: 'linearizable',
   terminal_receipts: 'immutable',
@@ -31,80 +33,111 @@ const PROTOCOL = {
 
 type RecordState = {
   call_id: string;
+  idempotency_key: string;
   request_sha256: string;
-  status: 'reserved' | 'pending' | 'terminal';
+  status: 'pending' | 'terminal';
   receipt?: CommandReceipt;
 };
 
-class InMemoryManagedAdapter implements ManagedExternalAdapter {
+class AtomicInMemoryAdapter implements ManagedExternalAdapter {
   readonly protocol = PROTOCOL;
   readonly records = new Map<string, RecordState>();
-  invokes = 0;
-  invokeGate: Promise<void> | null = null;
+  effects = 0;
+  throwAfterCommit = false;
+  gate: Promise<void> | null = null;
 
-  async reserve(request: ManagedExternalReservation) {
+  async dispatch(request: ManagedExternalDispatch): Promise<ManagedAdapterDispatchOutcome> {
     const current = this.records.get(request.idempotency_key);
     if (current) {
-      if (current.request_sha256 !== request.request_sha256 || current.call_id !== request.call_id) {
+      if (current.call_id !== request.call_id || current.request_sha256 !== request.request_sha256) {
         return {
-          kind: 'conflict' as const,
-          call_id: current.call_id,
+          kind: 'conflict',
+          call_id: request.call_id,
           idempotency_key: request.idempotency_key,
-          request_sha256: current.request_sha256,
+          request_sha256: request.request_sha256,
+          existing_call_id: current.call_id,
+          existing_idempotency_key: current.idempotency_key,
+          existing_request_sha256: current.request_sha256,
         };
       }
-      return { kind: 'existing' as const, ...request };
+      return current.status === 'terminal'
+        ? { ...requestBinding(request), kind: 'receipt', receipt: current.receipt! }
+        : { ...requestBinding(request), kind: 'pending' };
     }
-    // No await occurs before this set: reservation is one linearization point.
-    this.records.set(request.idempotency_key, {
-      call_id: request.call_id,
-      request_sha256: request.request_sha256,
-      status: 'reserved',
-    });
-    return { kind: 'reserved' as const, ...request };
-  }
 
-  async invoke(request: ManagedExternalInvocation) {
-    this.invokes += 1;
-    const record = this.records.get(request.envelope.idempotency_key)!;
-    record.status = 'pending';
-    await this.invokeGate;
-    const receipt = Object.freeze({
-      kind: 'succeeded' as const,
-      call_id: request.envelope.call_id,
-      result: { delivered: true },
-    });
+    // Reservation binding and effect enqueue share this synchronous linearization point.
+    const record: RecordState = { ...requestBinding(request), status: 'pending' };
+    this.records.set(request.idempotency_key, record);
+    this.effects += 1;
+    if (this.throwAfterCommit) {
+      this.throwAfterCommit = false;
+      const receipt = terminalReceipt(request.call_id);
+      record.status = 'terminal';
+      record.receipt = receipt;
+      throw new Error('response lost after commit');
+    }
+    await this.gate;
+    const receipt = terminalReceipt(request.call_id);
     record.status = 'terminal';
     record.receipt = receipt;
-    return { kind: 'receipt' as const, receipt };
+    return { ...requestBinding(request), kind: 'receipt', receipt };
   }
 
-  async status(request: ManagedExternalStatus) {
-    const record = this.records.get(request.idempotency_key);
-    if (!record) return { kind: 'not_found' as const };
-    if (record.call_id !== request.call_id || record.request_sha256 !== request.request_sha256) {
-      return { kind: 'conflict' as const };
+  async status(request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome> {
+    const current = this.records.get(request.idempotency_key);
+    if (!current) return { ...request, kind: 'not_found' };
+    if (current.call_id !== request.call_id || current.request_sha256 !== request.request_sha256) {
+      return {
+        ...request,
+        kind: 'conflict',
+        existing_call_id: current.call_id,
+        existing_idempotency_key: current.idempotency_key,
+        existing_request_sha256: current.request_sha256,
+      };
     }
-    if (record.status !== 'terminal') return { kind: 'pending' as const };
-    return { kind: 'receipt' as const, receipt: record.receipt! };
+    return current.status === 'terminal'
+      ? { ...request, kind: 'receipt', receipt: current.receipt! }
+      : { ...request, kind: 'pending' };
   }
 }
 
-function externalManifest(adapter: ManagedExternalAdapter, legacy = vi.fn(async () => ({ ok: true }))): AppManifest {
+function requestBinding(request: ManagedExternalDispatch) {
+  return {
+    call_id: request.call_id,
+    idempotency_key: request.idempotency_key,
+    request_sha256: request.request_sha256,
+  };
+}
+
+function terminalReceipt(call_id: string): CommandReceipt {
+  return Object.freeze({ kind: 'succeeded', call_id, result: { delivered: true } });
+}
+
+function manifest(legacy = vi.fn(async () => ({ ok: true }))): AppManifest {
   return {
     id: 'effects', version: '1.0.0', depends_on: [], tree_namespace: '/effects',
     initial_state: {}, state_schema: {}, builders: [],
     commands: [() => ({
       name: 'write_file', description: 'external file write', capabilities: [], invoke: legacy,
-      managed: {
-        declaration: {
-          effect: 'external', idempotency: 'keyed', reconciliation: 'status_lookup',
-          sensitive_paths: ['/token'],
-        },
-        external: adapter,
-      },
     })],
   };
+}
+
+function externalEntry(adapter: ManagedExternalAdapter): ManagedCommandCatalogEntry {
+  return {
+    full_name: 'effects.write_file',
+    declaration: {
+      effect: 'external', idempotency: 'keyed', reconciliation: 'status_lookup',
+      sensitive_paths: ['/token'],
+    },
+    external: adapter,
+  };
+}
+
+function registry(adapter: ManagedExternalAdapter): AppRegistry {
+  const reg = new AppRegistry({ managed_catalog: [externalEntry(adapter)] });
+  reg.install(manifest());
+  return reg;
 }
 
 function operations(registry: AppRegistry): Operations {
@@ -115,203 +148,170 @@ function operations(registry: AppRegistry): Operations {
   );
 }
 
-describe('managed external adapter', () => {
-  const cyclic: { self?: unknown } = {};
-  cyclic.self = cyclic;
-  const sparse = new Array(2);
-  sparse[1] = 'present';
-  class CustomValue { value = 1; }
+describe('atomic managed external adapter', () => {
+  it('atomically enqueues exactly one effect under concurrent same-binding dispatch', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    let release!: () => void;
+    adapter.gate = new Promise<void>((resolve) => { release = resolve; });
+    const ops = operations(registry(adapter));
 
-  it.each([
-    ['Date', new Date('2026-01-01T00:00:00.000Z')],
-    ['Map', new Map([['x', 1]])],
-    ['Set', new Set([1])],
-    ['class instance', new CustomValue()],
-    ['sparse array', sparse],
-    ['undefined', undefined],
-    ['function', () => undefined],
-    ['symbol', Symbol('x')],
-    ['bigint', 1n],
-    ['cycle', cyclic],
-    ['NaN', Number.NaN],
-    ['Infinity', Number.POSITIVE_INFINITY],
-  ])('rejects non-canonical %s args before reservation', async (_label, args) => {
-    const adapter = new InMemoryManagedAdapter();
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-
-    await expect(operations(registry).invoke_managed(
-      'effects.write_file', args, ENVELOPE, { invoker: 'app' },
-    )).rejects.toThrow();
-    expect(adapter.records.size).toBe(0);
-    expect(adapter.invokes).toBe(0);
+    const first = ops.invoke_managed('effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' });
+    await vi.waitFor(() => expect(adapter.effects).toBe(1));
+    await expect(ops.invoke_managed(
+      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
+    )).resolves.toEqual({
+      kind: 'uncertain', reason: 'external dispatch is pending', safe_to_retry: false,
+    });
+    expect(adapter.effects).toBe(1);
+    release();
+    await expect(first).resolves.toMatchObject({ kind: 'receipt' });
   });
 
-  it('atomically reserves one canonical digest under concurrent invocation', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    let release!: () => void;
-    adapter.invokeGate = new Promise<void>((resolve) => { release = resolve; });
-    const legacy = vi.fn(async () => ({ ok: true }));
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter, legacy));
-    const ops = operations(registry);
+  it('recovers a lost committed response by safely redispatching with exactly one effect', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    adapter.throwAfterCommit = true;
+    const ops = operations(registry(adapter));
 
-    const first = ops.invoke_managed('effects.write_file', { path: 'a', value: 'x' }, ENVELOPE, { invoker: 'app' });
-    await vi.waitFor(() => expect(adapter.invokes).toBe(1));
-    const second = await ops.invoke_managed('effects.write_file', { path: 'a', value: 'x' }, ENVELOPE, { invoker: 'app' });
-
-    expect(second).toEqual({
+    await expect(ops.invoke_managed(
+      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
+    )).resolves.toEqual({
       kind: 'uncertain',
-      reason: 'adapter reports an existing non-terminal dispatch',
+      reason: 'external adapter dispatch failed after crossing boundary: response lost after commit',
       safe_to_retry: false,
     });
-    expect(adapter.invokes).toBe(1);
-    expect(legacy).not.toHaveBeenCalled();
-    release();
-    await expect(first).resolves.toMatchObject({ kind: 'receipt', receipt: { call_id: 'call-1' } });
+    await expect(ops.invoke_managed(
+      'effects.write_file', { value: 1 }, { ...ENVELOPE, attempt: 2 }, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'receipt', receipt: { call_id: 'call-1' } });
+    expect(adapter.effects).toBe(1);
   });
 
-  it('rejects the same key with a different canonical request digest', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-    const ops = operations(registry);
-    await ops.invoke_managed(
-      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
-    );
+  it('maps same-key different-digest conflict to a deterministic rejected receipt', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    const ops = operations(registry(adapter));
+    await ops.invoke_managed('effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' });
 
     await expect(ops.invoke_managed(
       'effects.write_file', { value: 2 }, ENVELOPE, { invoker: 'app' },
-    )).rejects.toThrow(/digest|conflict/);
-    expect(adapter.invokes).toBe(1);
-  });
-
-  it('recovers dispatched calls only through status and maps not_found to unknown', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-    const ops = operations(registry);
-
-    await expect(ops.reconcile_managed(
-      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
     )).resolves.toEqual({
-      kind: 'unknown',
-      reason: 'adapter record not found after external dispatch',
-      safe_to_retry: false,
-    });
-    expect(adapter.invokes).toBe(0);
-  });
-
-  it('maps an invoke transport rejection after reservation to immutable uncertainty', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    adapter.invoke = async () => { throw new Error('connection reset after send'); };
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-
-    const outcome = await operations(registry).invoke_managed(
-      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
-    );
-
-    expect(outcome).toEqual({
-      kind: 'uncertain',
-      reason: 'external adapter invoke failed after reservation: connection reset after send',
-      safe_to_retry: false,
-    });
-    expect(Object.isFrozen(outcome)).toBe(true);
-    expect(adapter.records.has('key-1')).toBe(true);
-  });
-
-  it('maps status transport failures after dispatch to fail-closed unknown/uncertain outcomes', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    adapter.status = async () => { throw new Error('status unavailable'); };
-    adapter.reserve = async (request) => ({ kind: 'existing', ...request });
-    adapter.records.set('key-1', {
-      call_id: 'call-1', request_sha256: 'not-used-by-throwing-status', status: 'pending',
-    });
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-    const ops = operations(registry);
-
-    await expect(ops.reconcile_managed(
-      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
-    )).resolves.toEqual({
-      kind: 'unknown',
-      reason: 'external adapter status failed after dispatch: status unavailable',
-      safe_to_retry: false,
-    });
-
-    await expect(ops.invoke_managed(
-      'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
-    )).resolves.toEqual({
-      kind: 'uncertain',
-      reason: 'external adapter status failed after existing reservation: status unavailable',
-      safe_to_retry: false,
-    });
-  });
-
-  it('returns immutable terminal receipts and rejects call aliases or extra fields', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    adapter.invoke = async (request) => ({
       kind: 'receipt',
       receipt: {
-        kind: 'succeeded',
-        call_id: 'another-call',
-        result: { ok: true },
-        state_delta: { compromised: true },
+        kind: 'rejected', call_id: 'call-1',
+        error: 'idempotency key is already bound to a different managed request',
       },
-    } as never);
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-
-    await expect(operations(registry).invoke_managed(
-      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
-    )).rejects.toThrow(/call_id|unknown/);
+    });
+    expect(adapter.effects).toBe(1);
   });
 
-  it('rejects external registrations without the full declared protocol', () => {
-    const invalid = new InMemoryManagedAdapter() as ManagedExternalAdapter & { protocol: unknown };
-    (invalid as { protocol: unknown }).protocol = { ...PROTOCOL, retention: 'expires' };
-    const registry = new AppRegistry();
+  it('uses status only for reconciliation and maps not_found to unknown', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    const dispatch = vi.spyOn(adapter, 'dispatch');
+    const ops = operations(registry(adapter));
 
-    expect(() => registry.install(externalManifest(invalid as ManagedExternalAdapter))).toThrow(
-      AppManifestError,
-    );
-  });
-
-  it('locks protocol claims and adapter method bindings at registration', async () => {
-    const adapter = new InMemoryManagedAdapter();
-    const originalInvoke = adapter.invoke.bind(adapter);
-    const replacement = vi.fn(async () => ({
-      kind: 'uncertain' as const, reason: 'replacement ran', safe_to_retry: false as const,
-    }));
-    const registry = new AppRegistry();
-    registry.install(externalManifest(adapter));
-
-    (adapter.protocol as { retention: string }).retention = 'expires';
-    (adapter as ManagedExternalAdapter).invoke = replacement;
-
-    await expect(operations(registry).invoke_managed(
+    await expect(ops.reconcile_managed(
       'effects.write_file', { value: 1 }, ENVELOPE, { invoker: 'app' },
+    )).resolves.toEqual({
+      kind: 'unknown', reason: 'adapter record not found after external dispatch', safe_to_retry: false,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('requires exact echoed binding fields on every dispatch/status variant', async () => {
+    const invalidDispatches = [
+      { kind: 'pending', call_id: 'call-1', idempotency_key: 'key-1' },
+      { kind: 'pending', call_id: 'call-1', idempotency_key: 'key-1', request_sha256: 'wrong' },
+      { kind: 'pending', call_id: 'call-1', idempotency_key: 'key-1', request_sha256: 'x', extra: true },
+    ];
+    for (const invalid of invalidDispatches) {
+      const adapter = new AtomicInMemoryAdapter();
+      adapter.dispatch = async () => invalid as never;
+      await expect(operations(registry(adapter)).invoke_managed(
+        'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+      )).resolves.toMatchObject({ kind: 'uncertain', safe_to_retry: false });
+    }
+
+    const adapter = new AtomicInMemoryAdapter();
+    adapter.status = async () => ({ kind: 'not_found' } as never);
+    await expect(operations(registry(adapter)).reconcile_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'unknown', safe_to_retry: false });
+  });
+
+  it('maps malformed nested receipts and accessors to uncertainty after dispatch', async () => {
+    const malformed = [
+      { kind: 'receipt', call_id: 'call-1', idempotency_key: 'key-1', request_sha256: 'ignored', receipt: { kind: 'succeeded', call_id: 'other', result: null } },
+      Object.defineProperty({}, 'kind', { enumerable: true, get: () => 'pending' }),
+    ];
+    for (const value of malformed) {
+      const adapter = new AtomicInMemoryAdapter();
+      adapter.dispatch = async () => value as never;
+      await expect(operations(registry(adapter)).invoke_managed(
+        'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+      )).resolves.toMatchObject({ kind: 'uncertain', safe_to_retry: false });
+    }
+  });
+
+  it('maps dispatch/status transport exceptions to non-retryable uncertainty/unknown', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    adapter.dispatch = async () => { throw new Error('dispatch unavailable'); };
+    adapter.status = async () => { throw new Error('status unavailable'); };
+    const ops = operations(registry(adapter));
+
+    await expect(ops.invoke_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'uncertain', safe_to_retry: false });
+    await expect(ops.reconcile_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
+    )).resolves.toMatchObject({ kind: 'unknown', safe_to_retry: false });
+  });
+
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+  const sparse = new Array(2);
+  sparse[1] = 'present';
+  class CustomValue { value = 1; }
+  it.each([
+    ['Date', new Date()], ['Map', new Map()], ['Set', new Set()],
+    ['class', new CustomValue()], ['sparse', sparse], ['undefined', undefined],
+    ['function', () => undefined], ['symbol', Symbol('x')], ['bigint', 1n],
+    ['cycle', cycle], ['NaN', Number.NaN], ['Infinity', Infinity], ['negative zero', -0],
+  ])('rejects non-canonical %s args before dispatch', async (_label, args) => {
+    const adapter = new AtomicInMemoryAdapter();
+    await expect(operations(registry(adapter)).invoke_managed(
+      'effects.write_file', args, ENVELOPE, { invoker: 'app' },
+    )).rejects.toThrow();
+    expect(adapter.effects).toBe(0);
+  });
+
+  it('requires exact catalog declarations/protocol and snapshots bound methods', async () => {
+    const adapter = new AtomicInMemoryAdapter();
+    const entry = externalEntry(adapter);
+    const reg = new AppRegistry({ managed_catalog: [entry] });
+    reg.install(manifest());
+    const replacement = vi.fn(async () => { throw new Error('replacement'); });
+    (adapter as ManagedExternalAdapter).dispatch = replacement;
+    (adapter.protocol as { retention: string }).retention = 'expires';
+
+    await expect(operations(reg).invoke_managed(
+      'effects.write_file', {}, ENVELOPE, { invoker: 'app' },
     )).resolves.toMatchObject({ kind: 'receipt' });
-    expect(adapter.invokes).toBe(1);
     expect(replacement).not.toHaveBeenCalled();
-    expect(originalInvoke).toBeTypeOf('function');
+
+    const invalid = new AtomicInMemoryAdapter() as any;
+    invalid.protocol = { ...PROTOCOL, retention: 'expires' };
+    expect(() => new AppRegistry({ managed_catalog: [externalEntry(invalid as ManagedExternalAdapter)] })
+      .install(manifest())).toThrow(AppManifestError);
   });
 
   it.each(['file', 'store', 'database', 'outbox', 'git', 'network', 'state'])
-  ('fails closed when an ordinary legacy write fixture is used as managed %s effect', async (kind) => {
-    const legacy = vi.fn(async () => ({ ok: true, data: kind }));
-    const registry = new AppRegistry();
-    registry.install({
-      ...externalManifest(new InMemoryManagedAdapter()),
-      commands: [() => ({
-        name: `${kind}_write`, description: `${kind} write`, capabilities: [], invoke: legacy,
-      })],
-    });
-
-    await expect(operations(registry).invoke_managed(
+  ('fails closed for ordinary legacy %s writes without a catalog entry', async (kind) => {
+    const legacy = vi.fn(async () => ({ ok: true }));
+    const reg = new AppRegistry();
+    reg.install({ ...manifest(legacy), commands: [() => ({
+      name: `${kind}_write`, description: kind, capabilities: [], invoke: legacy,
+    })] });
+    await expect(operations(reg).invoke_managed(
       `effects.${kind}_write`, {}, ENVELOPE, { invoker: 'app' },
-    )).rejects.toThrow(/managed/);
+    )).rejects.toThrow('no managed command');
     expect(legacy).not.toHaveBeenCalled();
   });
 });

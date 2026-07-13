@@ -68,8 +68,15 @@ function makeFakeChildFactory(): {
     const host: FakeChildHost = {
       app_id,
       kind: 'child-process',
+      supports_managed_commands: false,
       active: false, // inactive child → consume must read the cell, not activate
       route_calls,
+      async route_managed_command() {
+        throw new Error('managed commands are unavailable on child host');
+      },
+      async reconcile_managed_command() {
+        throw new Error('managed commands are unavailable on child host');
+      },
       // If consume-refresh ever drives the child for a CACHED contract, this records it →
       // the test asserts it stays empty. (It still works as the M3 fallback for undeclared.)
       async route_command(command, args, invoker) {

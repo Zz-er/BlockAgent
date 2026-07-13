@@ -43,6 +43,7 @@ import type {
   InstallResult,
   JsonSchema,
   ManagedCommandDeclaration,
+  ManagedCommandCatalogEntry,
   SystemAgentHandle,
   TokenBudget,
 } from './types.js';
@@ -60,11 +61,12 @@ import type { AppHost } from './app_host.js';
 import { InProcessHost } from './in_process_host.js';
 import { current_chain_trust } from '../core/taint.js';
 import {
-  executeManagedRegistration,
-  lockManagedRegistration,
-  reconcileManagedRegistration,
-  validateManagedRegistration,
+  executeManagedCommand,
+  reconcileManagedCommand,
+  snapshotManagedCatalogEntry,
+  validateManagedCommand,
 } from './managed.js';
+import type { LockedManagedCommand } from './managed.js';
 
 // ============================================================================
 // Capability ceiling (INV #19 — O(1) set-membership, injected seam)
@@ -360,6 +362,8 @@ interface AppInstance {
   readonly cell: { state: unknown };
   /** Built CommandManifests, keyed by bare command name. */
   readonly commands: Map<string, CommandManifest>;
+  /** Audited managed records, separate from ordinary command manifests. */
+  readonly managed: Map<string, LockedManagedCommand>;
   /** Built BuilderManifests this App owns. */
   readonly builders: BuilderManifest[];
   /** Event subscriptions registered via ctx.on, keyed by topic. */
@@ -384,6 +388,12 @@ export class AppRegistry
 {
   /** Installed Apps keyed by final installed id. */
   private readonly apps = new Map<string, AppInstance>();
+
+  /** Static composition-root authority, snapshotted before App factories run. */
+  private readonly managedCatalog = new Map<string, LockedManagedCommand>();
+
+  /** Installed managed routes, never exposed through resolve_command(). */
+  private readonly managedCommands = new Map<string, LockedManagedCommand>();
 
   /**
    * O(1) owner-builder index: block-name app_id prefix → that App's builders by
@@ -467,11 +477,32 @@ export class AppRegistry
   elastic_app_ids?: ReadonlySet<string>;
 
   /** Optional config supplied at construction, keyed by manifest.id. */
-  constructor(opts?: { configs?: Record<string, Record<string, string>> }) {
+  constructor(opts?: {
+    configs?: Record<string, Record<string, string>>;
+    managed_catalog?: readonly ManagedCommandCatalogEntry[];
+  }) {
     if (opts?.configs) {
       for (const [id, cfg] of Object.entries(opts.configs)) {
         this.configs.set(id, Object.freeze({ ...cfg }));
       }
+    }
+    for (const entry of opts?.managed_catalog ?? []) {
+      let record: LockedManagedCommand;
+      try {
+        record = snapshotManagedCatalogEntry(entry);
+      } catch (error) {
+        const app_id = typeof entry?.full_name === 'string'
+          ? splitCommandName(entry.full_name).app_id
+          : '<managed-catalog>';
+        throw new AppManifestError(error instanceof Error ? error.message : String(error), app_id);
+      }
+      if (this.managedCatalog.has(record.full_name)) {
+        throw new AppManifestError(
+          `duplicate managed catalog entry '${record.full_name}'`,
+          splitCommandName(record.full_name).app_id,
+        );
+      }
+      this.managedCatalog.set(record.full_name, record);
     }
   }
 
@@ -576,6 +607,9 @@ export class AppRegistry
     this.checkProvides(installed_id, manifest, instance, warnings);
 
     this.apps.set(installed_id, instance);
+    for (const record of instance.managed.values()) {
+      this.managedCommands.set(record.full_name, record);
+    }
     this.indexBuilders(instance);
 
     void manifest.on_install?.(instance.ctx);
@@ -657,6 +691,9 @@ export class AppRegistry
       for (const out of builder.outputs) {
         if (this.ownerByBlockName.get(out) === builder) this.ownerByBlockName.delete(out);
       }
+    }
+    for (const record of instance.managed.values()) {
+      this.managedCommands.delete(record.full_name);
     }
     this.apps.delete(app_id);
   }
@@ -1172,7 +1209,7 @@ export class AppRegistry
   }
 
   resolve_managed(full_name: string): ManagedCommandDeclaration | null {
-    return this.resolve_command(full_name)?.managed?.declaration ?? null;
+    return this.managedCommands.get(full_name)?.declaration ?? null;
   }
 
   /**
@@ -1222,10 +1259,9 @@ export class AppRegistry
   ): Promise<InvocationOutcome> {
     const { app_id, command } = splitCommandName(full_name);
     const instance = this.apps.get(app_id);
-    if (!instance?.commands.get(command)?.managed) {
+    if (!instance?.managed.has(command)) {
       throw new Error(`no managed command: ${full_name}`);
     }
-    if (!instance.host.route_managed_command) throw new Error(`managed host unavailable: ${app_id}`);
     return instance.host.route_managed_command(command, args, envelope);
   }
 
@@ -1236,10 +1272,9 @@ export class AppRegistry
   ): Promise<ReconciliationOutcome> {
     const { app_id, command } = splitCommandName(full_name);
     const instance = this.apps.get(app_id);
-    if (!instance?.commands.get(command)?.managed) {
+    if (!instance?.managed.has(command)) {
       throw new Error(`no managed command: ${full_name}`);
     }
-    if (!instance.host.reconcile_managed_command) throw new Error(`managed host unavailable: ${app_id}`);
     return instance.host.reconcile_managed_command(command, args, envelope);
   }
 
@@ -1428,33 +1463,41 @@ export class AppRegistry
     // would run untrusted code in the trusted domain, defeating resolveHost). A boot
     // that installs a sandboxed app MUST wire the factory.
     const kind = resolveHost(manifest);
-    for (const [name, command] of commands) {
+    const managed = new Map<string, LockedManagedCommand>();
+    for (const record of this.managedCatalog.values()) {
+      const name = splitCommandName(record.full_name);
+      if (name.app_id !== installed_id) continue;
+      const command = commands.get(name.command);
+      if (!command) {
+        throw new AppManifestError(
+          `managed catalog entry '${record.full_name}' has no installed ordinary command`,
+          installed_id,
+        );
+      }
       try {
-        validateManagedRegistration(installed_id, command, kind);
+        validateManagedCommand(record, command, kind);
       } catch (error) {
         throw new AppManifestError(error instanceof Error ? error.message : String(error), installed_id);
       }
-      if (command.managed) {
-        commands.set(name, { ...command, managed: lockManagedRegistration(command.managed) });
-      }
+      managed.set(name.command, record);
     }
     const run_managed_command = async (
       command: string,
       args: unknown,
       envelope: InvocationEnvelopeV1,
     ): Promise<InvocationOutcome> => {
-      const registration = commands.get(command)?.managed;
-      if (!registration) throw new Error(`no managed command: ${installed_id}.${command}`);
-      return executeManagedRegistration(installed_id, command, registration, args, envelope);
+      const record = managed.get(command);
+      if (!record) throw new Error(`no managed command: ${installed_id}.${command}`);
+      return executeManagedCommand(record, args, envelope);
     };
     const reconcile_managed = async (
       command: string,
       args: unknown,
       envelope: InvocationEnvelopeV1,
     ): Promise<ReconciliationOutcome> => {
-      const registration = commands.get(command)?.managed;
-      if (!registration) throw new Error(`no managed command: ${installed_id}.${command}`);
-      return reconcileManagedRegistration(installed_id, command, registration, args, envelope);
+      const record = managed.get(command);
+      if (!record) throw new Error(`no managed command: ${installed_id}.${command}`);
+      return reconcileManagedCommand(record, args, envelope);
     };
     let host: AppHost;
     if (kind === 'in-process') {
@@ -1484,6 +1527,8 @@ export class AppRegistry
         ctx,
         run_uninstall: () => this.runUninstallHook(installed_id),
         run_command,
+        run_managed_command,
+        reconcile_managed,
       });
     }
 
@@ -1495,6 +1540,7 @@ export class AppRegistry
       state: cell.state,
       cell, // the LIVE cell (write_app_cell mutates this for a child-process app)
       commands,
+      managed,
       builders,
       subscriptions,
     };
@@ -1760,6 +1806,16 @@ export class AppRegistry
         args: unknown,
         invoker: InvokerContext,
       ) => Promise<CommandResult>;
+      run_managed_command: (
+        command: string,
+        args: unknown,
+        envelope: InvocationEnvelopeV1,
+      ) => Promise<InvocationOutcome>;
+      reconcile_managed: (
+        command: string,
+        args: unknown,
+        envelope: InvocationEnvelopeV1,
+      ) => Promise<ReconciliationOutcome>;
     },
   ) => AppHost;
 }

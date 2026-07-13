@@ -39,6 +39,11 @@ import type {
   RenderedPrompt,
 } from '../src/core/types.js';
 import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../src/runtime/execution_contract.js';
+import type {
   AppTrust,
   BuildContext,
   BuilderManifest,
@@ -183,6 +188,24 @@ export class TestOperations implements Operations {
       for (const op of result.ops) this.tree.applyOp(op);
     }
     return result;
+  }
+
+  async invoke_managed(
+    _full_name: string,
+    _args: unknown,
+    _envelope: InvocationEnvelopeV1,
+    _invoker: InvokerContext,
+  ): Promise<InvocationOutcome> {
+    throw new Error('managed commands are not configured in TestOperations');
+  }
+
+  async reconcile_managed(
+    _full_name: string,
+    _args: unknown,
+    _envelope: InvocationEnvelopeV1,
+    _invoker: InvokerContext,
+  ): Promise<ReconciliationOutcome> {
+    throw new Error('managed commands are not configured in TestOperations');
   }
 
   async apply(ops: BlockOp[], invoker: InvokerContext): Promise<PolicyDecision> {

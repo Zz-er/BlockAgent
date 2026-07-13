@@ -1,227 +1,225 @@
 import { createHash } from 'node:crypto';
 
-import type { AppManifest, CommandManifest, ManagedAdapterStatusOutcome, ManagedCommandRegistration, ManagedExternalProtocolV1, ManagedExternalReservation, ManagedReservationOutcome } from './types.js';
-import type { CommandReceipt, InvocationEnvelopeV1, InvocationOutcome, ReconciliationOutcome } from '../runtime/execution_contract.js';
+import type {
+  AppHostKind,
+  CommandManifest,
+  ManagedAdapterDispatchOutcome,
+  ManagedAdapterStatusOutcome,
+  ManagedCommandCatalogEntry,
+  ManagedCommandDeclaration,
+  ManagedExternalAdapter,
+  ManagedExternalBinding,
+  ManagedExternalDispatch,
+  ManagedExternalProtocolV1,
+} from './types.js';
+import type {
+  CommandReceipt,
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 
-class ManagedRegistrationError extends Error {
-  constructor(message: string, _app_id: string) { super(message); }
-}
+export type LockedManagedCommand = Readonly<{
+  full_name: string;
+  declaration: ManagedCommandDeclaration;
+  readonly_handler?: ManagedCommandCatalogEntry['readonly'];
+  external_adapter?: ManagedExternalAdapter;
+}>;
+
 const ENVELOPE_KEYS = [
   'attempt', 'call_id', 'deadline_at', 'fence_token', 'idempotency_key',
   'objective_id', 'run_id', 'turn_id', 'version',
 ] as const;
+const BINDING_KEYS = ['call_id', 'idempotency_key', 'request_sha256'] as const;
+const CONFLICT_KEYS = [
+  'existing_call_id', 'existing_idempotency_key', 'existing_request_sha256',
+] as const;
 
-export function validateManagedRegistration(
-  app_id: string,
+/** Snapshot composition-root authority before any App factory is evaluated. */
+export function snapshotManagedCatalogEntry(entry: ManagedCommandCatalogEntry): LockedManagedCommand {
+  assertPlainExact(entry, ['full_name', 'declaration'], ['readonly', 'external'], 'managed catalog entry');
+  if (typeof entry.full_name !== 'string' || !/^[^.]+\.[^.]+$/.test(entry.full_name)) {
+    throw new Error('managed catalog full_name must be an exact <app>.<command> name');
+  }
+  const declaration = snapshotDeclaration(entry.declaration);
+  const lanes = Number(typeof entry.readonly === 'function') + Number(entry.external !== undefined);
+  if (lanes !== 1) throw new Error(`managed catalog '${entry.full_name}' must define exactly one lane`);
+
+  if (entry.readonly) {
+    return Object.freeze({
+      full_name: entry.full_name,
+      declaration,
+      readonly_handler: entry.readonly,
+    });
+  }
+  const adapter = entry.external;
+  if (!adapter || typeof adapter.dispatch !== 'function' || typeof adapter.status !== 'function') {
+    throw new Error(`managed catalog '${entry.full_name}' external adapter requires dispatch/status`);
+  }
+  const external_adapter: ManagedExternalAdapter = Object.freeze({
+    protocol: snapshotProtocol(adapter.protocol),
+    dispatch: adapter.dispatch.bind(adapter),
+    status: adapter.status.bind(adapter),
+  });
+  return Object.freeze({ full_name: entry.full_name, declaration, external_adapter });
+}
+
+/** Correlate static host authority with ordinary command metadata at install. */
+export function validateManagedCommand(
+  record: LockedManagedCommand,
   command: CommandManifest,
-  host: AppManifest['host'] | 'in-process' | 'child-process',
+  host: AppHostKind,
 ): void {
-  const managed = command.managed;
-  if (!managed) return;
-  assertExactKeys(managed, ['declaration', 'external', 'readonly'], 'managed registration');
-  const declaration = managed.declaration;
-  assertExactKeys(
-    declaration,
-    ['effect', 'idempotency', 'reconciliation', 'sensitive_paths'],
-    'managed declaration',
-  );
-  if (declaration.sensitive_paths !== undefined &&
-      (!Array.isArray(declaration.sensitive_paths) ||
-       declaration.sensitive_paths.some((path) => typeof path !== 'string'))) {
-    throw new ManagedRegistrationError(`command '${command.name}' has invalid sensitive_paths`, app_id);
-  }
   if (host !== 'in-process') {
-    throw new ManagedRegistrationError(
-      `command '${command.name}' has a managed handler but host '${host}' cannot carry it`,
-      app_id,
-    );
+    throw new Error(`managed command '${record.full_name}' requires an in-process managed carrier`);
   }
-  const lanes = Number(typeof managed.readonly === 'function') + Number(managed.external !== undefined);
-  if (lanes !== 1) {
-    throw new ManagedRegistrationError(
-      `command '${command.name}' must provide exactly one managed implementation lane`,
-      app_id,
-    );
-  }
-  if (declaration.effect === 'read') {
-    if (command.readonly !== true || declaration.idempotency !== 'intrinsic' ||
-        declaration.reconciliation !== 'none' || typeof managed.readonly !== 'function' ||
-        managed.external !== undefined) {
-      throw new ManagedRegistrationError(
-        `command '${command.name}' has an inconsistent managed readonly declaration`, app_id,
-      );
+  const declaration = record.declaration;
+  if (record.readonly_handler) {
+    if (declaration.effect !== 'read' || declaration.idempotency !== 'intrinsic' ||
+        declaration.reconciliation !== 'none' || command.readonly !== true ||
+        record.external_adapter !== undefined) {
+      throw new Error(`managed command '${record.full_name}' has inconsistent readonly metadata`);
     }
     return;
   }
-  if (declaration.effect !== 'external' || command.readonly === true ||
+  if (!record.external_adapter || declaration.effect !== 'external' ||
       declaration.idempotency !== 'keyed' || declaration.reconciliation !== 'status_lookup' ||
-      managed.readonly !== undefined || managed.external === undefined) {
-    throw new ManagedRegistrationError(
-      `command '${command.name}' has an inconsistent managed external declaration`, app_id,
-    );
-  }
-  const adapter = managed.external;
-  if (typeof adapter.reserve !== 'function' || typeof adapter.invoke !== 'function' ||
-      typeof adapter.status !== 'function') {
-    throw new ManagedRegistrationError(
-      `command '${command.name}' external adapter lacks reserve/invoke/status`, app_id,
-    );
-  }
-  validateExternalProtocol(adapter.protocol, app_id, command.name);
-}
-
-/** Snapshot the audited boundary without freezing an adapter's private mutable state. */
-export function lockManagedRegistration(
-  registration: ManagedCommandRegistration,
-): ManagedCommandRegistration {
-  const declaration = Object.freeze({
-    ...registration.declaration,
-    ...(registration.declaration.sensitive_paths === undefined
-      ? {}
-      : { sensitive_paths: Object.freeze([...registration.declaration.sensitive_paths]) }),
-  });
-  if (registration.readonly) {
-    return Object.freeze({ declaration, readonly: registration.readonly });
-  }
-  const adapter = registration.external;
-  if (!adapter) return Object.freeze({ declaration });
-  const external = Object.freeze({
-    protocol: Object.freeze({ ...adapter.protocol }),
-    reserve: adapter.reserve.bind(adapter),
-    invoke: adapter.invoke.bind(adapter),
-    status: adapter.status.bind(adapter),
-  });
-  return Object.freeze({ declaration, external });
-}
-
-function validateExternalProtocol(
-  protocol: ManagedExternalProtocolV1,
-  app_id: string,
-  command: string,
-): void {
-  try {
-    assertExactKeys(protocol, [
-      'request_digest', 'reservation', 'retention', 'status_consistency',
-      'terminal_receipts', 'version',
-    ], 'managed external protocol');
-  } catch (error) {
-    throw new ManagedRegistrationError(error instanceof Error ? error.message : String(error), app_id);
-  }
-  if (protocol.version !== 1 || protocol.reservation !== 'atomic' ||
-      protocol.request_digest !== 'sha256' || protocol.status_consistency !== 'linearizable' ||
-      protocol.terminal_receipts !== 'immutable' || protocol.retention !== 'no_expiry') {
-    throw new ManagedRegistrationError(
-      `command '${command}' external adapter does not declare the complete V1 protocol`, app_id,
-    );
+      command.readonly === true) {
+    throw new Error(`managed command '${record.full_name}' has inconsistent external metadata`);
   }
 }
 
-export async function executeManagedRegistration(
-  app_id: string,
-  command: string,
-  registration: ManagedCommandRegistration,
-  args: unknown,
+export async function executeManagedCommand(
+  record: LockedManagedCommand,
+  argsValue: unknown,
   envelopeValue: InvocationEnvelopeV1,
 ): Promise<InvocationOutcome> {
   const envelope = cloneEnvelope(envelopeValue);
-  const immutableArgs = cloneFrozen(args, 'managed args');
-  if (registration.declaration.effect === 'read') {
-    const handler = registration.readonly;
-    if (!handler) throw new Error(`managed readonly handler unavailable: ${app_id}.${command}`);
-    return freezeOutcome({ kind: 'receipt', receipt: validateReceipt(
-      await handler(immutableArgs, envelope), envelope.call_id,
-    ) });
+  const args = cloneFrozen(argsValue, 'managed args');
+  if (record.readonly_handler) {
+    return freezeOutcome({
+      kind: 'receipt',
+      receipt: validateReceipt(await record.readonly_handler(args, envelope), envelope.call_id),
+    });
   }
 
-  const adapter = registration.external;
-  if (!adapter) throw new Error(`managed external adapter unavailable: ${app_id}.${command}`);
-  const request_sha256 = managedRequestDigest(`${app_id}.${command}`, immutableArgs, envelope);
-  const reservation = freezeReservation({
+  const adapter = record.external_adapter;
+  if (!adapter) throw new Error(`managed adapter unavailable: ${record.full_name}`);
+  const request_sha256 = requestDigest(record.full_name, args, envelope);
+  const request = cloneFrozen({
     call_id: envelope.call_id,
     idempotency_key: envelope.idempotency_key,
     request_sha256,
-  });
-  const reserved = validateReservationOutcome(await adapter.reserve(reservation), reservation);
-  if (reserved.kind === 'conflict') {
-    throw new Error('managed external idempotency conflict: key is bound to another digest or call_id');
-  }
-  if (reserved.kind === 'existing') {
-    let rawStatus: ManagedAdapterStatusOutcome;
-    try {
-      rawStatus = await adapter.status(reservation);
-    } catch (error) {
-      return freezeOutcome({
-        kind: 'uncertain',
-        reason: `external adapter status failed after existing reservation: ${errorMessage(error)}`,
-        safe_to_retry: false,
-      });
-    }
-    const status = validateStatusOutcome(rawStatus, envelope.call_id);
-    return invocationFromExistingStatus(status);
-  }
-  const invocation = freezeInvocation({ args: immutableArgs, envelope, request_sha256 });
-  let rawOutcome: InvocationOutcome;
+    args,
+    envelope,
+  }, 'managed dispatch request') as ManagedExternalDispatch;
+
+  let raw: ManagedAdapterDispatchOutcome;
   try {
-    rawOutcome = await adapter.invoke(invocation);
+    raw = await adapter.dispatch(request);
   } catch (error) {
-    return freezeOutcome({
-      kind: 'uncertain',
-      reason: `external adapter invoke failed after reservation: ${errorMessage(error)}`,
-      safe_to_retry: false,
-    });
+    return uncertain(`external adapter dispatch failed after crossing boundary: ${errorMessage(error)}`);
   }
-  return validateInvocationOutcome(rawOutcome, envelope.call_id);
+  let outcome: ManagedAdapterDispatchOutcome;
+  try {
+    outcome = validateDispatchOutcome(raw, request);
+  } catch (error) {
+    return uncertain(`external adapter returned malformed dispatch outcome: ${errorMessage(error)}`);
+  }
+  switch (outcome.kind) {
+    case 'receipt': return freezeOutcome({ kind: 'receipt', receipt: outcome.receipt });
+    case 'pending': return uncertain('external dispatch is pending');
+    case 'conflict': return conflictReceipt(envelope.call_id);
+  }
 }
 
-export async function reconcileManagedRegistration(
-  app_id: string,
-  command: string,
-  registration: ManagedCommandRegistration,
-  args: unknown,
+export async function reconcileManagedCommand(
+  record: LockedManagedCommand,
+  argsValue: unknown,
   envelopeValue: InvocationEnvelopeV1,
 ): Promise<ReconciliationOutcome> {
   const envelope = cloneEnvelope(envelopeValue);
-  const immutableArgs = cloneFrozen(args, 'managed args');
-  if (registration.declaration.effect === 'read') {
-    const handler = registration.readonly;
-    if (!handler) throw new Error(`managed readonly handler unavailable: ${app_id}.${command}`);
-    return freezeReconciliation({ kind: 'receipt', receipt: validateReceipt(
-      await handler(immutableArgs, envelope), envelope.call_id,
-    ) });
+  const args = cloneFrozen(argsValue, 'managed args');
+  if (record.readonly_handler) {
+    return freezeReconciliation({
+      kind: 'receipt',
+      receipt: validateReceipt(await record.readonly_handler(args, envelope), envelope.call_id),
+    });
   }
-  const adapter = registration.external;
-  if (!adapter) throw new Error(`managed external adapter unavailable: ${app_id}.${command}`);
-  const request_sha256 = managedRequestDigest(`${app_id}.${command}`, immutableArgs, envelope);
-  const statusRequest = freezeReservation({
+
+  const adapter = record.external_adapter;
+  if (!adapter) throw new Error(`managed adapter unavailable: ${record.full_name}`);
+  const request = cloneFrozen({
     call_id: envelope.call_id,
     idempotency_key: envelope.idempotency_key,
-    request_sha256,
-  });
-  let rawStatus: ManagedAdapterStatusOutcome;
+    request_sha256: requestDigest(record.full_name, args, envelope),
+  }, 'managed status request') as ManagedExternalBinding;
+  let raw: ManagedAdapterStatusOutcome;
   try {
-    rawStatus = await adapter.status(statusRequest);
+    raw = await adapter.status(request);
   } catch (error) {
-    return freezeReconciliation({
-      kind: 'unknown',
-      reason: `external adapter status failed after dispatch: ${errorMessage(error)}`,
-      safe_to_retry: false,
-    });
+    return unknown(`external adapter status failed after dispatch: ${errorMessage(error)}`);
   }
-  const status = validateStatusOutcome(rawStatus, envelope.call_id);
-  switch (status.kind) {
-    case 'receipt': return freezeReconciliation(status);
+  let outcome: ManagedAdapterStatusOutcome;
+  try {
+    outcome = validateStatusOutcome(raw, request);
+  } catch (error) {
+    return unknown(`external adapter returned malformed status outcome: ${errorMessage(error)}`);
+  }
+  switch (outcome.kind) {
+    case 'receipt': return freezeReconciliation({ kind: 'receipt', receipt: outcome.receipt });
     case 'pending': return freezeReconciliation({ kind: 'pending', safe_to_retry: false });
-    case 'not_found': return freezeReconciliation({
-      kind: 'unknown',
-      reason: 'adapter record not found after external dispatch',
-      safe_to_retry: false,
-    });
-    case 'conflict': throw new Error('managed external status conflict for request digest or call_id');
+    case 'not_found': return unknown('adapter record not found after external dispatch');
+    case 'conflict': return freezeReconciliation(conflictReceipt(envelope.call_id));
   }
 }
 
+function snapshotDeclaration(value: ManagedCommandDeclaration): ManagedCommandDeclaration {
+  assertPlainExact(
+    value,
+    ['effect', 'idempotency', 'reconciliation'],
+    ['sensitive_paths'],
+    'managed declaration',
+  );
+  if (!['read', 'external'].includes(value.effect) ||
+      !['intrinsic', 'keyed', 'none'].includes(value.idempotency) ||
+      !['status_lookup', 'none'].includes(value.reconciliation)) {
+    throw new Error('managed declaration contains an invalid enum value');
+  }
+  let sensitive_paths: readonly string[] | undefined;
+  if (value.sensitive_paths !== undefined) {
+    if (!Array.isArray(value.sensitive_paths)) {
+      throw new Error('managed sensitive_paths must be an array');
+    }
+    canonicalJson(value.sensitive_paths, 'managed sensitive_paths');
+    if (value.sensitive_paths.some((path) => typeof path !== 'string')) {
+      throw new Error('managed sensitive_paths must contain only strings');
+    }
+    sensitive_paths = Object.freeze([...value.sensitive_paths]);
+  }
+  return Object.freeze({
+    effect: value.effect,
+    idempotency: value.idempotency,
+    reconciliation: value.reconciliation,
+    ...(sensitive_paths === undefined ? {} : { sensitive_paths }),
+  });
+}
+
+function snapshotProtocol(value: ManagedExternalProtocolV1): ManagedExternalProtocolV1 {
+  assertPlainExact(value, [
+    'version', 'dispatch', 'request_digest', 'status_consistency',
+    'terminal_receipts', 'retention',
+  ], [], 'managed external protocol');
+  if (value.version !== 1 || value.dispatch !== 'atomic_reserve_and_enqueue' ||
+      value.request_digest !== 'sha256' || value.status_consistency !== 'linearizable' ||
+      value.terminal_receipts !== 'immutable' || value.retention !== 'no_expiry') {
+    throw new Error('managed external adapter does not declare the complete V1 protocol');
+  }
+  return Object.freeze({ ...value });
+}
+
 function cloneEnvelope(value: InvocationEnvelopeV1): InvocationEnvelopeV1 {
-  assertExactKeys(value, [...ENVELOPE_KEYS], 'InvocationEnvelopeV1');
+  assertPlainExact(value, [...ENVELOPE_KEYS], [], 'InvocationEnvelopeV1');
   if (value.version !== 1) throw new Error('InvocationEnvelopeV1.version must be 1');
   for (const key of [
     'objective_id', 'run_id', 'turn_id', 'call_id', 'idempotency_key', 'deadline_at', 'fence_token',
@@ -233,19 +231,16 @@ function cloneEnvelope(value: InvocationEnvelopeV1): InvocationEnvelopeV1 {
   if (!Number.isSafeInteger(value.attempt) || value.attempt < 1) {
     throw new Error('InvocationEnvelopeV1.attempt must be a positive safe integer');
   }
-  const parsed = new Date(value.deadline_at);
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== value.deadline_at) {
+  const deadline = new Date(value.deadline_at);
+  if (!Number.isFinite(deadline.getTime()) || deadline.toISOString() !== value.deadline_at) {
     throw new Error('InvocationEnvelopeV1.deadline_at must be a canonical ISO timestamp');
   }
   return cloneFrozen(value, 'InvocationEnvelopeV1') as InvocationEnvelopeV1;
 }
 
-function managedRequestDigest(
-  full_name: string,
-  args: unknown,
-  envelope: InvocationEnvelopeV1,
-): string {
-  const stableRequest = {
+function requestDigest(full_name: string, args: unknown, envelope: InvocationEnvelopeV1): string {
+  // attempt is transport metadata. The durable call binding remains stable across redispatch.
+  const request = {
     version: 1,
     command: full_name,
     args,
@@ -257,106 +252,127 @@ function managedRequestDigest(
     deadline_at: envelope.deadline_at,
     fence_token: envelope.fence_token,
   };
-  return createHash('sha256').update(canonicalJson(stableRequest), 'utf8').digest('hex');
+  return createHash('sha256').update(canonicalJson(request), 'utf8').digest('hex');
 }
 
-function validateReceipt(value: CommandReceipt, call_id: string): CommandReceipt {
-  if (!isRecord(value)) throw new Error('managed receipt must be an object');
-  if (value.kind === 'succeeded') {
-    assertExactKeys(value, ['call_id', 'kind', 'result'], 'managed succeeded receipt');
-    if (value.call_id !== call_id) throw new Error('managed receipt.call_id does not match envelope');
-    return cloneFrozen(value, 'managed succeeded receipt') as CommandReceipt;
+function validateDispatchOutcome(
+  value: ManagedAdapterDispatchOutcome,
+  expected: ManagedExternalBinding,
+): ManagedAdapterDispatchOutcome {
+  assertOutcomeObject(value, 'managed dispatch outcome');
+  if (value.kind === 'pending') {
+    assertPlainExact(value, ['kind', ...BINDING_KEYS], [], 'managed pending dispatch outcome');
+    validateBinding(value, expected);
+    return cloneFrozen(value, 'managed pending dispatch outcome');
   }
-  if (value.kind === 'rejected') {
-    assertExactKeys(value, ['call_id', 'error', 'kind'], 'managed rejected receipt');
-    if (value.call_id !== call_id) throw new Error('managed receipt.call_id does not match envelope');
-    if (typeof value.error !== 'string' || value.error.length === 0) {
-      throw new Error('managed rejected receipt.error must be non-empty');
-    }
-    return cloneFrozen(value, 'managed rejected receipt') as CommandReceipt;
-  }
-  throw new Error('managed receipt.kind is invalid');
-}
-
-function validateReservationOutcome(
-  value: ManagedReservationOutcome,
-  expected: ManagedExternalReservation,
-): ManagedReservationOutcome {
-  if (!isRecord(value) || !['reserved', 'existing', 'conflict'].includes(String(value.kind))) {
-    throw new Error('managed reservation outcome.kind is invalid');
-  }
-  assertExactKeys(value, ['call_id', 'idempotency_key', 'kind', 'request_sha256'], 'reservation outcome');
-  if (value.call_id !== expected.call_id || value.idempotency_key !== expected.idempotency_key) {
-    throw new Error('managed reservation outcome is not call/idempotency bound');
-  }
-  if (value.kind !== 'conflict' && value.request_sha256 !== expected.request_sha256) {
-    throw new Error('managed reservation outcome digest does not match request');
-  }
-  return cloneFrozen(value, 'reservation outcome') as ManagedReservationOutcome;
-}
-
-function validateInvocationOutcome(value: InvocationOutcome, call_id: string): InvocationOutcome {
-  if (!isRecord(value)) throw new Error('managed invocation outcome must be an object');
   if (value.kind === 'receipt') {
-    assertExactKeys(value, ['kind', 'receipt'], 'managed invocation outcome');
-    return freezeOutcome({ kind: 'receipt', receipt: validateReceipt(value.receipt, call_id) });
+    assertPlainExact(value, ['kind', ...BINDING_KEYS, 'receipt'], [], 'managed receipt dispatch outcome');
+    validateBinding(value, expected);
+    return cloneFrozen({ ...value, receipt: validateReceipt(value.receipt, expected.call_id) }, 'dispatch receipt');
   }
-  if (value.kind === 'uncertain') {
-    assertExactKeys(value, ['kind', 'reason', 'safe_to_retry'], 'managed invocation outcome');
-    if (typeof value.reason !== 'string' || value.reason.length === 0 || value.safe_to_retry !== false) {
-      throw new Error('managed uncertain outcome is invalid');
-    }
-    return freezeOutcome(value);
+  if (value.kind === 'conflict') {
+    assertPlainExact(value, ['kind', ...BINDING_KEYS, ...CONFLICT_KEYS], [], 'managed conflict dispatch outcome');
+    validateBinding(value, expected);
+    validateConflict(value, expected);
+    return cloneFrozen(value, 'managed conflict dispatch outcome');
   }
-  throw new Error('managed invocation outcome.kind is invalid');
+  throw new Error('managed dispatch outcome.kind is invalid');
 }
 
 function validateStatusOutcome(
   value: ManagedAdapterStatusOutcome,
-  call_id: string,
+  expected: ManagedExternalBinding,
 ): ManagedAdapterStatusOutcome {
-  if (!isRecord(value)) throw new Error('managed status outcome must be an object');
-  if (value.kind === 'receipt') {
-    assertExactKeys(value, ['kind', 'receipt'], 'managed status outcome');
-    return cloneFrozen({ kind: 'receipt', receipt: validateReceipt(value.receipt, call_id) }, 'status');
-  }
-  if (value.kind === 'pending' || value.kind === 'not_found' || value.kind === 'conflict') {
-    assertExactKeys(value, ['kind'], 'managed status outcome');
+  assertOutcomeObject(value, 'managed status outcome');
+  if (value.kind === 'pending' || value.kind === 'not_found') {
+    assertPlainExact(value, ['kind', ...BINDING_KEYS], [], `managed ${value.kind} status outcome`);
+    validateBinding(value, expected);
     return cloneFrozen(value, 'managed status outcome');
+  }
+  if (value.kind === 'receipt') {
+    assertPlainExact(value, ['kind', ...BINDING_KEYS, 'receipt'], [], 'managed receipt status outcome');
+    validateBinding(value, expected);
+    return cloneFrozen({ ...value, receipt: validateReceipt(value.receipt, expected.call_id) }, 'status receipt');
+  }
+  if (value.kind === 'conflict') {
+    assertPlainExact(value, ['kind', ...BINDING_KEYS, ...CONFLICT_KEYS], [], 'managed conflict status outcome');
+    validateBinding(value, expected);
+    validateConflict(value, expected);
+    return cloneFrozen(value, 'managed conflict status outcome');
   }
   throw new Error('managed status outcome.kind is invalid');
 }
 
-function invocationFromExistingStatus(status: ManagedAdapterStatusOutcome): InvocationOutcome {
-  if (status.kind === 'receipt') return freezeOutcome(status);
-  if (status.kind === 'conflict') throw new Error('managed external status conflict');
-  return freezeOutcome({
-    kind: 'uncertain',
-    reason: status.kind === 'not_found'
-      ? 'adapter record not found after an existing reservation'
-      : 'adapter reports an existing non-terminal dispatch',
-    safe_to_retry: false,
-  });
+function validateBinding(value: ManagedExternalBinding, expected: ManagedExternalBinding): void {
+  if (value.call_id !== expected.call_id || value.idempotency_key !== expected.idempotency_key ||
+      value.request_sha256 !== expected.request_sha256) {
+    throw new Error('managed adapter outcome does not echo the current request binding');
+  }
 }
 
-function freezeReservation(value: ManagedExternalReservation): ManagedExternalReservation {
-  return cloneFrozen(value, 'managed external reservation');
+function validateConflict(
+  value: ManagedExternalBinding & {
+    existing_call_id: string;
+    existing_idempotency_key: string;
+    existing_request_sha256: string;
+  },
+  expected: ManagedExternalBinding,
+): void {
+  if (!nonEmpty(value.existing_call_id) || value.existing_idempotency_key !== expected.idempotency_key ||
+      !isSha256(value.existing_request_sha256)) {
+    throw new Error('managed conflict has an invalid existing binding');
+  }
+  if (value.existing_call_id === expected.call_id &&
+      value.existing_request_sha256 === expected.request_sha256) {
+    throw new Error('managed conflict contradicts the current binding');
+  }
 }
 
-function freezeInvocation(value: {
-  args: unknown;
-  envelope: InvocationEnvelopeV1;
-  request_sha256: string;
-}): typeof value {
-  return cloneFrozen(value, 'managed external invocation');
+function validateReceipt(value: CommandReceipt, call_id: string): CommandReceipt {
+  assertOutcomeObject(value, 'managed receipt');
+  if (value.kind === 'succeeded') {
+    assertPlainExact(value, ['kind', 'call_id', 'result'], [], 'managed succeeded receipt');
+    if (value.call_id !== call_id) throw new Error('managed receipt.call_id does not match envelope');
+    return cloneFrozen(value, 'managed succeeded receipt');
+  }
+  if (value.kind === 'rejected') {
+    assertPlainExact(value, ['kind', 'call_id', 'error'], [], 'managed rejected receipt');
+    if (value.call_id !== call_id || !nonEmpty(value.error)) throw new Error('managed rejected receipt is invalid');
+    return cloneFrozen(value, 'managed rejected receipt');
+  }
+  throw new Error('managed receipt.kind is invalid');
 }
 
-function freezeOutcome(value: InvocationOutcome): InvocationOutcome {
-  return cloneFrozen(value, 'managed invocation outcome');
+function assertOutcomeObject(value: unknown, label: string): asserts value is Record<string, any> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} must be a plain object`);
+  }
 }
 
-function freezeReconciliation(value: ReconciliationOutcome): ReconciliationOutcome {
-  return cloneFrozen(value, 'managed reconciliation outcome');
+function assertPlainExact(
+  value: unknown,
+  required: readonly string[],
+  optional: readonly string[],
+  label: string,
+): asserts value is Record<string, any> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new Error(`${label} must be an Object.prototype plain object`);
+  }
+  const allowed = new Set([...required, ...optional]);
+  const ownKeys = Reflect.ownKeys(value);
+  for (const key of ownKeys) {
+    if (typeof key !== 'string') throw new Error(`${label} has a symbol key`);
+    if (!allowed.has(key)) throw new Error(`${label} has unknown key '${key}'`);
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor?.enumerable || !('value' in descriptor)) {
+      throw new Error(`${label}.${key} must be an enumerable own data property`);
+    }
+    if (descriptor.value === undefined) throw new Error(`${label}.${key} may not be undefined`);
+  }
+  for (const key of required) {
+    if (!ownKeys.includes(key)) throw new Error(`${label} is missing required key '${key}'`);
+  }
 }
 
 function cloneFrozen<T>(value: T, label: string): T {
@@ -377,77 +393,86 @@ function canonicalJson(
   label = 'managed value',
   ancestors: WeakSet<object> = new WeakSet(),
 ): string {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') {
-    return JSON.stringify(value);
-  }
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new Error(`${label} contains a non-finite number`);
+    if (!Number.isFinite(value) || Object.is(value, -0)) throw new Error(`${label} contains a non-canonical number`);
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    if (Object.getPrototypeOf(value) !== Array.prototype) {
-      throw new Error(`${label} contains a non-plain array`);
-    }
-    for (let index = 0; index < value.length; index += 1) {
-      if (!(index in value)) throw new Error(`${label} contains a sparse array`);
-    }
-    const expectedKeys = value.map((_entry, index) => String(index));
-    if (!sameKeys(Reflect.ownKeys(value), expectedKeys.concat('length'))) {
-      throw new Error(`${label} array contains non-JSON properties`);
-    }
-    if (ancestors.has(value)) throw new Error(`${label} contains a cycle`);
-    ancestors.add(value);
-    try {
-      return `[${value.map((entry) => canonicalJson(entry, label, ancestors)).join(',')}]`;
-    } finally {
-      ancestors.delete(value);
-    }
+    if (Object.getPrototypeOf(value) !== Array.prototype) throw new Error(`${label} contains a non-plain array`);
+    for (let i = 0; i < value.length; i += 1) if (!(i in value)) throw new Error(`${label} contains a sparse array`);
+    const expected = value.map((_entry, index) => String(index)).concat('length');
+    if (!sameKeys(Reflect.ownKeys(value), expected)) throw new Error(`${label} array contains non-JSON properties`);
+    return withAncestor(value, ancestors, label, () =>
+      `[${value.map((entry) => canonicalJson(entry, label, ancestors)).join(',')}]`);
   }
-  if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+  assertCanonicalObject(value, label);
+  return withAncestor(value, ancestors, label, () => {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key], label, ancestors)}`).join(',')}}`;
+  });
+}
+
+function assertCanonicalObject(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype) {
     throw new Error(`${label} must contain only plain JSON values`);
   }
   const keys = Object.keys(value);
-  if (!sameKeys(Reflect.ownKeys(value), keys)) {
-    throw new Error(`${label} object contains symbol or non-enumerable properties`);
-  }
+  if (!sameKeys(Reflect.ownKeys(value), keys)) throw new Error(`${label} contains symbol or non-enumerable properties`);
   for (const key of keys) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !('value' in descriptor)) {
-      throw new Error(`${label} object contains an accessor property`);
-    }
-  }
-  if (ancestors.has(value)) throw new Error(`${label} contains a cycle`);
-  ancestors.add(value);
-  try {
-    return `{${keys.sort().map((key) =>
-      `${JSON.stringify(key)}:${canonicalJson(value[key], label, ancestors)}`).join(',')}}`;
-  } finally {
-    ancestors.delete(value);
+    if (!descriptor || !('value' in descriptor)) throw new Error(`${label} contains an accessor`);
+    if (descriptor.value === undefined) throw new Error(`${label}.${key} may not be undefined`);
   }
 }
 
+function withAncestor<T>(value: object, ancestors: WeakSet<object>, label: string, fn: () => T): T {
+  if (ancestors.has(value)) throw new Error(`${label} contains a cycle`);
+  ancestors.add(value);
+  try { return fn(); } finally { ancestors.delete(value); }
+}
+
 function sameKeys(actual: readonly PropertyKey[], expected: readonly PropertyKey[]): boolean {
-  if (actual.length !== expected.length) return false;
-  const expectedSet = new Set(expected);
-  return actual.every((key) => expectedSet.has(key));
+  const set = new Set(expected);
+  return actual.length === expected.length && actual.every((key) => set.has(key));
+}
+
+function uncertain(reason: string): InvocationOutcome {
+  return freezeOutcome({ kind: 'uncertain', reason, safe_to_retry: false });
+}
+
+function unknown(reason: string): ReconciliationOutcome {
+  return freezeReconciliation({ kind: 'unknown', reason, safe_to_retry: false });
+}
+
+function conflictReceipt(call_id: string): { kind: 'receipt'; receipt: CommandReceipt } {
+  return cloneFrozen({
+    kind: 'receipt',
+    receipt: {
+      kind: 'rejected',
+      call_id,
+      error: 'idempotency key is already bound to a different managed request',
+    },
+  }, 'managed conflict receipt');
+}
+
+function freezeOutcome(value: InvocationOutcome): InvocationOutcome {
+  return cloneFrozen(value, 'managed invocation outcome');
+}
+
+function freezeReconciliation(value: ReconciliationOutcome): ReconciliationOutcome {
+  return cloneFrozen(value, 'managed reconciliation outcome');
+}
+
+function nonEmpty(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isSha256(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function assertExactKeys(value: unknown, allowed: readonly string[], label: string): void {
-  if (!isRecord(value)) throw new Error(`${label} must be an object`);
-  const actual = Object.keys(value).sort();
-  const expected = [...allowed].filter((key) => value[key] !== undefined).sort();
-  const unknown = actual.filter((key) => !allowed.includes(key));
-  if (unknown.length > 0) throw new Error(`${label} has unknown key(s): ${unknown.join(', ')}`);
-  if (actual.some((key) => value[key] === undefined)) {
-    throw new Error(`${label} may not contain undefined fields`);
-  }
-  void expected;
-}
-
-function isRecord(value: unknown): value is Record<string, any> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

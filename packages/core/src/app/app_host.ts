@@ -62,13 +62,13 @@ export interface AppHost {
   route_command(command: string, args: unknown, invoker: InvokerContext): Promise<CommandResult>;
 
   /** Whether this carrier has an audited managed-command transport. */
-  readonly supports_managed_commands?: boolean;
-  route_managed_command?(
+  readonly supports_managed_commands: boolean;
+  route_managed_command(
     command: string,
     args: unknown,
     envelope: InvocationEnvelopeV1,
   ): Promise<InvocationOutcome>;
-  reconcile_managed_command?(
+  reconcile_managed_command(
     command: string,
     args: unknown,
     envelope: InvocationEnvelopeV1,

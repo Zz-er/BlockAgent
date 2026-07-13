@@ -585,14 +585,14 @@ export interface Operations {
     invoker_ctx: InvokerContext,
   ): Promise<CommandResult>;
 
-  invoke_managed?(
+  invoke_managed(
     full_name: string,
     args: unknown,
     envelope: import('../runtime/execution_contract.js').InvocationEnvelopeV1,
     invoker_ctx: InvokerContext,
   ): Promise<import('../runtime/execution_contract.js').InvocationOutcome>;
 
-  reconcile_managed?(
+  reconcile_managed(
     full_name: string,
     args: unknown,
     envelope: import('../runtime/execution_contract.js').InvocationEnvelopeV1,

@@ -211,41 +211,52 @@ export interface ManagedCommandDeclaration {
 /** Auditable V1 guarantees an external adapter must declare and implement. */
 export interface ManagedExternalProtocolV1 {
   readonly version: 1;
-  readonly reservation: 'atomic';
+  readonly dispatch: 'atomic_reserve_and_enqueue';
   readonly request_digest: 'sha256';
   readonly status_consistency: 'linearizable';
   readonly terminal_receipts: 'immutable';
   readonly retention: 'no_expiry';
 }
 
-export interface ManagedExternalReservation {
+export interface ManagedExternalBinding {
   readonly call_id: string;
   readonly idempotency_key: string;
   readonly request_sha256: string;
 }
 
-export type ManagedReservationOutcome =
-  | ({ readonly kind: 'reserved' | 'existing' } & ManagedExternalReservation)
-  | ({ readonly kind: 'conflict' } & ManagedExternalReservation);
-
-export interface ManagedExternalInvocation {
+export interface ManagedExternalDispatch extends ManagedExternalBinding {
   readonly args: unknown;
   readonly envelope: InvocationEnvelopeV1;
-  readonly request_sha256: string;
 }
 
-export interface ManagedExternalStatus extends ManagedExternalReservation {}
+export interface ManagedExternalStatus extends ManagedExternalBinding {}
+
+export interface ManagedAdapterConflictBinding {
+  readonly existing_call_id: string;
+  readonly existing_idempotency_key: string;
+  readonly existing_request_sha256: string;
+}
+
+export type ManagedAdapterDispatchOutcome =
+  | ({ readonly kind: 'pending' } & ManagedExternalBinding)
+  | ({ readonly kind: 'receipt'; readonly receipt: CommandReceipt } & ManagedExternalBinding)
+  | ({ readonly kind: 'conflict' } & ManagedExternalBinding & ManagedAdapterConflictBinding);
 
 export type ManagedAdapterStatusOutcome =
-  | { readonly kind: 'receipt'; readonly receipt: CommandReceipt }
-  | { readonly kind: 'pending' }
-  | { readonly kind: 'not_found' }
-  | { readonly kind: 'conflict' };
+  | ({ readonly kind: 'receipt'; readonly receipt: CommandReceipt } & ManagedExternalBinding)
+  | ({ readonly kind: 'pending' | 'not_found' } & ManagedExternalBinding)
+  | ({ readonly kind: 'conflict' } & ManagedExternalBinding & ManagedAdapterConflictBinding);
 
 export interface ManagedExternalAdapter {
   readonly protocol: ManagedExternalProtocolV1;
-  reserve(request: ManagedExternalReservation): Promise<ManagedReservationOutcome>;
-  invoke(request: ManagedExternalInvocation): Promise<InvocationOutcome>;
+  /**
+   * One linearizable service operation: bind the key to this request digest and
+   * acquire first-dispatch ownership/enqueue the effect atomically. Replays with
+   * the same key and digest return the existing pending/terminal record; a key
+   * already bound to another digest returns conflict. Bindings never expire.
+   */
+  dispatch(request: ManagedExternalDispatch): Promise<ManagedAdapterDispatchOutcome>;
+  /** Linearizable recovery lookup; terminal receipts are immutable. */
   status(request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome>;
 }
 
@@ -254,11 +265,13 @@ export type ManagedReadonlyHandler = (
   envelope: InvocationEnvelopeV1,
 ) => Promise<CommandReceipt>;
 
-export interface ManagedCommandRegistration {
+export type ManagedCommandCatalogEntry = {
+  readonly full_name: string;
   readonly declaration: ManagedCommandDeclaration;
-  readonly readonly?: ManagedReadonlyHandler;
-  readonly external?: ManagedExternalAdapter;
-}
+} & (
+  | { readonly readonly: ManagedReadonlyHandler; readonly external?: never }
+  | { readonly readonly?: never; readonly external: ManagedExternalAdapter }
+);
 
 /**
  * CommandManifest — declares one command exposed by an App (§4). The SAME command
@@ -308,8 +321,6 @@ export interface CommandManifest<TState = unknown> {
    * decoupled from this manifest and O(1) (INV #19).
    */
   allowed_invokers?: InvokerContext['invoker'][];
-  /** Separate, fail-closed Kernel entry. It is never inferred from legacy readonly/invoke. */
-  managed?: ManagedCommandRegistration;
   /**
    * Execute the command. Receives validated args, the App's runtime handle, and
    * the invoker context (so a command may behave differently for user vs agent

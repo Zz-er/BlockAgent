@@ -60,12 +60,12 @@ export class InProcessHost implements AppHost {
       args: unknown,
       invoker: InvokerContext,
     ) => Promise<CommandResult>,
-    private readonly run_managed_command?: (
+    private readonly run_managed_command: (
       command: string,
       args: unknown,
       envelope: InvocationEnvelopeV1,
     ) => Promise<InvocationOutcome>,
-    private readonly reconcile_managed?: (
+    private readonly reconcile_managed: (
       command: string,
       args: unknown,
       envelope: InvocationEnvelopeV1,
@@ -86,7 +86,6 @@ export class InProcessHost implements AppHost {
     args: unknown,
     envelope: InvocationEnvelopeV1,
   ): Promise<InvocationOutcome> {
-    if (!this.run_managed_command) throw new Error(`app '${this.app_id}' has no managed carrier`);
     return this.run_managed_command(command, args, envelope);
   }
 
@@ -95,7 +94,6 @@ export class InProcessHost implements AppHost {
     args: unknown,
     envelope: InvocationEnvelopeV1,
   ): Promise<ReconciliationOutcome> {
-    if (!this.reconcile_managed) throw new Error(`app '${this.app_id}' has no managed carrier`);
     return this.reconcile_managed(command, args, envelope);
   }
 
