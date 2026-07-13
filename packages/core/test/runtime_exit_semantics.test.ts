@@ -281,4 +281,51 @@ describe('deterministic legacy runtime exits', () => {
     const afterCorrection = await renderer.render(operations.snapshot());
     expect(renderedText(afterCorrection.segments)).not.toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
+
+  it('preserves commands-only feedback when the corrective render fails', async () => {
+    const provider = new MockProvider([
+      { text: 'plain text is not a command' },
+      { tool_calls: [{ id: 'reply', name: 'done.reply', args: {} }] },
+    ]);
+    const tree = makeEmptyTree();
+    const registry = new TestCommandRegistry();
+    registry.register(
+      'done.reply',
+      {
+        name: 'reply',
+        description: 'Finish after seeing corrective feedback.',
+        invoke: async () => ({ ok: true }),
+      },
+      async () => ({ ok: true, end_turn: true }),
+    );
+    const policy = new PolicyEngine({ capability_resolver: registry.capabilityResolver() });
+    const operations = new TestOperations(tree, policy, registry);
+    const builders = new TestBuilderRegistry();
+    const baseRenderer = new TestRenderer(builders);
+    let renderCount = 0;
+    const renderer = {
+      render: async (snapshot: Parameters<TestRenderer['render']>[0]) => {
+        renderCount += 1;
+        if (renderCount === 2) throw new Error('corrective render failed');
+        return baseRenderer.render(snapshot);
+      },
+    };
+    const runtime = new AgentRuntime({ operations, renderer, provider, registry: builders });
+    await seedRuntimeBlocks(runtime, operations, builders);
+
+    await expect(runtime.on_wake(WAKE)).resolves.toEqual({
+      wake_seq: 1,
+      stop_reason: 'internal_error',
+      turns: 2,
+    });
+    await expect(runtime.on_wake(WAKE)).resolves.toEqual({
+      wake_seq: 2,
+      stop_reason: 'completed',
+      turns: 1,
+    });
+
+    expect(renderedText(provider.last_prompt?.segments ?? [])).toContain(
+      COMMANDS_ONLY_FEEDBACK_TEXT,
+    );
+  });
 });

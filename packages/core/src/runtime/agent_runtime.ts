@@ -220,6 +220,11 @@ interface LegacyTurnResult {
   stop_reason?: WakeResult['stop_reason'];
 }
 
+interface PendingWakeWaiter {
+  resolve: (result: WakeResult) => void;
+  reject: (error: unknown) => void;
+}
+
 /**
  * AgentRuntime — the §8.1 state machine + the §4.2 commands-only main loop.
  *
@@ -284,6 +289,8 @@ export class AgentRuntime {
    * loop's TurnRecord.wake_event reflects the freshest trigger. Cleared when consumed.
    */
   private pending_wake: WakeEvent | null = null;
+  /** Callers coalesced into pending_wake; all receive the single drained wake result. */
+  private pending_wake_waiters: PendingWakeWaiter[] = [];
 
   /**
    * wake_seq — the monotonic wake counter (read-only). Exposed for an out-of-core liveness
@@ -470,12 +477,15 @@ export class AgentRuntime {
       // return-to-idle below. Coalesced: the most-recent wake wins (one extra loop sees
       // every already-applied tree change), so a burst can never queue unboundedly.
       this.pending_wake = event;
-      return { wake_seq: this._wake_seq, stop_reason: 'completed', turns: 0 };
+      return new Promise<WakeResult>((resolve, reject) => {
+        this.pending_wake_waiters.push({ resolve, reject });
+      });
     }
 
     this.state = { kind: 'running', current_event: event };
     this.current_wake_event = event;
     this._wake_seq += 1;
+    const wake_seq = this._wake_seq;
     this._turn_index = 0;
     // Stall-guard per-wake state (§8.1): a fresh signature set + zeroed stall counter.
     // Per-wake, NOT global — distinct work across separate wakes is never conflated.
@@ -520,7 +530,7 @@ export class AgentRuntime {
         // (read via stateKind() so TS does not narrow away the mutation runTurn
         // performed — `this.state` was 'running' on entry but runTurn may park.)
         if (this.stateKind() === 'paused_for_approval') {
-          return { wake_seq: this._wake_seq, stop_reason, turns };
+          return { wake_seq, stop_reason, turns };
         }
 
         // Stall-guard (§8.1): a THIRD early-exit, alongside max_turns (:429) and
@@ -554,18 +564,25 @@ export class AgentRuntime {
     // drain of at most the wakes that genuinely overlapped running turns, not a busy loop.
     if (this.stateKind() === 'idle' && this.pending_wake !== null) {
       const next = this.pending_wake;
+      const waiters = this.pending_wake_waiters;
       this.pending_wake = null;
-      await this.on_wake(next);
+      this.pending_wake_waiters = [];
+      try {
+        const pending_result = await this.on_wake(next);
+        for (const waiter of waiters) waiter.resolve(pending_result);
+      } catch (err) {
+        for (const waiter of waiters) waiter.reject(err);
+        throw err;
+      }
     }
-    return { wake_seq: this._wake_seq, stop_reason, turns };
+    return { wake_seq, stop_reason, turns };
   }
 
   /**
    * runTurn — one render→send→extract→process cycle.
    *
-   * Returns true if the turn "progressed" (invoked ≥1 command or wrote feedback),
-   * meaning another turn is warranted; false if the agent produced no commands and
-   * no feedback (it is done).
+   * Returns whether the turn progressed plus an explicit stop reason when that turn
+   * terminates the wake.
    */
   private async runTurn(): Promise<LegacyTurnResult> {
     // 0) Consume-refresh (§3.5 / R-4): BEFORE the snapshot, pull each consumer App's

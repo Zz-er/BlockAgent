@@ -17,7 +17,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { PolicyEngine } from '../src/core/policy.js';
-import type { RenderedPrompt, WakeEvent } from '../src/core/types.js';
+import type { RenderedPrompt, WakeEvent, WakeResult } from '../src/core/types.js';
 import type { ProviderChunk, SendOpts } from '../src/provider/types.js';
 import { MockProvider, type MockTurn } from '../src/provider/mock.js';
 import { AgentRuntime } from '../src/runtime/agent_runtime.js';
@@ -66,6 +66,55 @@ class ReentrantProvider extends MockProvider {
 }
 
 describe('wake re-latch — a wake during a running turn is parked, not dropped', () => {
+  it('returns each actual wake result to the outer caller and all coalesced waiters', async () => {
+    let runtimeRef: AgentRuntime | null = null;
+    const pendingResults: Array<Promise<WakeResult>> = [];
+    const provider = new ReentrantProvider(
+      [{ tool_calls: [{ id: 'done', name: 'done.reply', args: {} }] }],
+      (n) => {
+        if (n !== 1) return;
+        for (let i = 0; i < 3; i += 1) {
+          pendingResults.push(runtimeRef!.on_wake({
+            kind: 'app_event',
+            source: 'im_proxy',
+            ref: `pending-${i}`,
+          }));
+        }
+      },
+    );
+    const tree = makeEmptyTree();
+    const registry = new TestCommandRegistry();
+    registry.register(
+      'done.reply',
+      {
+        name: 'reply',
+        description: 'End the original wake.',
+        invoke: async () => ({ ok: true }),
+      },
+      async () => ({ ok: true, end_turn: true }),
+    );
+    const policy = new PolicyEngine({ capability_resolver: registry.capabilityResolver() });
+    const ops = new TestOperations(tree, policy, registry);
+    const builders = new TestBuilderRegistry();
+    const runtime = new AgentRuntime({
+      operations: ops,
+      renderer: new TestRenderer(builders),
+      provider,
+      registry: builders,
+    });
+    runtimeRef = runtime;
+
+    const outerResult = await runtime.on_wake(WAKE);
+    const coalescedResults = await Promise.all(pendingResults);
+
+    expect(outerResult).toEqual({ wake_seq: 1, stop_reason: 'completed', turns: 1 });
+    expect(coalescedResults).toEqual([
+      { wake_seq: 2, stop_reason: 'provider_failed', turns: 1 },
+      { wake_seq: 2, stop_reason: 'provider_failed', turns: 1 },
+      { wake_seq: 2, stop_reason: 'provider_failed', turns: 1 },
+    ]);
+  });
+
   it('fires the parked wake after the turn settles (one extra loop)', async () => {
     // Turn 1 (the original WAKE) replies, then the loop would idle. During turn 1's send we
     // raise a re-entrant PUSH wake — it must park and re-run after settle. The re-run is a
