@@ -24,6 +24,12 @@ import {
   reduceExecutionEvent,
   upcastExecutionEventEnvelopeAfterHashVerification,
 } from './model.js';
+import {
+  assertCommandReceiptMatchesAuthority,
+  createObservationAppendAuthority,
+  observationAuthoritySnapshot,
+  type ObservationAppendAuthority,
+} from './observation_authority.js';
 import type {
   ExecutionEventEnvelopeV1,
   ExecutionState,
@@ -76,6 +82,7 @@ export interface JsonlExecutionJournalOptions {
   journal_id: string;
   create_id?: (kind: ExecutionIdKind) => string;
   io?: JournalIo;
+  observation_authority?: ObservationAppendAuthority;
 }
 
 interface SnapshotRecord {
@@ -140,6 +147,7 @@ export class JsonlExecutionJournal {
   readonly #file: JournalFile;
   readonly #lock: WriterLock;
   readonly #journal: ExecutionJournal;
+  readonly #observationAuthority: ObservationAppendAuthority;
   #poisoned: Error | null = null;
   #operationQueue: Promise<void> = Promise.resolve();
   #closePromise: Promise<void> | undefined;
@@ -153,6 +161,7 @@ export class JsonlExecutionJournal {
     lock: WriterLock;
     journal: ExecutionJournal;
     snapshotCursor: number;
+    observationAuthority: ObservationAppendAuthority;
   }) {
     this.#directory = options.directory;
     this.#journalPath = join(options.directory, 'journal.jsonl');
@@ -163,6 +172,7 @@ export class JsonlExecutionJournal {
     this.#lock = options.lock;
     this.#journal = options.journal;
     this.#snapshotCursor = options.snapshotCursor;
+    this.#observationAuthority = options.observationAuthority;
   }
 
   static async open(
@@ -192,6 +202,14 @@ export class JsonlExecutionJournal {
         await file.datasync();
       }
       const events = parseAndVerifyJournal(raw.subarray(0, completeLength), options.journal_id);
+      const observationAuthority = options.observation_authority
+        ?? createObservationAppendAuthority({ managed_declarations: {} });
+      const authoritySnapshot = observationAuthoritySnapshot(observationAuthority);
+      for (const event of events) {
+        if (event.payload.type === 'command.receipt_committed') {
+          assertCommandReceiptMatchesAuthority(event.payload.receipt, authoritySnapshot);
+        }
+      }
       const snapshotCursor = await validatedSnapshotCursor(
         io,
         join(canonicalDirectory, 'snapshot.json'),
@@ -206,6 +224,7 @@ export class JsonlExecutionJournal {
         create_id: createId,
         hash_event: (event) => hashJournalRecord(event as unknown as Record<string, unknown>),
         initial_events: events,
+        observation_authority: observationAuthority,
         persist_event: async (event) => {
           if (owner === undefined) throw new Error('journal persistence owner is unavailable');
           if (owner.#poisoned !== null) {
@@ -229,6 +248,7 @@ export class JsonlExecutionJournal {
         lock,
         journal,
         snapshotCursor,
+        observationAuthority,
       });
       return owner;
     } catch (error) {
@@ -273,6 +293,32 @@ export class JsonlExecutionJournal {
       return Promise.reject(error);
     }
     return this.enqueue(() => this.#journal.appendEvent(eventSnapshot));
+  }
+
+  append_authoritative(
+    authority: ObservationAppendAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
+    try {
+      this.assertAuthoritative();
+      if (authority !== this.#observationAuthority) {
+        throw new Error('invalid observation authoritative append capability');
+      }
+      if (event.payload.type === 'command.receipt_committed') {
+        assertCommandReceiptMatchesAuthority(
+          event.payload.receipt,
+          observationAuthoritySnapshot(authority),
+        );
+      }
+      eventSnapshot = immutableClone(event);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.enqueue(() => this.#journal.appendAuthoritativeEvent(
+      this.#observationAuthority,
+      eventSnapshot,
+    ));
   }
 
   writeSnapshot(): Promise<void> {

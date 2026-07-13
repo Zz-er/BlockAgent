@@ -14,6 +14,11 @@ import {
   reduceExecutionEvent,
   unionCompletionContracts,
 } from './model.js';
+import {
+  assertCommandReceiptMatchesAuthority,
+  observationAuthoritySnapshot,
+  type ObservationAppendAuthority,
+} from './observation_authority.js';
 import type {
   ExecutionEventEnvelopeV1,
   ExecutionState,
@@ -33,6 +38,7 @@ export interface ExecutionJournalOptions {
     event: ExecutionEventEnvelopeV1,
     nextState: ExecutionState,
   ) => Promise<void>;
+  observation_authority?: ObservationAppendAuthority;
 }
 
 export class ExecutionJournal {
@@ -73,6 +79,38 @@ export class ExecutionJournal {
   }
 
   appendEvent(
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (isManagedObservationEvent(event)) {
+      return Promise.reject(new Error('managed observation events require an authoritative append capability'));
+    }
+    return this.enqueueEvent(event);
+  }
+
+  appendAuthoritativeEvent(
+    authority: ObservationAppendAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (authority !== this.#options.observation_authority) {
+      return Promise.reject(new Error('invalid authoritative append capability'));
+    }
+    if (!isManagedObservationEvent(event)) {
+      return Promise.reject(new Error('authoritative append lane only accepts managed observation events'));
+    }
+    if (event.payload.type === 'command.receipt_committed') {
+      try {
+        assertCommandReceiptMatchesAuthority(
+          event.payload.receipt,
+          observationAuthoritySnapshot(authority),
+        );
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    return this.enqueueEvent(event);
+  }
+
+  private enqueueEvent(
     event: UnhashedExecutionEventEnvelopeV1,
   ): Promise<ExecutionEventEnvelopeV1> {
     let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
@@ -214,6 +252,11 @@ export class ExecutionJournal {
     this.#state = nextState;
     return event;
   }
+}
+
+function isManagedObservationEvent(event: UnhashedExecutionEventEnvelopeV1): boolean {
+  return event.payload.type === 'command.receipt_committed'
+    || event.payload.type === 'observation.receipt_committed';
 }
 
 function assertNonEmpty(value: unknown, field: string): asserts value is string {

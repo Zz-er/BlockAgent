@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { PolicyEngine } from '../src/core/policy.js';
+import { hashRenderedContent } from '../src/core/renderer.js';
 import type { Renderer, TurnRecord, WakeResult } from '../src/core/types.js';
 import { MockProvider } from '../src/provider/mock.js';
 import {
@@ -11,8 +12,10 @@ import {
 } from '../src/runtime/agent_runtime.js';
 import type {
   CommandReceipt,
+  CommandReceiptCommitRequestV1,
   ExecutionDriver,
   ExecutionPort,
+  GenerationContextProjectionV1,
   InvocationOutcome,
   ObservationCommitPort,
   ObservationCommitRequestV1,
@@ -115,6 +118,12 @@ const OBSERVATION_REQUEST: ObservationCommitRequestV1 = {
   version: 1,
   call_id: 'call-1',
 };
+const COMMAND_COMMIT_REQUEST: CommandReceiptCommitRequestV1 = {
+  version: 1,
+  command: { name: 'work.first', args: {} },
+  envelope: MANAGED_ENVELOPE,
+  receipt: SUCCEEDED_RECEIPT,
+};
 
 function readyObservationPort(): ObservationCommitPort {
   return {
@@ -128,15 +137,15 @@ function readyObservationPort(): ObservationCommitPort {
       call_id: 'call-1', observation_event_id: 'event-observation-1', journal_seq: 4,
       committed: true,
     }),
-    prepare_generation: async (run_id) => {
+    with_generation_projection: async (run_id, consumer) => {
       const serialized = JSON.stringify({ version: 1, run_id, observations: [] });
-      return {
+      return consumer({
         version: 1,
         run_id,
         serialized,
         serialized_bytes: Buffer.byteLength(serialized),
         sha256: createHash('sha256').update(serialized).digest('hex'),
-      };
+      });
     },
   };
 }
@@ -172,6 +181,55 @@ class RecordingDriver implements ExecutionDriver {
 }
 
 describe('ExecutionPort generation boundary', () => {
+  it.each([
+    ['mismatched call', () => ({
+      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+      call_id: 'other-call', command_receipt_event_id: 'event-command-1', journal_seq: 3,
+      committed: true,
+    })],
+    ['unknown field', () => ({
+      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+      call_id: 'call-1', command_receipt_event_id: 'event-command-1', journal_seq: 3,
+      committed: true, injected: true,
+    })],
+    ['accessor', () => {
+      const receipt: Record<string, unknown> = {
+        version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+        command_receipt_event_id: 'event-command-1', journal_seq: 3, committed: true,
+      };
+      Object.defineProperty(receipt, 'call_id', {
+        enumerable: true,
+        get: () => 'call-1',
+      });
+      return receipt;
+    }],
+    ['non-enumerable field', () => {
+      const receipt: Record<string, unknown> = {
+        version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+        call_id: 'call-1', command_receipt_event_id: 'event-command-1', journal_seq: 3,
+        committed: true,
+      };
+      Object.defineProperty(receipt, 'hidden', { value: true, enumerable: false });
+      return receipt;
+    }],
+  ])('fail-stops generation for a command commit receipt with %s', async (_label, malformed) => {
+    const provider = new MockProvider([{}]);
+    const port: ObservationCommitPort = {
+      ...readyObservationPort(),
+      commit_command_receipt: async () => malformed() as never,
+    };
+    const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
+
+    const commit = runtime.commit_command_receipt(COMMAND_COMMIT_REQUEST);
+    const generation = runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'run-1', turn_id: 'turn-2',
+    });
+
+    await expect(commit).rejects.toThrow(/command commit receipt/);
+    await expect(generation).rejects.toThrow(/command commit receipt/);
+    expect(provider.turns_consumed).toBe(0);
+  });
+
   it('does not begin the next generation until observation durable commit resolves', async () => {
     const provider = new MockProvider([{}]);
     const pending = deferred<Awaited<ReturnType<ObservationCommitPort['commit_observation']>>>();
@@ -472,15 +530,18 @@ describe('ExecutionDriver delegation', () => {
         objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
         observation_event_id: 'event-observation-1', journal_seq: 4, committed: true as const,
       }),
-      prepare_generation: async (run_id: string) => {
+      with_generation_projection: async <T>(
+        run_id: string,
+        consumer: (value: GenerationContextProjectionV1) => Promise<T>,
+      ) => {
         prepared.push(run_id);
-        return {
+        return consumer({
           version: 1 as const,
           run_id,
           serialized: projection,
           serialized_bytes: Buffer.byteLength(projection),
           sha256: createHash('sha256').update(projection).digest('hex'),
-        };
+        });
       },
     };
     const runtime = wireFixture(
@@ -504,6 +565,11 @@ describe('ExecutionDriver delegation', () => {
     expect(proposal.telemetry.segment_hashes.volatile)
       .toBe(provider.last_prompt?.segment_hashes.get('volatile'));
     const volatile = provider.last_prompt?.segments.find((segment) => segment.tier === 'volatile');
+    expect(volatile).toBeDefined();
+    expect(provider.last_prompt?.segment_hashes.get('volatile'))
+      .toBe(hashRenderedContent(volatile!.rendered));
+    expect(hashRenderedContent('same'))
+      .not.toBe(hashRenderedContent([{ type: 'text', value: 'same' }]));
     const volatileBytes = typeof volatile?.rendered === 'string'
       ? Buffer.byteLength(volatile.rendered)
       : Buffer.byteLength(JSON.stringify(volatile?.rendered ?? []));
@@ -527,7 +593,7 @@ describe('ExecutionDriver delegation', () => {
     const observationPort = {
       ...readyObservationPort(),
       commit_observation: async () => { throw new Error('unused'); },
-      prepare_generation: async () => {
+      with_generation_projection: async () => {
         throw new Error('durable command receipt call-1 has no observation');
       },
     };

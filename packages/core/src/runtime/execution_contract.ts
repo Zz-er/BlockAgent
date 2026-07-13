@@ -154,7 +154,10 @@ export interface ObservationCommitPort {
     request: CommandReceiptCommitRequestV1,
   ): Promise<CommandReceiptCommitReceiptV1>;
   commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1>;
-  prepare_generation(run_id: string): Promise<GenerationContextProjectionV1>;
+  with_generation_projection<T>(
+    run_id: string,
+    consumer: (projection: GenerationContextProjectionV1) => Promise<T>,
+  ): Promise<T>;
 }
 
 export interface ExecutionPort {

@@ -21,6 +21,10 @@ import {
   DurableObservationCommitter,
   type DiagnosticTraceSink,
 } from '../src/observation.js';
+import {
+  createObservationAppendAuthority,
+  type ObservationAppendAuthority,
+} from '../src/observation_authority.js';
 import { EXECUTION_FORMAT_VERSION } from '../src/model.js';
 import type {
   CommandReceiptRecordV1,
@@ -31,6 +35,7 @@ import type {
 } from '../src/model.js';
 
 const roots: string[] = [];
+const authorityByJournal = new WeakMap<JsonlExecutionJournal, ObservationAppendAuthority>();
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -134,12 +139,36 @@ function ids() {
   return (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`;
 }
 
-async function open(root: string, io = testIo()) {
-  return JsonlExecutionJournal.open(root, {
+async function open(
+  root: string,
+  io = testIo(),
+  authorityOptions: {
+    declaration?: CommandReceiptRecordV1['declaration'];
+    credentials?: readonly string[];
+  } = {},
+) {
+  const authority = createObservationAppendAuthority({
+    managed_declarations: {
+      'effects.inspect': authorityOptions.declaration ?? COMMAND.declaration,
+    },
+    ...(authorityOptions.credentials === undefined
+      ? {}
+      : { host_credential_denylist: authorityOptions.credentials }),
+  });
+  const journal = await JsonlExecutionJournal.open(root, {
     journal_id: 'journal-1',
     create_id: ids(),
     io,
+    observation_authority: authority,
   });
+  authorityByJournal.set(journal, authority);
+  return journal;
+}
+
+function authorityOf(journal: JsonlExecutionJournal): ObservationAppendAuthority {
+  const authority = authorityByJournal.get(journal);
+  if (authority === undefined) throw new Error('test journal authority is unavailable');
+  return authority;
 }
 
 function event(
@@ -181,8 +210,8 @@ async function seedCommand(journal: JsonlExecutionJournal, command = COMMAND): P
   await seedRun(journal);
   const port = new DurableObservationCommitter({
     journal,
+    authority: authorityOf(journal),
     create_event_id: () => 'event-command',
-    managed_declarations: { [command.command.name]: command.declaration },
   });
   await port.commit_command_receipt({
     version: 1,
@@ -200,13 +229,10 @@ function controlledCommitter(
   let eventId = 0;
   return new DurableObservationCommitter({
     journal,
+    authority: authorityOf(journal),
     create_event_id: () => `event-controlled-${++eventId}`,
-    managed_declarations: { 'effects.inspect': declaration },
     ...(options.max === undefined ? {} : { max_observation_bytes: options.max }),
     ...(options.trace === undefined ? {} : { trace_sink: options.trace }),
-    ...(options.credentials === undefined
-      ? {}
-      : { host_credential_denylist: options.credentials }),
   });
 }
 
@@ -217,17 +243,53 @@ function committer(
   let eventId = 0;
   return new DurableObservationCommitter({
     journal,
+    authority: authorityOf(journal),
     create_event_id: () => `event-observation-${++eventId}`,
-    managed_declarations: { [COMMAND.command.name]: COMMAND.declaration },
     ...(options.max === undefined ? {} : { max_observation_bytes: options.max }),
     ...(options.trace === undefined ? {} : { trace_sink: options.trace }),
-    ...(options.credentials === undefined
-      ? {}
-      : { host_credential_denylist: options.credentials }),
   });
 }
 
 describe('durable observation barrier', () => {
+  it('holds the authority queue across generation so a concurrent receipt cannot cross', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const port = committer(journal);
+    await port.commit_observation(request());
+    const entered = deferred();
+    const release = deferred();
+
+    const generation = port.with_generation_projection('run-1', async (projection) => {
+      expect(projection.run_id).toBe('run-1');
+      entered.resolve();
+      await release.promise;
+      return 'provider-finished';
+    });
+    await entered.promise;
+    const concurrent = port.commit_command_receipt({
+      version: 1,
+      command: {
+        name: 'effects.inspect',
+        args: { profile: { private: 'second-secret', visible: 'second-visible' } },
+      },
+      envelope: {
+        ...ENVELOPE, turn_id: 'turn-2', call_id: 'call-2', idempotency_key: 'key-2',
+      },
+      receipt: {
+        kind: 'succeeded', call_id: 'call-2',
+        result: { profile: { private: 'second-result-secret', visible: 'second-result-visible' } },
+      },
+    });
+    await Promise.resolve();
+
+    expect(journal.state.command_receipts_by_call_id['call-2']).toBeUndefined();
+    release.resolve();
+    await expect(generation).resolves.toBe('provider-finished');
+    await expect(concurrent).resolves.toMatchObject({ call_id: 'call-2', committed: true });
+    await journal.close();
+  });
+
   it('publishes neither projection nor receipt while write or datasync is pending', async () => {
     const root = await tempRoot();
     const base = testIo();
@@ -271,7 +333,7 @@ describe('durable observation barrier', () => {
     });
     await writeStarted.promise;
     let generationSettled = false;
-    const generation = port.prepare_generation('run-1').then(
+    const generation = port.with_generation_projection('run-1', async (value) => value).then(
       (value) => { generationSettled = true; return value; },
       (error: unknown) => { generationSettled = true; throw error; },
     );
@@ -363,7 +425,7 @@ describe('observation binding and recovery', () => {
     };
     mutate(record);
 
-    await expect(journal.append(event(
+    await expect(journal.append_authoritative(authorityOf(journal), event(
       journal,
       { type: 'observation.receipt_committed', receipt: record as never },
       'event-malformed-observation', 'objective-1', 'call-1',
@@ -371,16 +433,11 @@ describe('observation binding and recovery', () => {
     await journal.close();
   });
 
-  it('rejects an inconsistent audited managed declaration at durable receipt append', async () => {
+  it('rejects an inconsistent managed declaration while creating authority', async () => {
     const root = await tempRoot();
-    const journal = await open(root);
-    const inconsistent: CommandReceiptRecordV1 = {
-      ...COMMAND,
+    await expect(open(root, testIo(), {
       declaration: { effect: 'read', idempotency: 'keyed', reconciliation: 'none' },
-    };
-
-    await expect(seedCommand(journal, inconsistent)).rejects.toThrow('read declaration');
-    await journal.close();
+    })).rejects.toThrow('inconsistent');
   });
 
   it('rejects a non-plain nested receipt even when canonical JSON would collide', async () => {
@@ -422,7 +479,7 @@ describe('observation binding and recovery', () => {
     const replayed = await open(root);
     const port = committer(replayed);
 
-    await expect(port.prepare_generation('run-1')).rejects.toThrow(
+    await expect(port.with_generation_projection('run-1', async (value) => value)).rejects.toThrow(
       'durable command receipt call-1 has no observation',
     );
     await replayed.close();
@@ -488,7 +545,7 @@ describe('observation binding and recovery', () => {
     expect(journal.events).toHaveLength(eventCount);
     const stored = journal.state.observation_receipts_by_call_id['call-1']!;
     const { observation_event_id: _eventId, journal_seq: _seq, ...storedRecord } = stored;
-    await expect(journal.append(event(
+    await expect(journal.append_authoritative(authorityOf(journal), event(
       journal,
       {
         type: 'observation.receipt_committed',
@@ -519,6 +576,99 @@ describe('observation binding and recovery', () => {
 });
 
 describe('observation serialization and replay authority', () => {
+  it('keeps the append capability non-serializable', () => {
+    const authority = createObservationAppendAuthority({
+      managed_declarations: { 'effects.inspect': COMMAND.declaration },
+    });
+    expect(() => JSON.stringify(authority)).toThrow();
+  });
+
+  it('rejects self-attested managed receipts on the generic append lane before write', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+    const forged: CommandReceiptRecordV1 = {
+      version: 1,
+      command: {
+        name: 'effects.inspect',
+        args: { api_key: 'raw-api-key', token: 'raw-token', business_secret: 'raw-business' },
+      },
+      envelope: ENVELOPE,
+      declaration: { effect: 'read', idempotency: 'intrinsic', reconciliation: 'none' },
+      sanitization: { version: 1, credential_keys: [] },
+      receipt: {
+        kind: 'succeeded', call_id: 'call-1',
+        result: { api_key: 'raw-result-key', business_secret: 'raw-result-business' },
+      },
+    };
+
+    const outcome = await journal.append(event(
+      journal,
+      { type: 'command.receipt_committed', receipt: forged },
+      'event-self-attested', 'objective-1', 'call-1',
+    )).then(() => 'resolved', (error: unknown) => (error as Error).message);
+    await journal.close();
+
+    expect(outcome).toMatch(/authoritative append capability/);
+    const raw = await readFile(join(root, 'journal.jsonl'), 'utf8');
+    for (const secret of [
+      'raw-api-key', 'raw-token', 'raw-business', 'raw-result-key', 'raw-result-business',
+    ]) expect(raw).not.toContain(secret);
+  });
+
+  it('rejects the wrong capability on the authoritative managed append lane', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+
+    const outcome = await Promise.resolve().then(() => (
+      journal as JsonlExecutionJournal & {
+        append_authoritative(authority: object, value: UnhashedExecutionEventEnvelopeV1): Promise<unknown>;
+      }
+    ).append_authoritative({}, event(
+      journal,
+      { type: 'command.receipt_committed', receipt: COMMAND },
+      'event-wrong-capability', 'objective-1', 'call-1',
+    ))).then(() => 'resolved', (error: unknown) => (error as Error).message);
+    await journal.close();
+
+    expect(outcome).toMatch(/authoritative append capability/);
+  });
+
+  it('rejects observation receipts on the generic append lane', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const port = committer(journal);
+    await port.commit_observation(request());
+    const stored = journal.state.observation_receipts_by_call_id['call-1']!;
+    const { observation_event_id: _eventId, journal_seq: _seq, ...record } = stored;
+
+    await expect(journal.append(event(
+      journal,
+      { type: 'observation.receipt_committed', receipt: record },
+      'event-generic-observation', 'objective-1', 'call-1',
+    ))).rejects.toThrow('authoritative append capability');
+    await journal.close();
+  });
+
+  it('rejects replay when event metadata does not match the reopened authority snapshot', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    await journal.close();
+    const mismatched = createObservationAppendAuthority({
+      managed_declarations: {
+        'effects.inspect': { effect: 'read', idempotency: 'intrinsic', reconciliation: 'none' },
+      },
+    });
+
+    await expect(JsonlExecutionJournal.open(root, {
+      journal_id: 'journal-1', create_id: ids(), io: testIo(),
+      observation_authority: mismatched,
+    })).rejects.toThrow('does not match observation authority');
+  });
+
   it('rejects a forged raw command receipt event before Journal persistence', async () => {
     const root = await tempRoot();
     const journal = await open(root);
@@ -533,20 +683,24 @@ describe('observation serialization and replay authority', () => {
       journal,
       { type: 'command.receipt_committed', receipt: forged as never },
       'event-forged-command', 'objective-1', 'call-1',
-    ))).rejects.toThrow('contains unsanitized sensitive path');
+    ))).rejects.toThrow('authoritative append capability');
     expect(journal.events).toHaveLength(before);
     await journal.close();
   });
 
   it('sanitizes raw args and result before any Journal, snapshot, projection, or trace write', async () => {
     const root = await tempRoot();
-    const journal = await open(root);
-    await seedRun(journal);
-    const traced: unknown[] = [];
-    const port = controlledCommitter(journal, {
+    const declaration = {
       effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
       sensitive_paths: ['/profile/private'],
-    }, {
+    } as const;
+    const journal = await open(root, testIo(), {
+      declaration,
+      credentials: ['tenant_credential'],
+    });
+    await seedRun(journal);
+    const traced: unknown[] = [];
+    const port = controlledCommitter(journal, declaration, {
       credentials: ['tenant_credential'],
       trace: { write: (value) => { traced.push(value); } },
     });
@@ -591,11 +745,12 @@ describe('observation serialization and replay authority', () => {
     ['missing args/result target', ['/missing']],
   ])('fails closed before append for %s', async (_label, sensitive_paths) => {
     const root = await tempRoot();
-    const journal = await open(root);
-    await seedRun(journal);
-    const port = controlledCommitter(journal, {
+    const declaration = {
       effect: 'read', idempotency: 'intrinsic', reconciliation: 'none', sensitive_paths,
-    });
+    } as const;
+    const journal = await open(root, testIo(), { declaration });
+    await seedRun(journal);
+    const port = controlledCommitter(journal, declaration);
     const before = journal.events.length;
 
     await expect(port.commit_command_receipt({
@@ -610,12 +765,13 @@ describe('observation serialization and replay authority', () => {
 
   it('redacts an explicitly declared rejected error before first append', async () => {
     const root = await tempRoot();
-    const journal = await open(root);
-    await seedRun(journal);
-    const port = controlledCommitter(journal, {
+    const declaration = {
       effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
       sensitive_paths: ['/error'],
-    });
+    } as const;
+    const journal = await open(root, testIo(), { declaration });
+    await seedRun(journal);
+    const port = controlledCommitter(journal, declaration);
 
     await port.commit_command_receipt({
       version: 1,
@@ -634,11 +790,12 @@ describe('observation serialization and replay authority', () => {
     const rootsForRuns = [await tempRoot(), await tempRoot()];
     const serialized: string[] = [];
     for (const root of rootsForRuns) {
-      const journal = await open(root);
-      await seedRun(journal);
-      const port = controlledCommitter(journal, {
+      const declaration = {
         effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
-      }, { max: 320 });
+      } as const;
+      const journal = await open(root, testIo(), { declaration });
+      await seedRun(journal);
+      const port = controlledCommitter(journal, declaration, { max: 320 });
       await port.commit_command_receipt({
         version: 1,
         command: { name: 'effects.inspect', args: { text: '你好'.repeat(300) } },
@@ -680,7 +837,7 @@ describe('observation serialization and replay authority', () => {
 
   it('redacts audited declaration paths plus host credential keys before hash, truncation, and trace', async () => {
     const root = await tempRoot();
-    const journal = await open(root);
+    const journal = await open(root, testIo(), { credentials: ['tenant_credential'] });
     const traced: unknown[] = [];
     const command = structuredClone(COMMAND) as {
       version: 1;
@@ -776,7 +933,8 @@ describe('observation serialization and replay authority', () => {
 
     const replayed = await open(root);
     const recovered = committer(replayed).projection('run-1');
-    const prepared = await committer(replayed).prepare_generation('run-1');
+    const prepared = await committer(replayed)
+      .with_generation_projection('run-1', async (value) => value);
 
     expect(recovered).toEqual(expected);
     expect(prepared).toMatchObject({ version: 1, run_id: 'run-1' });

@@ -166,7 +166,7 @@ export class Renderer implements RendererContract {
       if (items.length === 0) continue;
       const rendered = this.renderTier(items);
       segments.push({ tier, rendered, cache_boundary: true });
-      segment_hashes.set(tier, hashContent(rendered));
+      segment_hashes.set(tier, hashRenderedContent(rendered));
     }
 
     const snapshot_hash = this.computeSnapshotHash(snapshot, segment_hashes);
@@ -392,7 +392,7 @@ function hasRenderableContent(block: Readonly<Block>): boolean {
 }
 
 /** Hash a segment's rendered payload (string or ContentPart[]) deterministically. */
-function hashContent(rendered: string | ContentPart[]): string {
+export function hashRenderedContent(rendered: string | readonly ContentPart[]): string {
   const h = createHash('sha256');
   if (typeof rendered === 'string') {
     h.update(''); // tag: string

@@ -44,6 +44,7 @@ import type {
   WakeEvent,
   WakeResult,
 } from '../core/types.js';
+import { hashRenderedContent } from '../core/renderer.js';
 import type {
   ModelProvider,
   ProviderChunk,
@@ -662,16 +663,25 @@ export class AgentRuntime implements ExecutionPort {
   private async generateTurnInternal(input: GenerateTurnInput): Promise<InternalGeneratedTurn> {
     await this.observation_barrier;
     if (this.observation_failed) throw this.observation_failure;
-    let projection: GenerationContextProjectionV1 | undefined;
     if (this.execution_driver !== undefined) {
       if (this.observation_commit_port === undefined) {
         throw new Error('managed generation requires an observation commit port');
       }
-      projection = validateGenerationProjection(
-        await this.observation_commit_port.prepare_generation(input.run_id),
+      return this.observation_commit_port.with_generation_projection(
         input.run_id,
+        async (projection) => this.generateWithProjection(
+          input,
+          validateGenerationProjection(projection, input.run_id),
+        ),
       );
     }
+    return this.generateWithProjection(input);
+  }
+
+  private async generateWithProjection(
+    input: GenerateTurnInput,
+    projection?: GenerationContextProjectionV1,
+  ): Promise<InternalGeneratedTurn> {
     const snapshot = this.ops.snapshot();
     const rendered = await this.renderer.render(snapshot);
     const prompt = projection === undefined ? rendered : withGenerationProjection(rendered, projection);
@@ -782,7 +792,8 @@ export class AgentRuntime implements ExecutionPort {
     }
     const result = this.observation_barrier.then(async () => {
       if (this.observation_failed) throw this.observation_failure;
-      return this.observation_commit_port!.commit_command_receipt(snapshot);
+      const receipt = await this.observation_commit_port!.commit_command_receipt(snapshot);
+      return validateCommandCommitReceipt(receipt, snapshot);
     });
     this.observation_barrier = result.then(
       () => undefined,
@@ -1637,6 +1648,45 @@ function managedExecutionUnavailable(): Error {
   return new Error('managed command execution adapters are not available in Core');
 }
 
+function validateCommandCommitReceipt(
+  receipt: CommandReceiptCommitReceiptV1,
+  request: CommandReceiptCommitRequestV1,
+): CommandReceiptCommitReceiptV1 {
+  const expectedKeys = [
+    'version', 'objective_id', 'run_id', 'turn_id', 'call_id',
+    'command_receipt_event_id', 'journal_seq', 'committed',
+  ];
+  if (typeof receipt !== 'object' || receipt === null || Array.isArray(receipt)
+      || Object.getPrototypeOf(receipt) !== Object.prototype
+      || Object.getOwnPropertySymbols(receipt).length > 0
+      || Object.getOwnPropertyNames(receipt).length !== expectedKeys.length
+      || Object.keys(receipt).length !== expectedKeys.length) {
+    throw new Error('command commit receipt has an invalid shape');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(receipt);
+  for (const key of expectedKeys) {
+    const descriptor = descriptors[key];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)
+        || descriptor.value === undefined) {
+      throw new Error(`command commit receipt.${key} is invalid`);
+    }
+  }
+  if (receipt.version !== 1 || receipt.committed !== true
+      || typeof receipt.command_receipt_event_id !== 'string'
+      || receipt.command_receipt_event_id.trim().length === 0
+      || !Number.isSafeInteger(receipt.journal_seq) || receipt.journal_seq <= 0) {
+    throw new Error('command commit receipt has invalid durable metadata');
+  }
+  const envelope = request.envelope;
+  if (receipt.objective_id !== envelope.objective_id
+      || receipt.run_id !== envelope.run_id
+      || receipt.turn_id !== envelope.turn_id
+      || receipt.call_id !== envelope.call_id) {
+    throw new Error('command commit receipt binding mismatch');
+  }
+  return Object.freeze(structuredClone(receipt));
+}
+
 function validateObservationCommitReceipt(
   receipt: ObservationCommitReceiptV1,
   request: ObservationCommitRequestV1,
@@ -1723,11 +1773,7 @@ function withGenerationProjection(
     volatile.rendered = [...volatile.rendered, { type: 'text', value: overlay }];
   }
   const actualVolatile = segments.find((segment) => segment.tier === 'volatile')!;
-  const volatileHash = sha256(
-    typeof actualVolatile.rendered === 'string'
-      ? actualVolatile.rendered
-      : JSON.stringify(actualVolatile.rendered),
-  );
+  const volatileHash = hashRenderedContent(actualVolatile.rendered);
   const segment_hashes = new Map(prompt.segment_hashes);
   segment_hashes.set('volatile', volatileHash);
   return {

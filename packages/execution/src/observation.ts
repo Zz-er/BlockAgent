@@ -21,55 +21,16 @@ import {
   type ProjectedObservationV1,
   type UnhashedExecutionEventEnvelopeV1,
 } from './model.js';
+import {
+  observationAuthoritySnapshot,
+  type ObservationAppendAuthority,
+} from './observation_authority.js';
 
 const DEFAULT_MAX_OBSERVATION_BYTES = 4096;
 const REDACTED = '[REDACTED]';
-const CREDENTIAL_KEYS = new Set([
-  'api_key', 'apikey', 'authorization', 'cookie', 'credential', 'credentials',
-  'password', 'refresh_token', 'secret', 'token', 'access_token',
-]);
 
 export interface DiagnosticTraceSink {
   write(value: ProjectedObservationV1): void | Promise<void>;
-}
-
-function snapshotDeclarations(
-  declarations: Readonly<Record<string, ManagedCommandDeclaration>>,
-): Readonly<Record<string, ManagedCommandDeclaration>> {
-  if (typeof declarations !== 'object' || declarations === null || Array.isArray(declarations)
-      || Object.getPrototypeOf(declarations) !== Object.prototype) {
-    throw new Error('managed_declarations must be a plain object');
-  }
-  return immutableClone(Object.fromEntries(Object.entries(declarations).map(([name, declaration]) => {
-    assertNonEmpty(name, 'managed declaration command name');
-    assertExactObject(
-      declaration,
-      declaration.sensitive_paths === undefined
-        ? ['effect', 'idempotency', 'reconciliation']
-        : ['effect', 'idempotency', 'reconciliation', 'sensitive_paths'],
-      `managed declaration ${name}`,
-    );
-    if (declaration.effect === 'read') {
-      if (declaration.idempotency !== 'intrinsic' || declaration.reconciliation !== 'none') {
-        throw new Error('managed read declaration is inconsistent');
-      }
-    } else if (declaration.effect === 'external') {
-      if (declaration.idempotency !== 'keyed'
-          || declaration.reconciliation !== 'status_lookup') {
-        throw new Error('managed external declaration is inconsistent');
-      }
-    } else {
-      throw new Error('managed declaration effect is unsupported');
-    }
-    if (declaration.sensitive_paths !== undefined) {
-      if (!Array.isArray(declaration.sensitive_paths)) {
-        throw new Error('managed declaration sensitive_paths must be an array');
-      }
-      declaration.sensitive_paths.forEach((path, index) =>
-        assertNonEmpty(path, `managed declaration sensitive_paths[${index}]`));
-    }
-    return [name, declaration];
-  })));
 }
 
 function validateCommandCommitRequest(request: CommandReceiptCommitRequestV1): void {
@@ -134,7 +95,7 @@ function sanitizeCommandReceipt(
     envelope: request.envelope,
     declaration,
     sanitization: {
-      version: 1,
+      version: 1 as const,
       credential_keys: [...denylist].sort(),
     },
     receipt: receipt.kind === 'succeeded'
@@ -186,15 +147,15 @@ function commandCommitReceipt(
 
 export interface DurableObservationCommitterOptions {
   journal: JsonlExecutionJournal;
+  authority: ObservationAppendAuthority;
   create_event_id: () => string;
   max_observation_bytes?: number;
   trace_sink?: DiagnosticTraceSink;
-  host_credential_denylist?: readonly string[];
-  managed_declarations?: Readonly<Record<string, ManagedCommandDeclaration>>;
 }
 
 export class DurableObservationCommitter implements ObservationCommitPort {
   readonly #journal: JsonlExecutionJournal;
+  readonly #authority: ObservationAppendAuthority;
   readonly #createEventId: () => string;
   readonly #maxBytes: number;
   readonly #traceSink: DiagnosticTraceSink | undefined;
@@ -208,19 +169,13 @@ export class DurableObservationCommitter implements ObservationCommitPort {
       throw new Error('max_observation_bytes must be a positive safe integer');
     }
     this.#journal = options.journal;
+    this.#authority = options.authority;
     this.#createEventId = options.create_event_id;
     this.#maxBytes = options.max_observation_bytes ?? DEFAULT_MAX_OBSERVATION_BYTES;
     this.#traceSink = options.trace_sink;
-    const hostCredentialDenylist = options.host_credential_denylist ?? [];
-    if (!Array.isArray(hostCredentialDenylist)) {
-      throw new Error('host_credential_denylist must be an array');
-    }
-    const hostKeys = hostCredentialDenylist.map((key, index) => {
-      assertNonEmpty(key, `host_credential_denylist[${index}]`);
-      return key.toLowerCase();
-    });
-    this.#credentialDenylist = new Set([...CREDENTIAL_KEYS, ...hostKeys]);
-    this.#managedDeclarations = snapshotDeclarations(options.managed_declarations ?? {});
+    const authority = observationAuthoritySnapshot(options.authority);
+    this.#credentialDenylist = new Set(authority.credential_keys);
+    this.#managedDeclarations = authority.managed_declarations;
   }
 
   commit_command_receipt(
@@ -251,9 +206,25 @@ export class DurableObservationCommitter implements ObservationCommitPort {
     return result;
   }
 
-  async prepare_generation(run_id: string): Promise<GenerationContextProjectionV1> {
-    assertNonEmpty(run_id, 'run_id');
-    await this.#queue;
+  with_generation_projection<T>(
+    run_id: string,
+    consumer: (projection: GenerationContextProjectionV1) => Promise<T>,
+  ): Promise<T> {
+    try {
+      assertNonEmpty(run_id, 'run_id');
+      if (typeof consumer !== 'function') throw new Error('generation projection consumer is required');
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.#queue.then(() => this.#consumeGenerationProjection(run_id, consumer));
+    this.#queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async #consumeGenerationProjection<T>(
+    run_id: string,
+    consumer: (projection: GenerationContextProjectionV1) => Promise<T>,
+  ): Promise<T> {
     const state = this.#journal.state;
     if (state.runs[run_id] === undefined) throw new Error(`unknown run ${run_id}`);
     const pending = Object.values(state.command_receipts_by_call_id)
@@ -266,13 +237,14 @@ export class DurableObservationCommitter implements ObservationCommitPort {
     const projection = state.context_projections_by_run_id[run_id]
       ?? immutableClone({ version: 1 as const, run_id, observations: [] });
     const serialized = canonicalJson(projection);
-    return immutableClone({
-      version: 1,
+    const generationProjection = immutableClone({
+      version: 1 as const,
       run_id,
       serialized,
       serialized_bytes: Buffer.byteLength(serialized, 'utf8'),
       sha256: createHash('sha256').update(serialized, 'utf8').digest('hex'),
     });
+    return consumer(generationProjection);
   }
 
   projection(run_id: string): ContextProjectionV1 {
@@ -306,7 +278,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
       payload: { type: 'observation.receipt_committed', receipt: observation },
       previous_hash: this.#journal.state.hash,
     };
-    await this.#journal.append(event);
+    await this.#journal.append_authoritative(this.#authority, event);
     const projected = this.#journal.state.observation_receipts_by_call_id[request.call_id];
     if (projected === undefined) throw new Error('durable observation was not projected');
     this.#emitTrace(projected);
@@ -331,7 +303,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
     }
     const event_id = this.#createEventId();
     assertNonEmpty(event_id, 'command receipt event_id');
-    const appended = await this.#journal.append({
+    const appended = await this.#journal.append_authoritative(this.#authority, {
       format_version: EXECUTION_FORMAT_VERSION,
       journal_id: this.#journal.state.journal_id!,
       seq: this.#journal.state.seq + 1,
