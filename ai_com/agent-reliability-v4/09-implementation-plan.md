@@ -176,6 +176,7 @@ packages/server/src/{execution_query,session_host,ws_transport}.ts  Debug API
 
 - [ ] Write failing CLI tests for opt-in Kernel assembly, one runtime directory per instance, query port exposure, restart reuse, and legacy default.
 - [ ] Wire Journal/Kernel/adapters at the composition root; Server depends only on `ExecutionQueryPort` contract.
+- [ ] Implement a native Windows strict parent-directory durability adapter behind the trusted `JournalIo` and Blob Store I/O contracts; unsupported or unverifiable durability remains fail-closed.
 - [ ] Write failing application-service and HTTP tests for objective/run/turn/command/context queries, pagination, request IDs, 404, corrupted blob and redaction.
 - [ ] Add protocol frames and routes in `ws_transport.ts`; expose no mutation/replay/arbitrary-command endpoint.
 - [ ] Run CLI, Server, Protocol and Execution suites; commit `feat(server): expose execution kernel diagnostics`.
@@ -187,7 +188,7 @@ packages/server/src/{execution_query,session_host,ws_transport}.ts  Debug API
 **Produces:** release gate only; Kernel becomes default only in the final green step.
 
 - [ ] Add real IM Q&A and Organization Node task scenarios, including authorization revocation, uncertain reconciliation, trace deletion, Trigger/Run/Delivery separation and proof of zero legacy Task writes.
-- [ ] Add a table-driven child-process crash matrix for provider outcome, each call cursor, external commit window, local fence, observation, delivery and snapshot phases.
+- [ ] Add a table-driven child-process crash matrix on Windows and Unix for provider outcome, each call cursor, external commit window, local fence, observation, delivery and snapshot phases.
 - [ ] Add `test:all` as `npm run test --workspaces --if-present`; update CI to run typecheck and `test:all`.
 - [ ] Run `npm run typecheck` and `npm run test:all`; record exact workspace/test counts and limitations.
 - [ ] Only after all gates are green, change default from legacy to Kernel; rerun CLI/Server real scenarios and all-workspace verification.
@@ -198,5 +199,5 @@ packages/server/src/{execution_query,session_host,ws_transport}.ts  Debug API
 1. Before Task 1, architecture, reliability, and test-plan reviewers must report no Critical or Important finding.
 2. After each task, an independent reviewer returns separate spec-compliance and code-quality verdicts; all Critical/Important findings are fixed and re-reviewed.
 3. Managed external commands cannot ship without real idempotency and reconciliation adapter tests.
-4. Kernel cannot become default before child-process crash matrix, observation barrier, terminal order, real IM delivery, Organization Node authority, and all-workspace tests pass.
+4. Kernel cannot become default before the Windows and Unix child-process crash matrices, observation barrier, terminal order, real IM delivery, Organization Node authority, and all-workspace tests pass.
 5. Final whole-branch review compares the branch against its merge base and is followed by clean-process verification.

@@ -123,6 +123,7 @@ V1 使用单目录、追加式 JSONL Journal 和原子 snapshot：
 - 每条记录使用 envelope `{format_version, journal_id, seq, event_id, aggregate_id, causation_id, payload, previous_hash, hash}`；`hash` 为 canonical JSON 的 SHA-256。
 - `journal.jsonl`：权威事件；循环写到完整 buffer 后执行 `datasync`，再发布 reducer 新状态。非末尾损坏、hash chain 断裂或未知主版本均 fail start。
 - `snapshot.json`：包含 format version、journal ID、cursor 和 cursor hash。临时文件完整写、sync、rename 后同步父目录；验证失败时丢弃 snapshot 并全量回放 Journal。
+- V1 snapshot 只作为经过 reducer 语义验证的一致性检查点，不作为跳过事件回放的 authority；启动时仍从完整、已验证的事件序列推导状态。Windows 默认 authority 必须等待 Task 11 的原生严格目录持久化适配器，Task 12 的 Windows crash matrix 通过前不得迁移默认路径。
 - 末尾无完整换行或 checksum 的记录视为崩溃残片并截断；已校验的完整行不得静默丢弃。
 - Journal 自身通过 exclusive writer lock 防止双写；V1 不支持两个活进程共享目录。
 - V1 只读取 format version 1；兼容小版本由纯 upcaster 完成，未知主版本拒绝启动。
