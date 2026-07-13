@@ -18,13 +18,31 @@ import {
   assertObservationEventMatchesAuthority,
   type ObservationAppendAuthority,
 } from './observation_authority.js';
+import {
+  assertEvidenceEventMatchesAuthority,
+  isManagedEvidenceEvent,
+  type EvidenceAttestationAuthority,
+} from './evidence_authority.js';
 import type {
+  AttestedEvidenceV1,
   ExecutionEventEnvelopeV1,
   ExecutionState,
   ObjectiveRecord,
+  ProgressEvidenceV1,
+  TurnProgressRecordV1,
   TriggerRecord,
   UnhashedExecutionEventEnvelopeV1,
 } from './model.js';
+
+export type AuthoritativeEvidenceEventDraftV1 = {
+  readonly event_id: string;
+  readonly aggregate_id: string;
+  readonly causation_id: string;
+  readonly payload:
+    | { readonly type: 'completion.evidence_attested'; readonly evidence: Omit<AttestedEvidenceV1, 'journal_seq'> }
+    | { readonly type: 'progress.evidence_attested'; readonly evidence: Omit<ProgressEvidenceV1, 'journal_seq'> }
+    | { readonly type: 'turn.progress_finished'; readonly progress: Omit<TurnProgressRecordV1, 'journal_seq'> };
+};
 
 export type ExecutionIdKind = 'objective' | 'trigger' | 'event';
 
@@ -38,6 +56,7 @@ export interface ExecutionJournalOptions {
     nextState: ExecutionState,
   ) => Promise<void>;
   observation_authority?: ObservationAppendAuthority;
+  evidence_authority?: EvidenceAttestationAuthority;
 }
 
 export class ExecutionJournal {
@@ -53,6 +72,7 @@ export class ExecutionJournal {
     for (const event of initialEvents) {
       const immutableEvent = immutableClone(event);
       assertObservationEventMatchesAuthority(immutableEvent, options.observation_authority);
+      assertEvidenceEventMatchesAuthority(immutableEvent, options.evidence_authority, this.#state);
       this.#state = reduceExecutionEvent(this.#state, immutableEvent);
       this.#events = Object.freeze([...this.#events, immutableEvent]);
     }
@@ -87,8 +107,8 @@ export class ExecutionJournal {
     } catch (error) {
       return Promise.reject(error);
     }
-    if (isManagedObservationEvent(eventSnapshot)) {
-      return Promise.reject(new Error('managed observation events require an authoritative append capability'));
+    if (isManagedObservationEvent(eventSnapshot) || isManagedEvidenceEvent(eventSnapshot)) {
+      return Promise.reject(new Error('managed events require an authoritative append capability'));
     }
     return this.enqueueSnapshot(eventSnapshot);
   }
@@ -115,6 +135,65 @@ export class ExecutionJournal {
       return Promise.reject(error);
     }
     return this.enqueueSnapshot(eventSnapshot);
+  }
+
+  appendAuthoritativeEvidenceEvent(
+    authority: EvidenceAttestationAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (authority !== this.#options.evidence_authority) {
+      return Promise.reject(new Error('invalid evidence attestation capability'));
+    }
+    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
+    try {
+      eventSnapshot = immutableClone(event);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (!isManagedEvidenceEvent(eventSnapshot)) {
+      return Promise.reject(new Error('evidence authoritative lane only accepts evidence/progress events'));
+    }
+    try {
+      assertEvidenceEventMatchesAuthority(eventSnapshot, authority, this.state);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.enqueueSnapshot(eventSnapshot);
+  }
+
+  commitAuthoritativeEvidenceEvent(
+    authority: EvidenceAttestationAuthority,
+    draft: AuthoritativeEvidenceEventDraftV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (authority !== this.#options.evidence_authority) {
+      return Promise.reject(new Error('invalid evidence attestation capability'));
+    }
+    let snapshot: AuthoritativeEvidenceEventDraftV1;
+    try {
+      snapshot = immutableClone(draft);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.#operationQueue.then(() => {
+      const seq = this.state.seq + 1;
+      const payload = snapshot.payload.type === 'turn.progress_finished'
+        ? { ...snapshot.payload, progress: { ...snapshot.payload.progress, journal_seq: seq } }
+        : { ...snapshot.payload, evidence: { ...snapshot.payload.evidence, journal_seq: seq } };
+      const event = immutableClone<UnhashedExecutionEventEnvelopeV1>({
+        format_version: EXECUTION_FORMAT_VERSION,
+        journal_id: this.#options.journal_id,
+        seq,
+        event_id: snapshot.event_id,
+        aggregate_id: snapshot.aggregate_id,
+        causation_id: snapshot.causation_id,
+        payload: payload as UnhashedExecutionEventEnvelopeV1['payload'],
+        previous_hash: this.state.hash,
+      });
+      assertEvidenceEventMatchesAuthority(event, authority, this.state);
+      return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   private enqueueSnapshot(

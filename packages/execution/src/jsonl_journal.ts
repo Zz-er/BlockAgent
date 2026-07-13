@@ -16,7 +16,7 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 
 import { ExecutionJournal } from './journal.js';
-import type { ExecutionIdKind } from './journal.js';
+import type { AuthoritativeEvidenceEventDraftV1, ExecutionIdKind } from './journal.js';
 import {
   EXECUTION_FORMAT_VERSION,
   createExecutionState,
@@ -28,6 +28,10 @@ import {
   createObservationAppendAuthority,
   type ObservationAppendAuthority,
 } from './observation_authority.js';
+import {
+  createEvidenceAttestationAuthority,
+  type EvidenceAttestationAuthority,
+} from './evidence_authority.js';
 import type {
   ExecutionEventEnvelopeV1,
   ExecutionState,
@@ -81,6 +85,7 @@ export interface JsonlExecutionJournalOptions {
   create_id?: (kind: ExecutionIdKind) => string;
   io?: JournalIo;
   observation_authority?: ObservationAppendAuthority;
+  evidence_authority?: EvidenceAttestationAuthority;
 }
 
 interface SnapshotRecord {
@@ -146,6 +151,7 @@ export class JsonlExecutionJournal {
   readonly #lock: WriterLock;
   readonly #journal: ExecutionJournal;
   readonly #observationAuthority: ObservationAppendAuthority;
+  readonly #evidenceAuthority: EvidenceAttestationAuthority;
   #poisoned: Error | null = null;
   #operationQueue: Promise<void> = Promise.resolve();
   #closePromise: Promise<void> | undefined;
@@ -160,6 +166,7 @@ export class JsonlExecutionJournal {
     journal: ExecutionJournal;
     snapshotCursor: number;
     observationAuthority: ObservationAppendAuthority;
+    evidenceAuthority: EvidenceAttestationAuthority;
   }) {
     this.#directory = options.directory;
     this.#journalPath = join(options.directory, 'journal.jsonl');
@@ -171,6 +178,7 @@ export class JsonlExecutionJournal {
     this.#journal = options.journal;
     this.#snapshotCursor = options.snapshotCursor;
     this.#observationAuthority = options.observationAuthority;
+    this.#evidenceAuthority = options.evidenceAuthority;
   }
 
   static async open(
@@ -202,6 +210,8 @@ export class JsonlExecutionJournal {
       const events = parseAndVerifyJournal(raw.subarray(0, completeLength), options.journal_id);
       const observationAuthority = options.observation_authority
         ?? createObservationAppendAuthority({ managed_declarations: {} });
+      const evidenceAuthority = options.evidence_authority
+        ?? createEvidenceAttestationAuthority({ verifiers: {}, resolve_source: () => undefined });
       const snapshotCursor = await validatedSnapshotCursor(
         io,
         join(canonicalDirectory, 'snapshot.json'),
@@ -217,6 +227,7 @@ export class JsonlExecutionJournal {
         hash_event: (event) => hashJournalRecord(event as unknown as Record<string, unknown>),
         initial_events: events,
         observation_authority: observationAuthority,
+        evidence_authority: evidenceAuthority,
         persist_event: async (event) => {
           if (owner === undefined) throw new Error('journal persistence owner is unavailable');
           if (owner.#poisoned !== null) {
@@ -241,6 +252,7 @@ export class JsonlExecutionJournal {
         journal,
         snapshotCursor,
         observationAuthority,
+        evidenceAuthority,
       });
       return owner;
     } catch (error) {
@@ -304,6 +316,53 @@ export class JsonlExecutionJournal {
     return this.enqueue(() => this.#journal.appendAuthoritativeEvent(
       this.#observationAuthority,
       eventSnapshot,
+    ));
+  }
+
+  append_evidence_authoritative(
+    authority: EvidenceAttestationAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
+    try {
+      this.assertAuthoritative();
+      if (authority !== this.#evidenceAuthority) {
+        throw new Error('invalid evidence attestation capability');
+      }
+      eventSnapshot = immutableClone(event);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.enqueue(() => this.#journal.appendAuthoritativeEvidenceEvent(
+      this.#evidenceAuthority,
+      eventSnapshot,
+    ));
+  }
+
+  appendAuthoritativeEvidenceEvent(
+    authority: EvidenceAttestationAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    return this.append_evidence_authoritative(authority, event);
+  }
+
+  commitAuthoritativeEvidenceEvent(
+    authority: EvidenceAttestationAuthority,
+    draft: AuthoritativeEvidenceEventDraftV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let snapshot: AuthoritativeEvidenceEventDraftV1;
+    try {
+      this.assertAuthoritative();
+      if (authority !== this.#evidenceAuthority) {
+        throw new Error('invalid evidence attestation capability');
+      }
+      snapshot = immutableClone(draft);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return this.enqueue(() => this.#journal.commitAuthoritativeEvidenceEvent(
+      this.#evidenceAuthority,
+      snapshot,
     ));
   }
 

@@ -8,7 +8,7 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 3 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 4 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -168,6 +168,102 @@ export interface ObservationReceiptCommittedEvent {
   readonly receipt: ObservationReceiptRecordV1;
 }
 
+export type CompletionEvidenceKindV1 =
+  | 'delivery_receipt'
+  | 'task_terminal'
+  | 'verification_receipt';
+
+export type ProgressEvidenceKindV1 =
+  | 'objective_transition'
+  | 'step_transition'
+  | 'external_version'
+  | 'artifact_ref'
+  | 'verification_receipt'
+  | 'required_delivery_receipt';
+
+export interface EvidenceSourceProvenanceV1 {
+  readonly event_id: string;
+  readonly journal_seq: number;
+  readonly receipt_id: string;
+}
+
+export type CompletionAttestedStateV1 =
+  | { readonly kind: 'delivered'; readonly state: string; readonly delivery_binding_ref: string }
+  | { readonly kind: 'task_terminal'; readonly state: string }
+  | { readonly kind: 'verified'; readonly state: string; readonly verdict: 'passed' };
+
+export interface AttestedEvidenceV1 {
+  readonly version: 1;
+  readonly evidence_id: string;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly call_id: string;
+  readonly requirement_id: string;
+  readonly kind: CompletionEvidenceKindV1;
+  readonly subject: ObjectiveSubjectV1;
+  readonly source_revision: number;
+  readonly verifier_id: string;
+  readonly fingerprint_domain: string;
+  readonly fingerprint_version: number;
+  readonly fingerprint_sha256: string;
+  readonly attested_state: CompletionAttestedStateV1;
+  readonly source: EvidenceSourceProvenanceV1;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+interface ProgressEvidenceCommonV1 {
+  readonly version: 1;
+  readonly progress_id: string;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly verifier_id: string;
+  readonly fingerprint_domain: string;
+  readonly fingerprint_version: number;
+  readonly fingerprint_sha256: string;
+  readonly source: EvidenceSourceProvenanceV1;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export type ProgressEvidenceV1 = ProgressEvidenceCommonV1 & (
+  | { readonly kind: 'objective_transition'; readonly from_state: string; readonly to_state: string }
+  | { readonly kind: 'step_transition'; readonly step_id: string; readonly from_state: string; readonly to_state: string }
+  | { readonly kind: 'external_version'; readonly external_domain: string; readonly external_subject: string; readonly source_revision: number }
+  | { readonly kind: 'artifact_ref'; readonly artifact_ref: string; readonly artifact_revision: number }
+  | { readonly kind: 'verification_receipt'; readonly receipt_id: string }
+  | { readonly kind: 'required_delivery_receipt'; readonly receipt_id: string }
+);
+
+export interface TurnProgressRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly evidence_ids: readonly string[];
+  readonly novel_evidence_keys: readonly string[];
+  readonly novel_evidence_count: number;
+  readonly no_progress_streak: number;
+  readonly stop_reason: 'no_progress' | null;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface CompletionEvidenceAttestedEvent {
+  readonly type: 'completion.evidence_attested';
+  readonly evidence: AttestedEvidenceV1;
+}
+
+export interface ProgressEvidenceAttestedEvent {
+  readonly type: 'progress.evidence_attested';
+  readonly evidence: ProgressEvidenceV1;
+}
+
+export interface TurnProgressFinishedEvent {
+  readonly type: 'turn.progress_finished';
+  readonly progress: TurnProgressRecordV1;
+}
+
 export type ExecutionEventV1 =
   | ObjectiveAdmittedEvent
   | TriggerAcceptedEvent
@@ -175,7 +271,10 @@ export type ExecutionEventV1 =
   | RunTerminalEvent
   | ObjectiveTerminalEvent
   | CommandReceiptCommittedEvent
-  | ObservationReceiptCommittedEvent;
+  | ObservationReceiptCommittedEvent
+  | CompletionEvidenceAttestedEvent
+  | ProgressEvidenceAttestedEvent
+  | TurnProgressFinishedEvent;
 
 export interface ExecutionEventEnvelopeV1 {
   format_version: typeof EXECUTION_FORMAT_VERSION;
@@ -196,6 +295,7 @@ export interface ExecutionState {
   seq: number;
   hash: string | null;
   event_ids: Readonly<Record<string, true>>;
+  event_seq_by_id: Readonly<Record<string, number>>;
   objectives: Readonly<Record<string, ObjectiveRecord>>;
   triggers: Readonly<Record<string, TriggerRecord>>;
   runs: Readonly<Record<string, RunRecord>>;
@@ -205,6 +305,11 @@ export interface ExecutionState {
   command_receipts_by_call_id: Readonly<Record<string, CommittedCommandReceiptV1>>;
   observation_receipts_by_call_id: Readonly<Record<string, ProjectedObservationV1>>;
   context_projections_by_run_id: Readonly<Record<string, ContextProjectionV1>>;
+  completion_evidence_by_id: Readonly<Record<string, AttestedEvidenceV1>>;
+  progress_evidence_by_id: Readonly<Record<string, ProgressEvidenceV1>>;
+  turn_progress_by_turn_id: Readonly<Record<string, TurnProgressRecordV1>>;
+  progress_novelty_keys_by_objective_id: Readonly<Record<string, readonly string[]>>;
+  no_progress_streak_by_run_id: Readonly<Record<string, number>>;
 }
 
 export function createExecutionState(): ExecutionState {
@@ -213,6 +318,7 @@ export function createExecutionState(): ExecutionState {
     seq: 0,
     hash: null,
     event_ids: {},
+    event_seq_by_id: {},
     objectives: {},
     triggers: {},
     runs: {},
@@ -222,6 +328,11 @@ export function createExecutionState(): ExecutionState {
     command_receipts_by_call_id: {},
     observation_receipts_by_call_id: {},
     context_projections_by_run_id: {},
+    completion_evidence_by_id: {},
+    progress_evidence_by_id: {},
+    turn_progress_by_turn_id: {},
+    progress_novelty_keys_by_objective_id: {},
+    no_progress_streak_by_run_id: {},
   });
 }
 
@@ -644,12 +755,13 @@ function assertNewId(records: Readonly<Record<string, unknown>>, id: string, fie
 function applyCursor(
   state: ExecutionState,
   event: ExecutionEventEnvelopeV1,
-): Pick<ExecutionState, 'journal_id' | 'seq' | 'hash' | 'event_ids'> {
+): Pick<ExecutionState, 'journal_id' | 'seq' | 'hash' | 'event_ids' | 'event_seq_by_id'> {
   return {
     journal_id: event.journal_id,
     seq: event.seq,
     hash: event.hash,
     event_ids: { ...state.event_ids, [event.event_id]: true },
+    event_seq_by_id: { ...state.event_seq_by_id, [event.event_id]: event.seq },
   };
 }
 
@@ -1446,6 +1558,244 @@ function reduceObservationReceiptCommitted(
   };
 }
 
+function assertEvidenceCommon(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+  evidence: Record<string, unknown>,
+  idField: 'evidence_id' | 'progress_id',
+): void {
+  if (evidence.version !== 1) throw new Error('attested evidence.version must be 1');
+  for (const field of [
+    idField, 'objective_id', 'run_id', 'verifier_id', 'fingerprint_domain',
+    'fingerprint_sha256', 'authority_fingerprint_sha256',
+  ]) assertNonEmpty(evidence[field], `attested evidence.${field}`);
+  assertRevision(evidence.fingerprint_version, 'attested evidence.fingerprint_version');
+  if (evidence.fingerprint_version === 0) {
+    throw new Error('attested evidence.fingerprint_version must be positive');
+  }
+  if (!/^[a-f0-9]{64}$/.test(evidence.fingerprint_sha256 as string)
+      || !/^[a-f0-9]{64}$/.test(evidence.authority_fingerprint_sha256 as string)) {
+    throw new Error('attested evidence fingerprints must be lowercase SHA-256');
+  }
+  if (evidence.journal_seq !== event.seq) {
+    throw new Error('attested evidence journal_seq must be assigned by append');
+  }
+  const objective = ownRecordValue(state.objectives, evidence.objective_id as string);
+  const run = ownRecordValue(state.runs, evidence.run_id as string);
+  if (objective === undefined || run === undefined || run.objective_id !== objective.objective_id) {
+    throw new Error('attested evidence references an invalid Objective/Run');
+  }
+  assertStrictKeys(evidence.source, ['event_id', 'journal_seq', 'receipt_id'], [], 'evidence source');
+  assertNonEmpty(evidence.source.event_id, 'evidence source.event_id');
+  assertNonEmpty(evidence.source.receipt_id, 'evidence source.receipt_id');
+  assertRevision(evidence.source.journal_seq, 'evidence source.journal_seq');
+  if (evidence.source.journal_seq >= event.seq
+      || ownRecordValue(state.event_seq_by_id, evidence.source.event_id as string)
+        !== evidence.source.journal_seq) {
+    throw new Error('attested evidence source is not a prior durable event');
+  }
+  if (event.aggregate_id !== objective.objective_id) {
+    throw new Error('attested evidence aggregate does not match Objective');
+  }
+}
+
+function reduceCompletionEvidenceAttested(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+): ExecutionState {
+  const payload = event.payload as unknown;
+  assertStrictKeys(payload, ['type', 'evidence'], [], 'completion.evidence_attested payload');
+  const evidence = payload.evidence;
+  assertStrictKeys(evidence, [
+    'version', 'evidence_id', 'objective_id', 'run_id', 'call_id', 'requirement_id',
+    'kind', 'subject', 'source_revision', 'verifier_id', 'fingerprint_domain',
+    'fingerprint_version', 'fingerprint_sha256', 'attested_state', 'source',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], [], 'completion evidence');
+  assertEvidenceCommon(state, event, evidence, 'evidence_id');
+  assertNonEmpty(evidence.call_id, 'completion evidence.call_id');
+  assertNonEmpty(evidence.requirement_id, 'completion evidence.requirement_id');
+  assertRevision(evidence.source_revision, 'completion evidence.source_revision');
+  const objective = ownRecordValue(state.objectives, evidence.objective_id as string)!;
+  const subject = normalizeSubject(evidence.subject as ObjectiveSubjectV1, 'completion evidence.subject');
+  if (!sameValue(subject, objective.subject)) throw new Error('completion evidence subject mismatch');
+  const requirement = objective.completion.requirements.find(
+    (entry) => entry.requirement_id === evidence.requirement_id,
+  );
+  if (requirement === undefined || requirement.kind !== evidence.kind
+      || !sameValue(requirement.subject, subject)
+      || evidence.source_revision < requirement.minimum_source_revision
+      || evidence.source_revision > objective.admitted_source_revision
+      || !requirement.trusted_issuers.includes(evidence.verifier_id as string)) {
+    throw new Error('completion evidence does not match live requirement');
+  }
+  assertStrictKeys(
+    evidence.attested_state,
+    evidence.kind === 'delivery_receipt'
+      ? ['kind', 'state', 'delivery_binding_ref']
+      : evidence.kind === 'verification_receipt'
+        ? ['kind', 'state', 'verdict']
+        : ['kind', 'state'],
+    [],
+    'completion evidence.attested_state',
+  );
+  assertNonEmpty(evidence.attested_state.state, 'completion evidence.attested_state.state');
+  const expectedStateKind = evidence.kind === 'delivery_receipt'
+    ? 'delivered'
+    : evidence.kind === 'verification_receipt' ? 'verified' : 'task_terminal';
+  if (evidence.attested_state.kind !== expectedStateKind
+      || (evidence.kind === 'verification_receipt' && evidence.attested_state.verdict !== 'passed')
+      || (requirement.expected_state !== undefined
+        && evidence.attested_state.state !== requirement.expected_state)) {
+    throw new Error('completion evidence attested_state does not match requirement kind/state');
+  }
+  if (evidence.kind === 'delivery_receipt') {
+    assertNonEmpty(evidence.attested_state.delivery_binding_ref, 'delivery binding');
+  }
+  assertNewId(state.completion_evidence_by_id, evidence.evidence_id as string, 'evidence_id');
+  return {
+    ...state,
+    ...applyCursor(state, event),
+    completion_evidence_by_id: {
+      ...state.completion_evidence_by_id,
+      [evidence.evidence_id as string]: evidence as unknown as AttestedEvidenceV1,
+    },
+  };
+}
+
+const PROGRESS_KINDS: readonly ProgressEvidenceKindV1[] = [
+  'objective_transition', 'step_transition', 'external_version', 'artifact_ref',
+  'verification_receipt', 'required_delivery_receipt',
+];
+
+export function progressEvidenceNoveltyKey(evidence: ProgressEvidenceV1): string {
+  const domain = evidence.kind === 'objective_transition'
+    ? [evidence.from_state, evidence.to_state]
+    : evidence.kind === 'step_transition'
+      ? [evidence.step_id, evidence.from_state, evidence.to_state]
+      : evidence.kind === 'external_version'
+        ? [evidence.external_domain, evidence.external_subject, evidence.source_revision]
+        : evidence.kind === 'artifact_ref'
+          ? [evidence.artifact_ref, evidence.artifact_revision]
+          : [evidence.receipt_id];
+  return JSON.stringify([
+    evidence.kind, domain, evidence.fingerprint_domain,
+    evidence.fingerprint_version, evidence.fingerprint_sha256,
+  ]);
+}
+
+function reduceProgressEvidenceAttested(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+): ExecutionState {
+  const payload = event.payload as unknown;
+  assertStrictKeys(payload, ['type', 'evidence'], [], 'progress.evidence_attested payload');
+  const evidence = payload.evidence;
+  const common = [
+    'version', 'progress_id', 'objective_id', 'run_id', 'kind', 'verifier_id',
+    'fingerprint_domain', 'fingerprint_version', 'fingerprint_sha256', 'source',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ];
+  const variants: Record<ProgressEvidenceKindV1, readonly string[]> = {
+    objective_transition: ['from_state', 'to_state'],
+    step_transition: ['step_id', 'from_state', 'to_state'],
+    external_version: ['external_domain', 'external_subject', 'source_revision'],
+    artifact_ref: ['artifact_ref', 'artifact_revision'],
+    verification_receipt: ['receipt_id'],
+    required_delivery_receipt: ['receipt_id'],
+  };
+  assertRecord(evidence, 'progress evidence');
+  if (!PROGRESS_KINDS.includes(evidence.kind as ProgressEvidenceKindV1)) {
+    throw new Error('progress evidence kind is unsupported');
+  }
+  assertStrictKeys(evidence, [...common, ...variants[evidence.kind as ProgressEvidenceKindV1]], [], 'progress evidence');
+  assertEvidenceCommon(state, event, evidence, 'progress_id');
+  for (const [key, value] of Object.entries(evidence)) {
+    if (typeof value === 'string' && !['kind'].includes(key)) assertNonEmpty(value, `progress evidence.${key}`);
+  }
+  if (evidence.kind === 'external_version') assertRevision(evidence.source_revision, 'progress source_revision');
+  if (evidence.kind === 'artifact_ref') assertRevision(evidence.artifact_revision, 'artifact_revision');
+  assertNewId(state.progress_evidence_by_id, evidence.progress_id as string, 'progress_id');
+  return {
+    ...state,
+    ...applyCursor(state, event),
+    progress_evidence_by_id: {
+      ...state.progress_evidence_by_id,
+      [evidence.progress_id as string]: evidence as unknown as ProgressEvidenceV1,
+    },
+  };
+}
+
+function reduceTurnProgressFinished(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+): ExecutionState {
+  const payload = event.payload as unknown;
+  assertStrictKeys(payload, ['type', 'progress'], [], 'turn.progress_finished payload');
+  const progress = payload.progress;
+  assertStrictKeys(progress, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'evidence_ids', 'novel_evidence_keys',
+    'novel_evidence_count', 'no_progress_streak', 'stop_reason',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], [], 'turn progress');
+  if (progress.version !== 1 || progress.journal_seq !== event.seq) {
+    throw new Error('turn progress version/cursor mismatch');
+  }
+  if (!/^[a-f0-9]{64}$/.test(progress.authority_fingerprint_sha256 as string)) {
+    throw new Error('turn progress authority fingerprint must be lowercase SHA-256');
+  }
+  for (const field of ['objective_id', 'run_id', 'turn_id']) {
+    assertNonEmpty(progress[field], `turn progress.${field}`);
+  }
+  if (!Array.isArray(progress.evidence_ids) || !Array.isArray(progress.novel_evidence_keys)) {
+    throw new Error('turn progress evidence IDs/keys must be arrays');
+  }
+  if (new Set(progress.evidence_ids).size !== progress.evidence_ids.length) {
+    throw new Error('turn progress evidence IDs must be unique');
+  }
+  if (ownRecordValue(state.turn_progress_by_turn_id, progress.turn_id as string) !== undefined) {
+    throw new Error('turn progress is already finished');
+  }
+  const run = ownRecordValue(state.runs, progress.run_id as string);
+  if (run === undefined || run.objective_id !== progress.objective_id) {
+    throw new Error('turn progress references invalid Objective/Run');
+  }
+  const evidence = progress.evidence_ids.map((id: unknown) => {
+    assertNonEmpty(id, 'turn progress evidence_id');
+    const item = ownRecordValue(state.progress_evidence_by_id, id);
+    if (item === undefined || item.objective_id !== progress.objective_id
+        || item.run_id !== progress.run_id) {
+      throw new Error('turn progress references invalid authoritative evidence');
+    }
+    return item;
+  });
+  const seen = new Set(state.progress_novelty_keys_by_objective_id[progress.objective_id as string] ?? []);
+  const novel = [...new Set(evidence.map(progressEvidenceNoveltyKey).filter((key) => !seen.has(key)))].sort();
+  const priorStreak = state.no_progress_streak_by_run_id[progress.run_id as string] ?? 0;
+  const streak = novel.length > 0 ? 0 : Math.min(2, priorStreak + 1);
+  const stopReason = streak === 2 && priorStreak < 2 ? 'no_progress' : null;
+  if (!sameValue(progress.novel_evidence_keys, novel)
+      || progress.novel_evidence_count !== novel.length
+      || progress.no_progress_streak !== streak
+      || progress.stop_reason !== stopReason) {
+    throw new Error('turn progress does not match authoritative evidence projection');
+  }
+  const record = progress as unknown as TurnProgressRecordV1;
+  return {
+    ...state,
+    ...applyCursor(state, event),
+    turn_progress_by_turn_id: { ...state.turn_progress_by_turn_id, [record.turn_id]: record },
+    progress_novelty_keys_by_objective_id: {
+      ...state.progress_novelty_keys_by_objective_id,
+      [record.objective_id]: [...seen, ...novel].sort(),
+    },
+    no_progress_streak_by_run_id: {
+      ...state.no_progress_streak_by_run_id,
+      [record.run_id]: streak,
+    },
+  };
+}
+
 export function reduceExecutionEvent(
   state: ExecutionState,
   input: unknown,
@@ -1474,6 +1824,15 @@ export function reduceExecutionEvent(
       break;
     case 'observation.receipt_committed':
       nextState = reduceObservationReceiptCommitted(state, event);
+      break;
+    case 'completion.evidence_attested':
+      nextState = reduceCompletionEvidenceAttested(state, event);
+      break;
+    case 'progress.evidence_attested':
+      nextState = reduceProgressEvidenceAttested(state, event);
+      break;
+    case 'turn.progress_finished':
+      nextState = reduceTurnProgressFinished(state, event);
       break;
     default:
       throw new Error(`unsupported execution event type ${payloadType}`);
