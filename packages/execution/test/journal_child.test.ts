@@ -1,11 +1,14 @@
 import { fork } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { JsonlExecutionJournal } from '../src/jsonl_journal.js';
+import {
+  JsonlExecutionJournal,
+  createBestEffortJournalIo,
+} from '../src/jsonl_journal.js';
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -37,17 +40,58 @@ async function kill(childProcess: ReturnType<typeof child>) {
   await new Promise<void>((resolve) => childProcess.once('exit', () => resolve()));
 }
 
+async function outcome(childProcess: ReturnType<typeof child>) {
+  return new Promise<'acquired' | 'rejected'>((resolve, reject) => {
+    childProcess.once('error', reject);
+    childProcess.on('message', (message) => {
+      const value = (message as { phase?: string }).phase;
+      if (value === 'acquired' || value === 'rejected') resolve(value);
+    });
+  });
+}
+
 describe('journal child process crash barriers', () => {
   it('enforces the live writer lock across processes and releases it after process death', async () => {
     const path = await root();
     const holder = child(path, 'hold-lock');
     await phase(holder, 'locked');
-    await expect(JsonlExecutionJournal.open(path, { journal_id: 'journal-1' }))
+    await expect(JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    }))
       .rejects.toThrow('already has a live writer');
     await kill(holder);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     await recovered.close();
+  });
+
+  it('allows exactly one of two barrier-released processes to take over a dead writer', async () => {
+    const path = await root();
+    const staleOwner = child(path, 'hold-lock');
+    await phase(staleOwner, 'locked');
+    await kill(staleOwner);
+
+    const first = child(path, 'race-lock');
+    const second = child(path, 'race-lock');
+    await Promise.all([phase(first, 'ready'), phase(second, 'ready')]);
+    const firstOutcome = outcome(first);
+    const secondOutcome = outcome(second);
+    first.send({ command: 'start' });
+    second.send({ command: 'start' });
+    const results = await Promise.all([firstOutcome, secondOutcome]);
+
+    try {
+      expect(results.filter((result) => result === 'acquired')).toHaveLength(1);
+      await expect(access(join(path, '.writer.lock'))).rejects.toThrow();
+    } finally {
+      await Promise.all([first, second].map(async (process) => {
+        if (process.exitCode === null) await kill(process);
+      }));
+    }
   });
 
   it('recovers an append acknowledged after datasync when the child is killed', async () => {
@@ -56,7 +100,10 @@ describe('journal child process crash barriers', () => {
     await phase(writer, 'append-synced');
     await kill(writer);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
   });
@@ -67,9 +114,44 @@ describe('journal child process crash barriers', () => {
     await phase(writer, 'partial-written');
     await kill(writer);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     expect(recovered.state.seq).toBe(1);
     expect(recovered.events).toHaveLength(1);
+    await recovered.close();
+  });
+
+  it.each([
+    ['repair-before-sync', 'repair-truncated'],
+    ['repair-after-sync', 'repair-synced'],
+  ] as const)('recovers safely when killed at %s', async (mode, expectedPhase) => {
+    const path = await root();
+    const repairer = child(path, mode);
+    await phase(repairer, expectedPhase);
+    await kill(repairer);
+
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
+    expect(recovered.state.seq).toBe(1);
+    await recovered.close();
+  });
+
+  it('accepts either durable outcome when killed after full write but before datasync', async () => {
+    const path = await root();
+    const writer = child(path, 'append-before-sync');
+    await phase(writer, 'full-record-written');
+    await kill(writer);
+
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
+    expect([0, 1]).toContain(recovered.state.seq);
+    if (recovered.state.seq === 1) expect(recovered.events).toHaveLength(1);
     await recovered.close();
   });
 
@@ -79,7 +161,10 @@ describe('journal child process crash barriers', () => {
     await phase(writer, 'snapshot-durable');
     await kill(writer);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     expect(recovered.snapshotCursor).toBe(1);
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
@@ -91,7 +176,10 @@ describe('journal child process crash barriers', () => {
     await phase(writer, 'snapshot-temp-synced');
     await kill(writer);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     expect(recovered.snapshotCursor).toBe(0);
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
@@ -103,7 +191,10 @@ describe('journal child process crash barriers', () => {
     await phase(writer, 'snapshot-renamed');
     await kill(writer);
 
-    const recovered = await JsonlExecutionJournal.open(path, { journal_id: 'journal-1' });
+    const recovered = await JsonlExecutionJournal.open(path, {
+      journal_id: 'journal-1',
+      io: createBestEffortJournalIo(),
+    });
     expect([0, 1]).toContain(recovered.snapshotCursor);
     expect(recovered.state.seq).toBe(1);
     await recovered.close();

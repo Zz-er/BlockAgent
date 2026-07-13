@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -8,6 +10,7 @@ import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_c
 import {
   JsonlExecutionJournal,
   canonicalJournalJson,
+  createBestEffortJournalIo,
   createNodeJournalIo,
   hashJournalRecord,
 } from '../src/jsonl_journal.js';
@@ -48,12 +51,13 @@ async function open(root: string, overrides: Partial<Parameters<typeof JsonlExec
   return JsonlExecutionJournal.open(root, {
     journal_id: 'journal-1',
     create_id: ids(),
+    io: createBestEffortJournalIo(),
     ...overrides,
   });
 }
 
 function wrappedIo(overrides: Partial<JournalIo>): JournalIo {
-  return { ...createNodeJournalIo(), ...overrides };
+  return { ...createBestEffortJournalIo(), ...overrides };
 }
 
 function deferred() {
@@ -62,10 +66,56 @@ function deferred() {
   return { promise, resolve };
 }
 
+function snapshotHash(snapshot: Record<string, unknown>): string {
+  const authority = {
+    format_version: snapshot.format_version,
+    journal_id: snapshot.journal_id,
+    cursor: snapshot.cursor,
+    cursor_hash: snapshot.cursor_hash,
+    state: snapshot.state,
+  };
+  return createHash('sha256').update(canonicalJournalJson(authority)).digest('hex');
+}
+
 describe('JsonlExecutionJournal append and replay', () => {
+  it('syncs the journal directory before a newly opened authority is returned', async () => {
+    const root = await tempRoot();
+    const base = createBestEffortJournalIo();
+    let directorySyncs = 0;
+    const io = wrappedIo({
+      syncDirectory: async (path) => {
+        directorySyncs += 1;
+        if (process.platform !== 'win32') await base.syncDirectory(path);
+      },
+    });
+
+    const journal = await open(root, { io });
+
+    expect(directorySyncs).toBe(1);
+    await journal.close();
+  });
+
+  it('fails closed when strict Node directory sync is unavailable', async () => {
+    const root = await tempRoot();
+    const strict = createNodeJournalIo();
+
+    if (process.platform === 'win32') {
+      await expect(strict.syncDirectory(root)).rejects.toThrow();
+    } else {
+      await expect(strict.syncDirectory(root)).resolves.toBeUndefined();
+    }
+  });
+
+  it('names best-effort directory durability explicitly', async () => {
+    const root = await tempRoot();
+    const bestEffort = createBestEffortJournalIo();
+
+    await expect(bestEffort.syncDirectory(root)).resolves.toBeUndefined();
+  });
+
   it('rejects an invalid candidate with the reducer before writing any bytes', async () => {
     const root = await tempRoot();
-    const base = createNodeJournalIo();
+    const base = createBestEffortJournalIo();
     let writes = 0;
     const io = wrappedIo({
       openFile: async (path, flags) => {
@@ -348,12 +398,108 @@ describe('JsonlExecutionJournal append and replay', () => {
     await replayed.close();
     expect((await readFile(path, 'utf8')).endsWith('\n')).toBe(true);
   });
+
+  it('datasyncs a torn-tail truncation before publishing repaired authority', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    await writeFile(path, `${await readFile(path, 'utf8')}{"partial":`);
+    const base = createBestEffortJournalIo();
+    const phases: string[] = [];
+    let repaired = false;
+    const io = wrappedIo({
+      openFile: async (filePath, flags) => {
+        const file = await base.openFile(filePath, flags);
+        if (!filePath.endsWith('journal.jsonl')) return file;
+        return {
+          ...file,
+          truncate: async (length) => {
+            phases.push('truncate');
+            repaired = true;
+            await file.truncate(length);
+          },
+          datasync: async () => {
+            if (repaired) phases.push('datasync');
+            await file.datasync();
+          },
+        };
+      },
+    });
+
+    const repairedJournal = await open(root, { io });
+
+    expect(phases).toEqual(['truncate', 'datasync']);
+    expect(repairedJournal.state.seq).toBe(1);
+    await repairedJournal.close();
+  });
 });
 
 describe('JsonlExecutionJournal snapshots', () => {
+  it('uses a semantically validated snapshot checkpoint and reduces only its tail', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await journal.admit(ADMISSION);
+    await journal.writeSnapshot();
+    await journal.admit({ ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2 });
+    await journal.close();
+
+    const replayed = await open(root);
+
+    expect(replayed.snapshotCursor).toBe(1);
+    expect(replayed.replayedEventCount).toBe(1);
+    expect(replayed.state.seq).toBe(2);
+    await replayed.close();
+  });
+
+  it('falls back when a recomputed snapshot hash covers impossible reducer state', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await journal.admit(ADMISSION);
+    await journal.writeSnapshot();
+    await journal.close();
+    const path = join(root, 'snapshot.json');
+    const snapshot = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+    const state = snapshot.state as Record<string, unknown>;
+    state.objectives = {};
+    snapshot.snapshot_hash = snapshotHash(snapshot);
+    await writeFile(path, canonicalJournalJson(snapshot));
+
+    const replayed = await open(root);
+
+    expect(replayed.snapshotCursor).toBe(0);
+    expect(Object.keys(replayed.state.objectives)).toEqual(['objective-1']);
+    await replayed.close();
+  });
+
+  it('falls back when snapshot bytes are not canonical JSON', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await journal.admit(ADMISSION);
+    await journal.writeSnapshot();
+    await journal.close();
+    const path = join(root, 'snapshot.json');
+    const snapshot = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+    const reordered = {
+      state: snapshot.state,
+      cursor: snapshot.cursor,
+      journal_id: snapshot.journal_id,
+      format_version: snapshot.format_version,
+      cursor_hash: snapshot.cursor_hash,
+      snapshot_hash: snapshot.snapshot_hash,
+    };
+    await writeFile(path, JSON.stringify(reordered));
+
+    const replayed = await open(root);
+
+    expect(replayed.snapshotCursor).toBe(0);
+    await replayed.close();
+  });
+
   it('publishes temp full-write, file sync, rename, then parent-directory sync', async () => {
     const root = await tempRoot();
-    const base = createNodeJournalIo();
+    const base = createBestEffortJournalIo();
     const phases: string[] = [];
     const io = wrappedIo({
       openFile: async (path, flags) => {
@@ -424,7 +570,8 @@ describe('JsonlExecutionJournal snapshots', () => {
     'does not claim snapshot durability when %s fails',
     async (phase) => {
       const root = await tempRoot();
-      const base = createNodeJournalIo();
+      const base = createBestEffortJournalIo();
+      let directorySyncs = 0;
       const io = wrappedIo({
         openFile: async (path, flags) => {
           const file = await base.openFile(path, flags);
@@ -436,7 +583,13 @@ describe('JsonlExecutionJournal snapshots', () => {
           };
         },
         rename: phase === 'rename' ? async () => { throw new Error('snapshot rename fault'); } : base.rename,
-        syncDirectory: phase === 'dir-sync' ? async () => { throw new Error('snapshot dir fault'); } : base.syncDirectory,
+        syncDirectory: async (path) => {
+          directorySyncs += 1;
+          if (phase === 'dir-sync' && directorySyncs > 1) {
+            throw new Error('snapshot dir fault');
+          }
+          await base.syncDirectory(path);
+        },
       });
       const journal = await open(root, { io });
       await journal.admit(ADMISSION);

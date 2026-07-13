@@ -1,18 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import {
-  link,
   mkdir,
   open as openNodeFile,
   readFile,
   realpath,
   rename,
-  rm,
-  unlink,
-  writeFile,
 } from 'node:fs/promises';
-import { createConnection, createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 
@@ -55,6 +50,7 @@ const SNAPSHOT_KEYS = [
   'state',
   'snapshot_hash',
 ] as const;
+const nodeRequire = createRequire(import.meta.url);
 
 export interface JournalFile {
   write(
@@ -96,6 +92,11 @@ interface WriterLock {
   release(): Promise<void>;
 }
 
+interface SnapshotCheckpoint {
+  cursor: number;
+  state: ExecutionState;
+}
+
 export function createNodeJournalIo(): JournalIo {
   return {
     mkdir: async (path) => { await mkdir(path, { recursive: true }); },
@@ -117,13 +118,23 @@ export function createNodeJournalIo(): JournalIo {
     syncDirectory: async (path) => {
       const handle = await openNodeFile(path, fsConstants.O_RDONLY);
       try {
-        try {
-          await handle.sync();
-        } catch (error) {
-          if (!isUnsupportedWindowsDirectorySync(error)) throw error;
-        }
+        await handle.sync();
       } finally {
         await handle.close();
+      }
+    },
+  };
+}
+
+export function createBestEffortJournalIo(): JournalIo {
+  const strict = createNodeJournalIo();
+  return {
+    ...strict,
+    syncDirectory: async (path) => {
+      try {
+        await strict.syncDirectory(path);
+      } catch (error) {
+        if (!isUnsupportedWindowsDirectorySync(error)) throw error;
       }
     },
   };
@@ -154,6 +165,7 @@ export class JsonlExecutionJournal {
   #closePromise: Promise<void> | undefined;
   #closed = false;
   #snapshotCursor: number;
+  readonly #replayedEventCount: number;
 
   private constructor(options: {
     directory: string;
@@ -162,6 +174,7 @@ export class JsonlExecutionJournal {
     lock: WriterLock;
     journal: ExecutionJournal;
     snapshotCursor: number;
+    replayedEventCount: number;
   }) {
     this.#directory = options.directory;
     this.#journalPath = join(options.directory, 'journal.jsonl');
@@ -172,6 +185,7 @@ export class JsonlExecutionJournal {
     this.#lock = options.lock;
     this.#journal = options.journal;
     this.#snapshotCursor = options.snapshotCursor;
+    this.#replayedEventCount = options.replayedEventCount;
   }
 
   static async open(
@@ -193,16 +207,25 @@ export class JsonlExecutionJournal {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         file = await io.openFile(journalPath, 'w+');
       }
+      await io.syncDirectory(canonicalDirectory);
       const raw = await io.readFile(journalPath);
       const completeLength = finalCompleteLineLength(raw);
-      if (completeLength !== raw.length) await file.truncate(completeLength);
+      if (completeLength !== raw.length) {
+        await file.truncate(completeLength);
+        await file.datasync();
+      }
       const events = parseAndVerifyJournal(raw.subarray(0, completeLength), options.journal_id);
-      const snapshotCursor = await validatedSnapshotCursor(
+      const checkpoint = await validatedSnapshotCheckpoint(
         io,
         join(canonicalDirectory, 'snapshot.json'),
         options.journal_id,
         events,
       );
+      let replayState = checkpoint?.state ?? createExecutionState();
+      const replayStart = checkpoint?.cursor ?? 0;
+      for (const event of events.slice(replayStart)) {
+        replayState = reduceExecutionEvent(replayState, event);
+      }
       const createId = options.create_id ?? ((kind: ExecutionIdKind) => `${kind}-${randomUUID()}`);
       let appendOffset = completeLength;
       let owner: JsonlExecutionJournal | undefined;
@@ -211,6 +234,7 @@ export class JsonlExecutionJournal {
         create_id: createId,
         hash_event: (event) => hashJournalRecord(event as unknown as Record<string, unknown>),
         initial_events: events,
+        initial_state: replayState,
         persist_event: async (event) => {
           if (owner === undefined) throw new Error('journal persistence owner is unavailable');
           if (owner.#poisoned !== null) {
@@ -233,7 +257,8 @@ export class JsonlExecutionJournal {
         file,
         lock,
         journal,
-        snapshotCursor,
+        snapshotCursor: checkpoint?.cursor ?? 0,
+        replayedEventCount: events.length - replayStart,
       });
       return owner;
     } catch (error) {
@@ -256,6 +281,11 @@ export class JsonlExecutionJournal {
   get snapshotCursor(): number {
     this.assertAuthoritative();
     return this.#snapshotCursor;
+  }
+
+  get replayedEventCount(): number {
+    this.assertAuthoritative();
+    return this.#replayedEventCount;
   }
 
   admit(admission: ObjectiveAdmissionV1): Promise<ObjectiveAdmissionReceipt> {
@@ -426,7 +456,6 @@ function parseAndVerifyJournal(
   const lines = decoder.decode(bytes).slice(0, -1).split('\n');
   const events: ExecutionEventEnvelopeV1[] = [];
   let previousHash: string | null = null;
-  let replayState = createExecutionState();
   for (let index = 0; index < lines.length; index += 1) {
     const lineNumber = index + 1;
     if (lines[index]!.trim().length === 0) throw new Error(`journal line ${lineNumber} is empty`);
@@ -453,7 +482,6 @@ function parseAndVerifyJournal(
     // Hash and chain authority are established before this compatibility boundary.
     const upcasted = upcastExecutionEventEnvelopeAfterHashVerification(record);
     const event = upcasted as unknown as ExecutionEventEnvelopeV1;
-    replayState = reduceExecutionEvent(replayState, event);
     events.push(event);
     previousHash = record.hash;
   }
@@ -480,22 +508,24 @@ function exactRecord<const Keys extends readonly string[]>(
   return record as Record<Keys[number], unknown>;
 }
 
-async function validatedSnapshotCursor(
+async function validatedSnapshotCheckpoint(
   io: JournalIo,
   path: string,
   journalId: string,
   events: readonly ExecutionEventEnvelopeV1[],
-): Promise<number> {
+): Promise<SnapshotCheckpoint | null> {
   let bytes: Buffer;
   try {
     bytes = await io.readFile(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
-    return 0;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    return null;
   }
   try {
-    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const parsed = JSON.parse(decoded);
     const snapshot = exactRecord(parsed, SNAPSHOT_KEYS, 'snapshot');
+    if (decoded !== canonicalJournalJson(snapshot)) throw new Error('snapshot is not canonical JSON');
     const version = exactRecord(snapshot.format_version, ['major', 'minor'] as const, 'snapshot format');
     if (version.major !== 1 || version.minor !== 0) throw new Error('snapshot format mismatch');
     if (snapshot.journal_id !== journalId) throw new Error('snapshot journal ID mismatch');
@@ -522,48 +552,29 @@ async function validatedSnapshotCursor(
         || state.journal_id !== journalId || state.seq !== cursor || state.hash !== expectedHash) {
       throw new Error('snapshot state cursor mismatch');
     }
-    return cursor;
+    let expectedState = createExecutionState();
+    for (const event of events.slice(0, cursor)) {
+      expectedState = reduceExecutionEvent(expectedState, event);
+    }
+    if (canonicalJournalJson(state) !== canonicalJournalJson(expectedState)) {
+      throw new Error('snapshot state does not equal reducer state at cursor');
+    }
+    return { cursor, state: immutableClone(state) };
   } catch {
-    return 0;
+    return null;
   }
 }
 
 async function acquireWriterLock(directory: string): Promise<WriterLock> {
-  const token = randomUUID();
-  const endpoint = process.platform === 'win32'
-    ? `\\\\.\\pipe\\blockagent-execution-${token}`
-    : join(tmpdir(), `blockagent-execution-${token}.sock`);
-  const server = createServer((socket) => socket.destroy());
-  await listen(server, endpoint);
-  const candidate = join(directory, `.writer.${token}.candidate`);
-  const lockPath = join(directory, '.writer.lock');
-  const metadata = JSON.stringify({ token, endpoint });
-  await writeFile(candidate, metadata, { flag: 'wx' });
+  const { DatabaseSync } = nodeRequire('node:sqlite') as typeof import('node:sqlite');
+  const database = new DatabaseSync(join(directory, '.writer-lock.sqlite'), { timeout: 0 });
   try {
-    for (;;) {
-      try {
-        await link(candidate, lockPath);
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const current = await readLockMetadata(lockPath);
-        if (current === null || await endpointIsLive(current.endpoint)) {
-          throw new Error('execution journal already has a live writer');
-        }
-        const quarantine = join(directory, `.writer.stale.${randomUUID()}`);
-        try {
-          await rename(lockPath, quarantine);
-          await unlink(quarantine).catch(() => undefined);
-        } catch (renameError) {
-          const code = (renameError as NodeJS.ErrnoException).code;
-          if (code !== 'ENOENT' && code !== 'EEXIST') throw renameError;
-        }
-      }
-    }
-    await unlink(candidate).catch(() => undefined);
+    database.exec('PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;');
   } catch (error) {
-    await unlink(candidate).catch(() => undefined);
-    await closeServer(server, endpoint);
+    database.close();
+    if ((error as Error).message.includes('database is locked')) {
+      throw new Error('execution journal already has a live writer', { cause: error });
+    }
     throw error;
   }
 
@@ -573,52 +584,12 @@ async function acquireWriterLock(directory: string): Promise<WriterLock> {
       if (released) return;
       released = true;
       try {
-        const current = await readLockMetadata(lockPath);
-        if (current?.token === token) await unlink(lockPath);
+        database.exec('ROLLBACK;');
       } finally {
-        await closeServer(server, endpoint);
+        database.close();
       }
     },
   };
-}
-
-async function readLockMetadata(path: string): Promise<{ token: string; endpoint: string } | null> {
-  try {
-    const value = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-    if (typeof value.token === 'string' && typeof value.endpoint === 'string') {
-      return { token: value.token, endpoint: value.endpoint };
-    }
-    return null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    return null;
-  }
-}
-
-async function endpointIsLive(endpoint: string): Promise<boolean> {
-  return new Promise((resolveLive) => {
-    const socket = createConnection(endpoint);
-    socket.once('connect', () => { socket.destroy(); resolveLive(true); });
-    socket.once('error', () => { socket.destroy(); resolveLive(false); });
-  });
-}
-
-async function listen(server: ReturnType<typeof createServer>, endpoint: string): Promise<void> {
-  await new Promise<void>((resolveListen, reject) => {
-    server.once('error', reject);
-    server.listen(endpoint, () => {
-      server.off('error', reject);
-      resolveListen();
-    });
-  });
-}
-
-async function closeServer(
-  server: ReturnType<typeof createServer>,
-  endpoint: string,
-): Promise<void> {
-  await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-  if (process.platform !== 'win32') await rm(endpoint, { force: true }).catch(() => undefined);
 }
 
 function isUnsupportedWindowsDirectorySync(error: unknown): boolean {

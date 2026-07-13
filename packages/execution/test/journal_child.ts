@@ -1,14 +1,29 @@
 import process from 'node:process';
+import { appendFile } from 'node:fs/promises';
 
 import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_contract.js';
+import { ContextBlobStore } from '../src/blob_store.js';
 import {
   JsonlExecutionJournal,
+  createBestEffortJournalIo,
   createNodeJournalIo,
 } from '../src/jsonl_journal.js';
 import type { JournalIo } from '../src/jsonl_journal.js';
 
 const [root, mode] = process.argv.slice(2);
 if (root === undefined || mode === undefined) throw new Error('root and mode are required');
+
+if (mode === 'blob-temp') {
+  const store = await ContextBlobStore.open(root, {
+    directoryDurability: 'best-effort',
+    beforePublish: async () => {
+      process.send?.({ phase: 'blob-temp-synced' });
+      await new Promise<void>(() => { setInterval(() => undefined, 1_000); });
+    },
+  });
+  await store.put(Buffer.from('crash-created-temporary-blob'));
+  throw new Error('blob temp barrier unexpectedly completed');
+}
 
 const admission: ObjectiveAdmissionV1 = {
   version: 1,
@@ -21,14 +36,32 @@ const counters = { objective: 0, trigger: 0, event: 0 };
 const options = (io?: JournalIo) => ({
   journal_id: 'journal-1',
   create_id: (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`,
-  ...(io === undefined ? {} : { io }),
+  io: io ?? createBestEffortJournalIo(),
 });
+const holdProcess = () => new Promise<void>(() => { setInterval(() => undefined, 1_000); });
+
+if (mode === 'race-lock') {
+  process.send?.({ phase: 'ready' });
+  await new Promise<void>((resolve) => {
+    process.once('message', (message) => {
+      if ((message as { command?: string }).command === 'start') resolve();
+    });
+  });
+  try {
+    await JsonlExecutionJournal.open(root, options());
+    process.send?.({ phase: 'acquired' });
+    await holdProcess();
+  } catch (error) {
+    process.send?.({ phase: 'rejected', message: (error as Error).message });
+    process.exit(0);
+  }
+}
 
 if (mode === 'partial-tail') {
   let journal = await JsonlExecutionJournal.open(root, options());
   await journal.admit(admission);
   await journal.close();
-  const base = createNodeJournalIo();
+  const base = createBestEffortJournalIo();
   const io: JournalIo = {
     ...base,
     openFile: async (path, flags) => {
@@ -52,7 +85,64 @@ if (mode === 'partial-tail') {
   throw new Error('partial append unexpectedly completed');
 }
 
-const base = createNodeJournalIo();
+if (mode === 'repair-before-sync' || mode === 'repair-after-sync') {
+  const initial = await JsonlExecutionJournal.open(root, options());
+  await initial.admit(admission);
+  await initial.close();
+  await appendFile(`${root}/journal.jsonl`, '{"partial":');
+  const repairBase = createBestEffortJournalIo();
+  let truncated = false;
+  const repairIo: JournalIo = {
+    ...repairBase,
+    openFile: async (path, flags) => {
+      const file = await repairBase.openFile(path, flags);
+      if (!path.endsWith('journal.jsonl')) return file;
+      return {
+        ...file,
+        truncate: async (length) => {
+          await file.truncate(length);
+          truncated = true;
+        },
+        datasync: async () => {
+          if (!truncated) return file.datasync();
+          if (mode === 'repair-before-sync') {
+            process.send?.({ phase: 'repair-truncated' });
+            await holdProcess();
+          }
+          await file.datasync();
+          process.send?.({ phase: 'repair-synced' });
+          await holdProcess();
+        },
+      };
+    },
+  };
+  await JsonlExecutionJournal.open(root, options(repairIo));
+  throw new Error('repair barrier unexpectedly completed');
+}
+
+if (mode === 'append-before-sync') {
+  const appendBase = createBestEffortJournalIo();
+  const appendIo: JournalIo = {
+    ...appendBase,
+    openFile: async (path, flags) => {
+      const file = await appendBase.openFile(path, flags);
+      if (!path.endsWith('journal.jsonl')) return file;
+      return {
+        ...file,
+        datasync: async () => {
+          process.send?.({ phase: 'full-record-written' });
+          await holdProcess();
+        },
+      };
+    },
+  };
+  const pending = await JsonlExecutionJournal.open(root, options(appendIo));
+  await pending.admit(admission);
+  throw new Error('append sync barrier unexpectedly completed');
+}
+
+const base = createBestEffortJournalIo();
+let snapshotRenamed = false;
 const snapshotIo = mode === 'snapshot-before-rename' || mode === 'snapshot-before-dir-sync'
   ? {
       ...base,
@@ -62,9 +152,10 @@ const snapshotIo = mode === 'snapshot-before-rename' || mode === 'snapshot-befor
           await new Promise(() => undefined);
         }
         await base.rename(from, to);
+        if (to.endsWith('snapshot.json')) snapshotRenamed = true;
       },
       syncDirectory: async (path: string) => {
-        if (mode === 'snapshot-before-dir-sync') {
+        if (mode === 'snapshot-before-dir-sync' && snapshotRenamed) {
           process.send?.({ phase: 'snapshot-renamed' });
           await new Promise(() => undefined);
         }
@@ -91,4 +182,4 @@ if (mode === 'hold-lock') {
   throw new Error(`unknown mode ${mode}`);
 }
 
-await new Promise<void>(() => undefined);
+await holdProcess();
