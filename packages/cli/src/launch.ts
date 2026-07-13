@@ -63,6 +63,7 @@ import type { IdentityState } from '@block-agent/app-agent_identity/manifest.js'
 import type { LauncherConfig, LaunchedAgent, ProviderKind, HotUninstallResult } from './types.js';
 import { MISSING_PROVIDER_KEY_CODE } from './types.js';
 import { computeContextBudget } from './config.js';
+import { emitDiagnosticTrace } from './diagnostic_trace.js';
 
 /** The empty-tree root name (core/block.ts:128 `core:root`); apps fill the tree on use. */
 const ROOT_NAME: BlockName = 'core:root';
@@ -398,21 +399,19 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //     `ts` format, so command + input rows share one timestamp shape). Fire-and-forget +
   //     `.catch` so a record failure never breaks the turn loop.
   runtime.onCommand((e) => {
-    void operations
-      .invoke_command(
+    emitDiagnosticTrace(() => operations.invoke_command(
         'base.record',
         { kind: 'command', ...e, ts: new Date().toISOString() },
         { invoker: 'app' },
-      )
-      .catch(() => undefined);
+      ));
   });
 
   //     onInput → base.record(kind:'input'). The InputDescriptor already carries its `ts`
   //     (stamped at the ingest handler, §3.3) — do NOT re-stamp here. Fire-and-forget + `.catch`.
   runtime.onInput((d) => {
-    void operations
-      .invoke_command('base.record', { kind: 'input', ...d }, { invoker: 'app' })
-      .catch(() => undefined);
+    emitDiagnosticTrace(() => operations.invoke_command(
+      'base.record', { kind: 'input', ...d }, { invoker: 'app' },
+    ));
   });
 
   // 6) Wake seam: a messages.ingest → ctx.wake → on_wake runs the turn loop. We chain

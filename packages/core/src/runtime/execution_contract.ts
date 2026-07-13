@@ -106,9 +106,27 @@ export type ReconciliationOutcome =
   | { readonly kind: 'pending'; readonly safe_to_retry: false }
   | { readonly kind: 'unknown'; readonly reason: string; readonly safe_to_retry: false };
 
-export interface ObservationCommitReceipt {
-  call_id: string;
-  committed: true;
+export interface ObservationCommitRequestV1 {
+  readonly version: 1;
+  readonly command_name: string;
+  readonly envelope: InvocationEnvelopeV1;
+  readonly receipt: CommandReceipt;
+}
+
+export interface ObservationCommitReceiptV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly observation_event_id: string;
+  readonly journal_seq: number;
+  readonly committed: true;
+}
+
+export interface ObservationCommitPort {
+  commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1>;
+  assert_generation_ready(run_id: string): Promise<void>;
 }
 
 export interface ExecutionPort {
@@ -126,7 +144,7 @@ export interface ExecutionPort {
     call: ProposedCall,
     envelope: InvocationEnvelopeV1,
   ): Promise<ReconciliationOutcome>;
-  commit_observation(receipt: CommandReceipt): Promise<ObservationCommitReceipt>;
+  commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1>;
 }
 
 export type ExecutionResult = WakeResult;

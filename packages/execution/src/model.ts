@@ -1,11 +1,14 @@
 import type {
+  CommandReceipt,
   CompletionContractV1,
   CompletionRequirementV1,
   ObjectiveAdmissionV1,
   ObjectiveSubjectV1,
+  InvocationEnvelopeV1,
 } from '@block-agent/core/runtime/execution_contract.js';
+import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 1 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 2 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -112,12 +115,63 @@ export interface ObjectiveTerminalEvent {
   state: Extract<ObjectiveState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
 }
 
+export interface CommandReceiptRecordV1 {
+  readonly version: 1;
+  readonly command: { readonly name: string; readonly args: unknown };
+  readonly envelope: InvocationEnvelopeV1;
+  readonly declaration: ManagedCommandDeclaration;
+  readonly receipt: CommandReceipt;
+}
+
+export interface CommittedCommandReceiptV1 extends CommandReceiptRecordV1 {
+  readonly command_receipt_event_id: string;
+  readonly journal_seq: number;
+}
+
+export interface ObservationReceiptRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly command_name: string;
+  readonly command_receipt_event_id: string;
+  readonly serialized: string;
+  readonly serialized_bytes: number;
+  readonly source_bytes: number;
+  readonly source_sha256: string;
+  readonly truncated: boolean;
+}
+
+export interface ProjectedObservationV1 extends ObservationReceiptRecordV1 {
+  readonly observation_event_id: string;
+  readonly journal_seq: number;
+}
+
+export interface ContextProjectionV1 {
+  readonly version: 1;
+  readonly run_id: string;
+  readonly observations: readonly ProjectedObservationV1[];
+}
+
+export interface CommandReceiptCommittedEvent {
+  readonly type: 'command.receipt_committed';
+  readonly receipt: CommandReceiptRecordV1;
+}
+
+export interface ObservationReceiptCommittedEvent {
+  readonly type: 'observation.receipt_committed';
+  readonly receipt: ObservationReceiptRecordV1;
+}
+
 export type ExecutionEventV1 =
   | ObjectiveAdmittedEvent
   | TriggerAcceptedEvent
   | RunStartedEvent
   | RunTerminalEvent
-  | ObjectiveTerminalEvent;
+  | ObjectiveTerminalEvent
+  | CommandReceiptCommittedEvent
+  | ObservationReceiptCommittedEvent;
 
 export interface ExecutionEventEnvelopeV1 {
   format_version: typeof EXECUTION_FORMAT_VERSION;
@@ -144,6 +198,9 @@ export interface ExecutionState {
   objective_ids_by_canonical_key: Readonly<Record<string, string>>;
   trigger_ids_by_delivery_dedupe_key: Readonly<Record<string, string>>;
   admission_fingerprints_by_delivery_dedupe_key: Readonly<Record<string, string>>;
+  command_receipts_by_call_id: Readonly<Record<string, CommittedCommandReceiptV1>>;
+  observation_receipts_by_call_id: Readonly<Record<string, ProjectedObservationV1>>;
+  context_projections_by_run_id: Readonly<Record<string, ContextProjectionV1>>;
 }
 
 export function createExecutionState(): ExecutionState {
@@ -158,6 +215,9 @@ export function createExecutionState(): ExecutionState {
     objective_ids_by_canonical_key: {},
     trigger_ids_by_delivery_dedupe_key: {},
     admission_fingerprints_by_delivery_dedupe_key: {},
+    command_receipts_by_call_id: {},
+    observation_receipts_by_call_id: {},
+    context_projections_by_run_id: {},
   });
 }
 
@@ -1005,6 +1065,235 @@ function reduceObjectiveTerminal(
   };
 }
 
+function assertStrictKeys(
+  value: unknown,
+  required: readonly string[],
+  optional: readonly string[],
+  field: string,
+): asserts value is Record<string, unknown> {
+  if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new Error(`${field} must be a plain object`);
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  if (Object.getOwnPropertySymbols(value).length > 0) throw new Error(`${field} has symbol keys`);
+  for (const [key, descriptor] of Object.entries(descriptors)) {
+    if (!descriptor.enumerable || !('value' in descriptor)) {
+      throw new Error(`${field}.${key} must be an enumerable data property`);
+    }
+    if (descriptor.value === undefined) throw new Error(`${field}.${key} must not be undefined`);
+  }
+  const keys = Object.keys(value);
+  for (const key of required) {
+    if (!keys.includes(key)) throw new Error(`${field} is missing ${key}`);
+  }
+  for (const key of keys) {
+    if (!required.includes(key) && !optional.includes(key)) {
+      throw new Error(`${field} has unknown key ${key}`);
+    }
+  }
+}
+
+function assertPlainJson(value: unknown, field: string, seen = new Set<object>()): void {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+  if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) throw new Error(`${field} must not contain cycles`);
+    seen.add(value);
+    if (Object.keys(value).length !== value.length) throw new Error(`${field} must not be sparse`);
+    value.forEach((item, index) => assertPlainJson(item, `${field}[${index}]`, seen));
+    seen.delete(value);
+    return;
+  }
+  if (!isRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new Error(`${field} must contain only plain JSON values`);
+  }
+  if (seen.has(value)) throw new Error(`${field} must not contain cycles`);
+  seen.add(value);
+  assertStrictKeys(value, Object.keys(value), [], field);
+  for (const [key, nested] of Object.entries(value)) assertPlainJson(nested, `${field}.${key}`, seen);
+  seen.delete(value);
+}
+
+function validateInvocationEnvelope(value: unknown): InvocationEnvelopeV1 {
+  assertStrictKeys(value, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'call_id', 'attempt',
+    'idempotency_key', 'deadline_at', 'fence_token',
+  ], [], 'command receipt envelope');
+  if (value.version !== 1) throw new Error('command receipt envelope.version must be 1');
+  for (const field of [
+    'objective_id', 'run_id', 'turn_id', 'call_id', 'idempotency_key',
+    'deadline_at', 'fence_token',
+  ] as const) assertNonEmpty(value[field], `command receipt envelope.${field}`);
+  if (!Number.isSafeInteger(value.attempt) || (value.attempt as number) <= 0) {
+    throw new Error('command receipt envelope.attempt must be a positive safe integer');
+  }
+  canonicalIsoMillis(value.deadline_at, 'command receipt envelope.deadline_at');
+  return value as unknown as InvocationEnvelopeV1;
+}
+
+function validateCommandReceipt(value: unknown, callId: string): CommandReceipt {
+  assertStrictKeys(value, ['kind', 'call_id'], ['result', 'error'], 'command receipt result');
+  if (value.call_id !== callId) throw new Error('command receipt result call_id mismatch');
+  if (value.kind === 'succeeded') {
+    if (!Object.hasOwn(value, 'result') || Object.hasOwn(value, 'error')) {
+      throw new Error('succeeded command receipt requires only result');
+    }
+    assertPlainJson(value.result, 'command receipt result.result');
+    return value as unknown as CommandReceipt;
+  }
+  if (value.kind === 'rejected') {
+    if (!Object.hasOwn(value, 'error') || Object.hasOwn(value, 'result')) {
+      throw new Error('rejected command receipt requires only error');
+    }
+    assertNonEmpty(value.error, 'command receipt result.error');
+    return value as unknown as CommandReceipt;
+  }
+  throw new Error('command receipt result.kind is unsupported');
+}
+
+function reduceCommandReceiptCommitted(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+): ExecutionState {
+  const payload = event.payload as unknown;
+  assertStrictKeys(payload, ['type', 'receipt'], [], 'command.receipt_committed payload');
+  if (payload.type !== 'command.receipt_committed') throw new Error('command receipt type mismatch');
+  const receipt = payload.receipt;
+  assertStrictKeys(receipt, ['version', 'command', 'envelope', 'declaration', 'receipt'], [], 'command receipt');
+  if (receipt.version !== 1) throw new Error('command receipt.version must be 1');
+  assertStrictKeys(receipt.command, ['name', 'args'], [], 'command receipt.command');
+  assertNonEmpty(receipt.command.name, 'command receipt.command.name');
+  assertPlainJson(receipt.command.args, 'command receipt.command.args');
+  const envelope = validateInvocationEnvelope(receipt.envelope);
+  assertStrictKeys(
+    receipt.declaration,
+    ['effect', 'idempotency', 'reconciliation'],
+    ['sensitive_paths'],
+    'command receipt.declaration',
+  );
+  if (!['read', 'external'].includes(receipt.declaration.effect as string)
+      || !['intrinsic', 'keyed', 'none'].includes(receipt.declaration.idempotency as string)
+      || !['status_lookup', 'none'].includes(receipt.declaration.reconciliation as string)) {
+    throw new Error('command receipt declaration is unsupported');
+  }
+  if (receipt.declaration.effect === 'read'
+      && (receipt.declaration.idempotency !== 'intrinsic'
+        || receipt.declaration.reconciliation !== 'none')) {
+    throw new Error('managed read declaration must be intrinsic with no reconciliation');
+  }
+  if (receipt.declaration.effect === 'external'
+      && (receipt.declaration.idempotency !== 'keyed'
+        || receipt.declaration.reconciliation !== 'status_lookup')) {
+    throw new Error('managed external declaration must be keyed with status lookup');
+  }
+  if (receipt.declaration.sensitive_paths !== undefined) {
+    if (!Array.isArray(receipt.declaration.sensitive_paths)) {
+      throw new Error('command receipt declaration sensitive_paths must be an array');
+    }
+    receipt.declaration.sensitive_paths.forEach((path, index) =>
+      assertNonEmpty(path, `command receipt declaration sensitive_paths[${index}]`));
+  }
+  validateCommandReceipt(receipt.receipt, envelope.call_id);
+  const run = ownRecordValue(state.runs, envelope.run_id);
+  if (run === undefined) throw new Error('command receipt references an unknown Run');
+  if (run.objective_id !== envelope.objective_id) throw new Error('command receipt objective/run mismatch');
+  if (event.aggregate_id !== envelope.objective_id || event.causation_id !== envelope.call_id) {
+    throw new Error('command receipt envelope IDs do not match call binding');
+  }
+  if (ownRecordValue(state.command_receipts_by_call_id, envelope.call_id) !== undefined) {
+    throw new Error(`command receipt for call_id ${envelope.call_id} already exists`);
+  }
+  const committed = {
+    ...(receipt as unknown as CommandReceiptRecordV1),
+    command_receipt_event_id: event.event_id,
+    journal_seq: event.seq,
+  };
+  return {
+    ...state,
+    ...applyCursor(state, event),
+    command_receipts_by_call_id: {
+      ...state.command_receipts_by_call_id,
+      [envelope.call_id]: committed,
+    },
+  };
+}
+
+function reduceObservationReceiptCommitted(
+  state: ExecutionState,
+  event: ExecutionEventEnvelopeV1,
+): ExecutionState {
+  const payload = event.payload as unknown;
+  assertStrictKeys(payload, ['type', 'receipt'], [], 'observation.receipt_committed payload');
+  if (payload.type !== 'observation.receipt_committed') throw new Error('observation type mismatch');
+  const receipt = payload.receipt;
+  assertStrictKeys(receipt, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'call_id', 'command_name',
+    'command_receipt_event_id', 'serialized', 'serialized_bytes', 'source_bytes',
+    'source_sha256', 'truncated',
+  ], [], 'observation receipt');
+  if (receipt.version !== 1) throw new Error('observation receipt.version must be 1');
+  for (const field of [
+    'objective_id', 'run_id', 'turn_id', 'call_id', 'command_name',
+    'command_receipt_event_id', 'serialized', 'source_sha256',
+  ] as const) assertNonEmpty(receipt[field], `observation receipt.${field}`);
+  if (ownRecordValue(state.observation_receipts_by_call_id, receipt.call_id as string) !== undefined) {
+    throw new Error(`observation for call_id ${receipt.call_id as string} already exists`);
+  }
+  if (!/^[a-f0-9]{64}$/.test(receipt.source_sha256 as string)) {
+    throw new Error('observation receipt.source_sha256 must be lowercase SHA-256');
+  }
+  for (const field of ['serialized_bytes', 'source_bytes'] as const) {
+    if (!Number.isSafeInteger(receipt[field]) || (receipt[field] as number) < 0) {
+      throw new Error(`observation receipt.${field} must be a nonnegative safe integer`);
+    }
+  }
+  if (typeof receipt.truncated !== 'boolean') throw new Error('observation receipt.truncated must be boolean');
+  if (Buffer.byteLength(receipt.serialized as string, 'utf8') !== receipt.serialized_bytes) {
+    throw new Error('observation receipt serialized byte count mismatch');
+  }
+  if ((receipt.serialized_bytes as number) > (receipt.source_bytes as number)) {
+    throw new Error('observation receipt serialized bytes exceed source bytes');
+  }
+  const command = ownRecordValue(state.command_receipts_by_call_id, receipt.call_id as string);
+  if (command === undefined) throw new Error('observation references an unknown call');
+  const envelope = command.envelope;
+  if (receipt.objective_id !== envelope.objective_id
+      || receipt.run_id !== envelope.run_id
+      || receipt.turn_id !== envelope.turn_id
+      || receipt.command_name !== command.command.name
+      || receipt.command_receipt_event_id !== command.command_receipt_event_id) {
+    throw new Error('observation receipt binding does not match durable command receipt');
+  }
+  if (event.aggregate_id !== envelope.objective_id || event.causation_id !== envelope.call_id) {
+    throw new Error('observation event envelope IDs do not match call binding');
+  }
+  const projected: ProjectedObservationV1 = {
+    ...(receipt as unknown as ObservationReceiptRecordV1),
+    observation_event_id: event.event_id,
+    journal_seq: event.seq,
+  };
+  const current = ownRecordValue(state.context_projections_by_run_id, envelope.run_id) ?? {
+    version: 1 as const,
+    run_id: envelope.run_id,
+    observations: [],
+  };
+  return {
+    ...state,
+    ...applyCursor(state, event),
+    observation_receipts_by_call_id: {
+      ...state.observation_receipts_by_call_id,
+      [envelope.call_id]: projected,
+    },
+    context_projections_by_run_id: {
+      ...state.context_projections_by_run_id,
+      [envelope.run_id]: {
+        ...current,
+        observations: [...current.observations, projected],
+      },
+    },
+  };
+}
+
 export function reduceExecutionEvent(
   state: ExecutionState,
   input: unknown,
@@ -1027,6 +1316,12 @@ export function reduceExecutionEvent(
       break;
     case 'objective.terminal':
       nextState = reduceObjectiveTerminal(state, event);
+      break;
+    case 'command.receipt_committed':
+      nextState = reduceCommandReceiptCommitted(state, event);
+      break;
+    case 'observation.receipt_committed':
+      nextState = reduceObservationReceiptCommitted(state, event);
       break;
     default:
       throw new Error(`unsupported execution event type ${payloadType}`);

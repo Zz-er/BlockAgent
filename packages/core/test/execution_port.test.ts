@@ -13,6 +13,8 @@ import type {
   ExecutionDriver,
   ExecutionPort,
   InvocationOutcome,
+  ObservationCommitPort,
+  ObservationCommitRequestV1,
   ProposedTurn,
   ReconciliationOutcome,
 } from '../src/runtime/execution_contract.js';
@@ -29,6 +31,7 @@ function wireFixture(
   onCommand: () => void,
   execution_driver?: ExecutionDriver,
   renderer?: Renderer,
+  observation_commit_port?: ObservationCommitPort,
 ) {
   const tree = makeEmptyTree();
   const commands = new TestCommandRegistry();
@@ -51,6 +54,7 @@ function wireFixture(
     provider,
     registry: builders,
     ...(execution_driver ? { execution_driver } : {}),
+    ...(observation_commit_port ? { observation_commit_port } : {}),
   });
   return { runtime, operations };
 }
@@ -103,6 +107,22 @@ const SUCCEEDED_RECEIPT: CommandReceipt = {
   call_id: 'call-1',
   result: { value: 1 },
 };
+const OBSERVATION_REQUEST: ObservationCommitRequestV1 = {
+  version: 1,
+  command_name: 'work.first',
+  envelope: MANAGED_ENVELOPE,
+  receipt: SUCCEEDED_RECEIPT,
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
 const REJECTED_RECEIPT: CommandReceipt = {
   kind: 'rejected',
   call_id: 'call-2',
@@ -124,6 +144,79 @@ class RecordingDriver implements ExecutionDriver {
 }
 
 describe('ExecutionPort generation boundary', () => {
+  it('does not begin the next generation until observation durable commit resolves', async () => {
+    const provider = new MockProvider([{}]);
+    const pending = deferred<Awaited<ReturnType<ObservationCommitPort['commit_observation']>>>();
+    const port: ObservationCommitPort = {
+      commit_observation: () => pending.promise,
+      assert_generation_ready: async () => undefined,
+    };
+    const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
+
+    const commit = runtime.commit_observation(OBSERVATION_REQUEST);
+    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(provider.turns_consumed).toBe(0);
+    pending.resolve({
+      version: 1,
+      objective_id: 'objective-1',
+      run_id: 'run-1',
+      turn_id: 'turn-1',
+      call_id: 'call-1',
+      observation_event_id: 'event-observation-1',
+      journal_seq: 4,
+      committed: true,
+    });
+
+    await expect(commit).resolves.toMatchObject({ call_id: 'call-1', committed: true });
+    await expect(generation).resolves.toMatchObject({ kind: 'idle', turn_id: 'turn-2' });
+    expect(provider.turns_consumed).toBe(1);
+  });
+
+  it('fail-stops generation after observation durable commit rejects', async () => {
+    const provider = new MockProvider([{}]);
+    const pending = deferred<Awaited<ReturnType<ObservationCommitPort['commit_observation']>>>();
+    const port: ObservationCommitPort = {
+      commit_observation: () => pending.promise,
+      assert_generation_ready: async () => undefined,
+    };
+    const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
+
+    const commit = runtime.commit_observation(OBSERVATION_REQUEST);
+    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+    pending.reject(new Error('journal datasync failed'));
+
+    await expect(commit).rejects.toThrow('journal datasync failed');
+    await expect(generation).rejects.toThrow('journal datasync failed');
+    expect(provider.turns_consumed).toBe(0);
+  });
+
+  it('fail-stops when the observation port returns a receipt bound to another call', async () => {
+    const provider = new MockProvider([{}]);
+    const port: ObservationCommitPort = {
+      commit_observation: async () => ({
+        version: 1,
+        objective_id: 'objective-1',
+        run_id: 'run-1',
+        turn_id: 'turn-1',
+        call_id: 'other-call',
+        observation_event_id: 'event-observation-1',
+        journal_seq: 4,
+        committed: true,
+      }),
+      assert_generation_ready: async () => undefined,
+    };
+    const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
+
+    const commit = runtime.commit_observation(OBSERVATION_REQUEST);
+    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+
+    await expect(commit).rejects.toThrow('observation commit receipt binding mismatch');
+    await expect(generation).rejects.toThrow('observation commit receipt binding mismatch');
+    expect(provider.turns_consumed).toBe(0);
+  });
+
   it('returns ordered proposed calls without executing command handlers', async () => {
     let executions = 0;
     const runtime = wire(
@@ -298,7 +391,7 @@ describe('managed execution outcome contracts', () => {
       runtime.authorize_command(MANAGED_CALL, MANAGED_ENVELOPE),
       runtime.execute_command(MANAGED_CALL, MANAGED_ENVELOPE, MANAGED_GRANT),
       runtime.reconcile_command(MANAGED_CALL, MANAGED_ENVELOPE),
-      runtime.commit_observation(SUCCEEDED_RECEIPT),
+      runtime.commit_observation(OBSERVATION_REQUEST),
     ];
 
     const outcomes = await Promise.allSettled(calls);

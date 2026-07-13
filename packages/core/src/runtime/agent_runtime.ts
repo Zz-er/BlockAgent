@@ -59,13 +59,14 @@ import { combineResults, validateAgainstSchema } from '../app/contracts.js';
 import type {
   AuthorizationGrant,
   AuthorizationOutcome,
-  CommandReceipt,
   ExecutionDriver,
   ExecutionPort,
   GenerateTurnInput,
   InvocationEnvelopeV1,
   InvocationOutcome,
-  ObservationCommitReceipt,
+  ObservationCommitPort,
+  ObservationCommitReceiptV1,
+  ObservationCommitRequestV1,
   ProposedCall,
   ProposedTurn,
   ReconciliationOutcome,
@@ -160,6 +161,7 @@ export interface AgentRuntimeOptions {
   root_name?: BlockName;
   /** Optional managed execution owner. Omit to retain the legacy Core loop. */
   execution_driver?: ExecutionDriver;
+  observation_commit_port?: ObservationCommitPort;
 }
 
 /** The block name the runtime writes commands-only rejection feedback to (§4.2). */
@@ -267,6 +269,7 @@ export class AgentRuntime implements ExecutionPort {
   private readonly root_name: BlockName;
   private readonly tool_catalog: (() => ToolCatalog) | undefined;
   private readonly execution_driver: ExecutionDriver | undefined;
+  private readonly observation_commit_port: ObservationCommitPort | undefined;
 
   /** UI subscribers on the thinking channel (§4.3). */
   private readonly thinking_listeners = new Set<ThinkingListener>();
@@ -368,6 +371,9 @@ export class AgentRuntime implements ExecutionPort {
    * per wake alongside `wake_signatures`.
    */
   private stall_turns = 0;
+  private observation_barrier: Promise<void> = Promise.resolve();
+  private observation_failed = false;
+  private observation_failure: unknown;
 
   constructor(opts: AgentRuntimeOptions) {
     this.ops = opts.operations;
@@ -380,6 +386,7 @@ export class AgentRuntime implements ExecutionPort {
     this.root_name = opts.root_name ?? DEFAULT_ROOT_NAME;
     this.tool_catalog = opts.tool_catalog;
     this.execution_driver = opts.execution_driver;
+    this.observation_commit_port = opts.observation_commit_port;
 
     // B1 (CM-5): register the runtime's commands-only feedback system builder AFTER all
     // state fields exist (it closes over `this.pending_feedback`). It belongs to no
@@ -648,6 +655,8 @@ export class AgentRuntime implements ExecutionPort {
   }
 
   private async generateTurnInternal(input: GenerateTurnInput): Promise<InternalGeneratedTurn> {
+    await this.observation_barrier;
+    if (this.observation_failed) throw this.observation_failure;
     const snapshot = this.ops.snapshot();
     const prompt = await this.renderer.render(snapshot);
     this.pending_feedback = null;
@@ -743,8 +752,29 @@ export class AgentRuntime implements ExecutionPort {
     throw managedExecutionUnavailable();
   }
 
-  async commit_observation(_receipt: CommandReceipt): Promise<ObservationCommitReceipt> {
-    throw managedExecutionUnavailable();
+  commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1> {
+    if (this.observation_commit_port === undefined) {
+      return Promise.reject(managedExecutionUnavailable());
+    }
+    let snapshot: ObservationCommitRequestV1;
+    try {
+      snapshot = structuredClone(request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.observation_barrier.then(async () => {
+      if (this.observation_failed) throw this.observation_failure;
+      const receipt = await this.observation_commit_port!.commit_observation(snapshot);
+      return validateObservationCommitReceipt(receipt, snapshot);
+    });
+    this.observation_barrier = result.then(
+      () => undefined,
+      (error) => {
+        this.observation_failed = true;
+        this.observation_failure = error;
+      },
+    );
+    return result;
   }
 
   /**
@@ -1562,6 +1592,46 @@ const UNKNOWN_WAKE: WakeEvent = { kind: 'app_event', source: 'unknown' };
 
 function managedExecutionUnavailable(): Error {
   return new Error('managed command execution adapters are not available in Core');
+}
+
+function validateObservationCommitReceipt(
+  receipt: ObservationCommitReceiptV1,
+  request: ObservationCommitRequestV1,
+): ObservationCommitReceiptV1 {
+  if (typeof receipt !== 'object' || receipt === null || Array.isArray(receipt)
+      || Object.getPrototypeOf(receipt) !== Object.prototype) {
+    throw new Error('observation commit receipt must be a plain object');
+  }
+  const expectedKeys = [
+    'version', 'objective_id', 'run_id', 'turn_id', 'call_id',
+    'observation_event_id', 'journal_seq', 'committed',
+  ];
+  const descriptors = Object.getOwnPropertyDescriptors(receipt);
+  if (Object.getOwnPropertySymbols(receipt).length > 0
+      || Object.keys(receipt).length !== expectedKeys.length) {
+    throw new Error('observation commit receipt has an invalid shape');
+  }
+  for (const key of expectedKeys) {
+    const descriptor = descriptors[key];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)
+        || descriptor.value === undefined) {
+      throw new Error(`observation commit receipt.${key} is invalid`);
+    }
+  }
+  if (receipt.version !== 1 || receipt.committed !== true
+      || typeof receipt.observation_event_id !== 'string'
+      || receipt.observation_event_id.trim().length === 0
+      || !Number.isSafeInteger(receipt.journal_seq) || receipt.journal_seq <= 0) {
+    throw new Error('observation commit receipt has invalid durable metadata');
+  }
+  const envelope = request.envelope;
+  if (receipt.objective_id !== envelope.objective_id
+      || receipt.run_id !== envelope.run_id
+      || receipt.turn_id !== envelope.turn_id
+      || receipt.call_id !== envelope.call_id) {
+    throw new Error('observation commit receipt binding mismatch');
+  }
+  return Object.freeze(structuredClone(receipt));
 }
 
 /**
