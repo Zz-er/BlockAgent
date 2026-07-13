@@ -5,6 +5,8 @@ import type {
   ObjectiveAdmissionV1,
 } from '@block-agent/core/runtime/execution_contract.js';
 import { ExecutionJournal } from '../src/journal.js';
+import type { ExecutionJournalOptions } from '../src/journal.js';
+import { createExecutionState } from '../src/model.js';
 
 const SUBJECT = {
   authority: 'organization-node',
@@ -62,6 +64,30 @@ function deterministicJournal(): ExecutionJournal {
 }
 
 describe('ExecutionJournal admission', () => {
+  it('derives replay authority from events even when an untyped caller supplies forged state', async () => {
+    const source = deterministicJournal();
+    await source.admit(admission());
+    const forgedState = {
+      ...createExecutionState(),
+      journal_id: 'journal-1',
+      seq: 1,
+      hash: 'hash-1',
+    };
+    const options: ExecutionJournalOptions = {
+      journal_id: 'journal-1',
+      create_id: () => 'unused',
+      hash_event: (event) => `hash-${event.seq}`,
+      initial_events: source.events,
+      // @ts-expect-error Published replay authority cannot be supplied by callers.
+      initial_state: forgedState,
+    };
+
+    const replayed = new ExecutionJournal(options);
+
+    expect(Object.keys(replayed.state.objectives)).toEqual(['objective-1']);
+    expect(Object.keys(replayed.state.triggers)).toEqual(['trigger-1']);
+  });
+
   it('atomically creates the first Objective and Trigger in one objective.admitted event', async () => {
     const journal = deterministicJournal();
 

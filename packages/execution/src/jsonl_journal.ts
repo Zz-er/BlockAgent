@@ -9,7 +9,6 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import process from 'node:process';
 
 import type {
   ObjectiveAdmissionReceipt,
@@ -92,11 +91,6 @@ interface WriterLock {
   release(): Promise<void>;
 }
 
-interface SnapshotCheckpoint {
-  cursor: number;
-  state: ExecutionState;
-}
-
 export function createNodeJournalIo(): JournalIo {
   return {
     mkdir: async (path) => { await mkdir(path, { recursive: true }); },
@@ -121,20 +115,6 @@ export function createNodeJournalIo(): JournalIo {
         await handle.sync();
       } finally {
         await handle.close();
-      }
-    },
-  };
-}
-
-export function createBestEffortJournalIo(): JournalIo {
-  const strict = createNodeJournalIo();
-  return {
-    ...strict,
-    syncDirectory: async (path) => {
-      try {
-        await strict.syncDirectory(path);
-      } catch (error) {
-        if (!isUnsupportedWindowsDirectorySync(error)) throw error;
       }
     },
   };
@@ -165,7 +145,6 @@ export class JsonlExecutionJournal {
   #closePromise: Promise<void> | undefined;
   #closed = false;
   #snapshotCursor: number;
-  readonly #replayedEventCount: number;
 
   private constructor(options: {
     directory: string;
@@ -174,7 +153,6 @@ export class JsonlExecutionJournal {
     lock: WriterLock;
     journal: ExecutionJournal;
     snapshotCursor: number;
-    replayedEventCount: number;
   }) {
     this.#directory = options.directory;
     this.#journalPath = join(options.directory, 'journal.jsonl');
@@ -185,7 +163,6 @@ export class JsonlExecutionJournal {
     this.#lock = options.lock;
     this.#journal = options.journal;
     this.#snapshotCursor = options.snapshotCursor;
-    this.#replayedEventCount = options.replayedEventCount;
   }
 
   static async open(
@@ -215,17 +192,12 @@ export class JsonlExecutionJournal {
         await file.datasync();
       }
       const events = parseAndVerifyJournal(raw.subarray(0, completeLength), options.journal_id);
-      const checkpoint = await validatedSnapshotCheckpoint(
+      const snapshotCursor = await validatedSnapshotCursor(
         io,
         join(canonicalDirectory, 'snapshot.json'),
         options.journal_id,
         events,
       );
-      let replayState = checkpoint?.state ?? createExecutionState();
-      const replayStart = checkpoint?.cursor ?? 0;
-      for (const event of events.slice(replayStart)) {
-        replayState = reduceExecutionEvent(replayState, event);
-      }
       const createId = options.create_id ?? ((kind: ExecutionIdKind) => `${kind}-${randomUUID()}`);
       let appendOffset = completeLength;
       let owner: JsonlExecutionJournal | undefined;
@@ -234,7 +206,6 @@ export class JsonlExecutionJournal {
         create_id: createId,
         hash_event: (event) => hashJournalRecord(event as unknown as Record<string, unknown>),
         initial_events: events,
-        initial_state: replayState,
         persist_event: async (event) => {
           if (owner === undefined) throw new Error('journal persistence owner is unavailable');
           if (owner.#poisoned !== null) {
@@ -257,8 +228,7 @@ export class JsonlExecutionJournal {
         file,
         lock,
         journal,
-        snapshotCursor: checkpoint?.cursor ?? 0,
-        replayedEventCount: events.length - replayStart,
+        snapshotCursor,
       });
       return owner;
     } catch (error) {
@@ -281,11 +251,6 @@ export class JsonlExecutionJournal {
   get snapshotCursor(): number {
     this.assertAuthoritative();
     return this.#snapshotCursor;
-  }
-
-  get replayedEventCount(): number {
-    this.assertAuthoritative();
-    return this.#replayedEventCount;
   }
 
   admit(admission: ObjectiveAdmissionV1): Promise<ObjectiveAdmissionReceipt> {
@@ -508,18 +473,18 @@ function exactRecord<const Keys extends readonly string[]>(
   return record as Record<Keys[number], unknown>;
 }
 
-async function validatedSnapshotCheckpoint(
+async function validatedSnapshotCursor(
   io: JournalIo,
   path: string,
   journalId: string,
   events: readonly ExecutionEventEnvelopeV1[],
-): Promise<SnapshotCheckpoint | null> {
+): Promise<number> {
   let bytes: Buffer;
   try {
     bytes = await io.readFile(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    return null;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
   }
   try {
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -559,9 +524,9 @@ async function validatedSnapshotCheckpoint(
     if (canonicalJournalJson(state) !== canonicalJournalJson(expectedState)) {
       throw new Error('snapshot state does not equal reducer state at cursor');
     }
-    return { cursor, state: immutableClone(state) };
+    return cursor;
   } catch {
-    return null;
+    return 0;
   }
 }
 
@@ -590,9 +555,4 @@ async function acquireWriterLock(directory: string): Promise<WriterLock> {
       }
     },
   };
-}
-
-function isUnsupportedWindowsDirectorySync(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return process.platform === 'win32' && (code === 'EPERM' || code === 'EINVAL');
 }

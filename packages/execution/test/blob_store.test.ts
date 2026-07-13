@@ -7,6 +7,7 @@ import process from 'node:process';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { ContextBlobStore } from '../src/blob_store.js';
+import type { ContextBlobStoreOptions } from '../src/blob_store.js';
 
 const roots: string[] = [];
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
@@ -18,8 +19,17 @@ async function root() {
 }
 
 function store(path: string, options: Parameters<typeof ContextBlobStore.open>[1] = {}) {
-  return ContextBlobStore.open(path, { directoryDurability: 'best-effort', ...options });
+  return ContextBlobStore.open(path, {
+    io: { syncDirectoryStrict: async () => undefined },
+    ...options,
+  });
 }
+
+const forbiddenBestEffortOptions: ContextBlobStoreOptions = {
+  // @ts-expect-error Production blob authority has no best-effort durability mode.
+  directoryDurability: 'best-effort',
+};
+void forbiddenBestEffortOptions;
 
 function deferred() {
   let resolve!: () => void;

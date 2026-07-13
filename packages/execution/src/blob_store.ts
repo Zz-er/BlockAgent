@@ -12,7 +12,6 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import process from 'node:process';
 
 export interface ContextBlobRef {
   sha256: string;
@@ -22,7 +21,11 @@ export interface ContextBlobRef {
 export interface ContextBlobStoreOptions {
   credentialGuard?: (bytes: Uint8Array) => boolean;
   beforePublish?: (temporaryPath: string, finalPath: string) => Promise<void>;
-  directoryDurability?: 'strict' | 'best-effort';
+  io?: BlobStoreIo;
+}
+
+export interface BlobStoreIo {
+  syncDirectoryStrict(path: string): Promise<void>;
 }
 
 export class ContextBlobStore {
@@ -30,13 +33,13 @@ export class ContextBlobStore {
   readonly #credentialGuard: ((bytes: Uint8Array) => boolean) | undefined;
   readonly #beforePublish:
     ((temporaryPath: string, finalPath: string) => Promise<void>) | undefined;
-  readonly #directoryDurability: 'strict' | 'best-effort';
+  readonly #io: BlobStoreIo;
 
   private constructor(directory: string, options: ContextBlobStoreOptions) {
     this.#directory = directory;
     this.#credentialGuard = options.credentialGuard;
     this.#beforePublish = options.beforePublish;
-    this.#directoryDurability = options.directoryDurability ?? 'strict';
+    this.#io = options.io ?? createNodeBlobStoreIo();
   }
 
   static async open(
@@ -122,14 +125,7 @@ export class ContextBlobStore {
   }
 
   private async syncDirectory(): Promise<void> {
-    try {
-      await syncDirectoryStrict(this.#directory);
-    } catch (error) {
-      if (this.#directoryDurability !== 'best-effort'
-          || !isUnsupportedWindowsDirectorySync(error)) {
-        throw error;
-      }
-    }
+    await this.#io.syncDirectoryStrict(this.#directory);
   }
 
   private async cleanupTemporaryFiles(): Promise<void> {
@@ -207,13 +203,17 @@ function containsCredentialKey(value: unknown): boolean {
   ));
 }
 
-async function syncDirectoryStrict(directory: string): Promise<void> {
-  const handle = await open(directory, fsConstants.O_RDONLY);
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+export function createNodeBlobStoreIo(): BlobStoreIo {
+  return {
+    syncDirectoryStrict: async (directory) => {
+      const handle = await open(directory, fsConstants.O_RDONLY);
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+    },
+  };
 }
 
 interface SqliteLease {
@@ -259,9 +259,4 @@ async function removeLeaseFiles(path: string): Promise<void> {
     rm(`${path}-wal`, { force: true }),
     rm(`${path}-shm`, { force: true }),
   ]);
-}
-
-function isUnsupportedWindowsDirectorySync(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return process.platform === 'win32' && (code === 'EPERM' || code === 'EINVAL');
 }

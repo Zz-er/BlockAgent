@@ -29,7 +29,6 @@ export interface ExecutionJournalOptions {
   create_id: (kind: ExecutionIdKind) => string;
   hash_event: (event: UnhashedExecutionEventEnvelopeV1) => string;
   initial_events?: readonly ExecutionEventEnvelopeV1[];
-  initial_state?: ExecutionState;
   persist_event?: (
     event: ExecutionEventEnvelopeV1,
     nextState: ExecutionState,
@@ -46,21 +45,6 @@ export class ExecutionJournal {
     assertNonEmpty(options.journal_id, 'journal_id');
     this.#options = Object.freeze({ ...options });
     const initialEvents = options.initial_events ?? [];
-    if (options.initial_state !== undefined) {
-      const initialState = immutableClone(options.initial_state);
-      const immutableEvents = initialEvents.map((event) => immutableClone(event));
-      const expectedJournalId = immutableEvents.length === 0 ? null : options.journal_id;
-      if (initialState.journal_id !== expectedJournalId) {
-        throw new Error('initial replay state journal_id does not match journal options');
-      }
-      if (initialState.seq !== immutableEvents.length
-          || initialState.hash !== (immutableEvents.at(-1)?.hash ?? null)) {
-        throw new Error('initial replay state does not match event history');
-      }
-      this.#state = initialState;
-      this.#events = Object.freeze(immutableEvents);
-      return;
-    }
     for (const event of initialEvents) {
       const immutableEvent = immutableClone(event);
       this.#state = reduceExecutionEvent(this.#state, immutableEvent);

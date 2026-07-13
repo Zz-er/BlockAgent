@@ -7,10 +7,25 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   JsonlExecutionJournal,
-  createBestEffortJournalIo,
+  createNodeJournalIo,
 } from '../src/jsonl_journal.js';
+import type { JournalIo } from '../src/jsonl_journal.js';
 
 const roots: string[] = [];
+function createTestJournalIo(): JournalIo {
+  const strict = createNodeJournalIo();
+  return {
+    ...strict,
+    syncDirectory: async (path) => {
+      try {
+        await strict.syncDirectory(path);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error;
+      }
+    },
+  };
+}
 afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))));
 
 async function root() {
@@ -57,14 +72,14 @@ describe('journal child process crash barriers', () => {
     await phase(holder, 'locked');
     await expect(JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     }))
       .rejects.toThrow('already has a live writer');
     await kill(holder);
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     await recovered.close();
   });
@@ -102,7 +117,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
@@ -116,7 +131,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect(recovered.state.seq).toBe(1);
     expect(recovered.events).toHaveLength(1);
@@ -134,7 +149,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
@@ -148,7 +163,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect([0, 1]).toContain(recovered.state.seq);
     if (recovered.state.seq === 1) expect(recovered.events).toHaveLength(1);
@@ -163,7 +178,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect(recovered.snapshotCursor).toBe(1);
     expect(recovered.state.seq).toBe(1);
@@ -178,7 +193,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect(recovered.snapshotCursor).toBe(0);
     expect(recovered.state.seq).toBe(1);
@@ -193,7 +208,7 @@ describe('journal child process crash barriers', () => {
 
     const recovered = await JsonlExecutionJournal.open(path, {
       journal_id: 'journal-1',
-      io: createBestEffortJournalIo(),
+      io: createTestJournalIo(),
     });
     expect([0, 1]).toContain(recovered.snapshotCursor);
     expect(recovered.state.seq).toBe(1);

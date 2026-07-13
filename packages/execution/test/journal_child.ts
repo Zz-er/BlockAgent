@@ -5,7 +5,6 @@ import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_c
 import { ContextBlobStore } from '../src/blob_store.js';
 import {
   JsonlExecutionJournal,
-  createBestEffortJournalIo,
   createNodeJournalIo,
 } from '../src/jsonl_journal.js';
 import type { JournalIo } from '../src/jsonl_journal.js';
@@ -15,7 +14,7 @@ if (root === undefined || mode === undefined) throw new Error('root and mode are
 
 if (mode === 'blob-temp') {
   const store = await ContextBlobStore.open(root, {
-    directoryDurability: 'best-effort',
+    io: { syncDirectoryStrict: async () => undefined },
     beforePublish: async () => {
       process.send?.({ phase: 'blob-temp-synced' });
       await new Promise<void>(() => { setInterval(() => undefined, 1_000); });
@@ -33,10 +32,24 @@ const admission: ObjectiveAdmissionV1 = {
   completion_contract: { version: 1, mode: 'task', requirements: [] },
 };
 const counters = { objective: 0, trigger: 0, event: 0 };
+const createTestJournalIo = (): JournalIo => {
+  const strict = createNodeJournalIo();
+  return {
+    ...strict,
+    syncDirectory: async (path) => {
+      try {
+        await strict.syncDirectory(path);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error;
+      }
+    },
+  };
+};
 const options = (io?: JournalIo) => ({
   journal_id: 'journal-1',
   create_id: (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`,
-  io: io ?? createBestEffortJournalIo(),
+  io: io ?? createTestJournalIo(),
 });
 const holdProcess = () => new Promise<void>(() => { setInterval(() => undefined, 1_000); });
 
@@ -61,7 +74,7 @@ if (mode === 'partial-tail') {
   let journal = await JsonlExecutionJournal.open(root, options());
   await journal.admit(admission);
   await journal.close();
-  const base = createBestEffortJournalIo();
+  const base = createTestJournalIo();
   const io: JournalIo = {
     ...base,
     openFile: async (path, flags) => {
@@ -90,7 +103,7 @@ if (mode === 'repair-before-sync' || mode === 'repair-after-sync') {
   await initial.admit(admission);
   await initial.close();
   await appendFile(`${root}/journal.jsonl`, '{"partial":');
-  const repairBase = createBestEffortJournalIo();
+  const repairBase = createTestJournalIo();
   let truncated = false;
   const repairIo: JournalIo = {
     ...repairBase,
@@ -121,7 +134,7 @@ if (mode === 'repair-before-sync' || mode === 'repair-after-sync') {
 }
 
 if (mode === 'append-before-sync') {
-  const appendBase = createBestEffortJournalIo();
+  const appendBase = createTestJournalIo();
   const appendIo: JournalIo = {
     ...appendBase,
     openFile: async (path, flags) => {
@@ -141,7 +154,7 @@ if (mode === 'append-before-sync') {
   throw new Error('append sync barrier unexpectedly completed');
 }
 
-const base = createBestEffortJournalIo();
+const base = createTestJournalIo();
 let snapshotRenamed = false;
 const snapshotIo = mode === 'snapshot-before-rename' || mode === 'snapshot-before-dir-sync'
   ? {

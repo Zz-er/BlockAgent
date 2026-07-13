@@ -7,10 +7,10 @@ import process from 'node:process';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_contract.js';
+import * as journalApi from '../src/jsonl_journal.js';
 import {
   JsonlExecutionJournal,
   canonicalJournalJson,
-  createBestEffortJournalIo,
   createNodeJournalIo,
   hashJournalRecord,
 } from '../src/jsonl_journal.js';
@@ -51,13 +51,28 @@ async function open(root: string, overrides: Partial<Parameters<typeof JsonlExec
   return JsonlExecutionJournal.open(root, {
     journal_id: 'journal-1',
     create_id: ids(),
-    io: createBestEffortJournalIo(),
+    io: createTestJournalIo(),
     ...overrides,
   });
 }
 
+function createTestJournalIo(): JournalIo {
+  const strict = createNodeJournalIo();
+  return {
+    ...strict,
+    syncDirectory: async (path) => {
+      try {
+        await strict.syncDirectory(path);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error;
+      }
+    },
+  };
+}
+
 function wrappedIo(overrides: Partial<JournalIo>): JournalIo {
-  return { ...createBestEffortJournalIo(), ...overrides };
+  return { ...createTestJournalIo(), ...overrides };
 }
 
 function deferred() {
@@ -80,7 +95,7 @@ function snapshotHash(snapshot: Record<string, unknown>): string {
 describe('JsonlExecutionJournal append and replay', () => {
   it('syncs the journal directory before a newly opened authority is returned', async () => {
     const root = await tempRoot();
-    const base = createBestEffortJournalIo();
+    const base = createTestJournalIo();
     let directorySyncs = 0;
     const io = wrappedIo({
       syncDirectory: async (path) => {
@@ -106,16 +121,13 @@ describe('JsonlExecutionJournal append and replay', () => {
     }
   });
 
-  it('names best-effort directory durability explicitly', async () => {
-    const root = await tempRoot();
-    const bestEffort = createBestEffortJournalIo();
-
-    await expect(bestEffort.syncDirectory(root)).resolves.toBeUndefined();
+  it('does not export a best-effort authority IO implementation', () => {
+    expect(journalApi).not.toHaveProperty('createBestEffortJournalIo');
   });
 
   it('rejects an invalid candidate with the reducer before writing any bytes', async () => {
     const root = await tempRoot();
-    const base = createBestEffortJournalIo();
+    const base = createTestJournalIo();
     let writes = 0;
     const io = wrappedIo({
       openFile: async (path, flags) => {
@@ -406,7 +418,7 @@ describe('JsonlExecutionJournal append and replay', () => {
     await first.close();
     const path = join(root, 'journal.jsonl');
     await writeFile(path, `${await readFile(path, 'utf8')}{"partial":`);
-    const base = createBestEffortJournalIo();
+    const base = createTestJournalIo();
     const phases: string[] = [];
     let repaired = false;
     const io = wrappedIo({
@@ -437,7 +449,28 @@ describe('JsonlExecutionJournal append and replay', () => {
 });
 
 describe('JsonlExecutionJournal snapshots', () => {
-  it('uses a semantically validated snapshot checkpoint and reduces only its tail', async () => {
+  it('fails startup when reading an existing snapshot returns an IO error', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await journal.admit(ADMISSION);
+    await journal.writeSnapshot();
+    await journal.close();
+    const base = createTestJournalIo();
+    const io = wrappedIo({
+      readFile: async (path) => {
+        if (path.endsWith('snapshot.json')) {
+          const error = new Error('snapshot device fault') as NodeJS.ErrnoException;
+          error.code = 'EIO';
+          throw error;
+        }
+        return base.readFile(path);
+      },
+    });
+
+    await expect(open(root, { io })).rejects.toThrow('snapshot device fault');
+  });
+
+  it('uses a semantically validated snapshot as a consistency checkpoint', async () => {
     const root = await tempRoot();
     const journal = await open(root);
     await journal.admit(ADMISSION);
@@ -448,7 +481,7 @@ describe('JsonlExecutionJournal snapshots', () => {
     const replayed = await open(root);
 
     expect(replayed.snapshotCursor).toBe(1);
-    expect(replayed.replayedEventCount).toBe(1);
+    expect(replayed).not.toHaveProperty('replayedEventCount');
     expect(replayed.state.seq).toBe(2);
     await replayed.close();
   });
@@ -499,7 +532,7 @@ describe('JsonlExecutionJournal snapshots', () => {
 
   it('publishes temp full-write, file sync, rename, then parent-directory sync', async () => {
     const root = await tempRoot();
-    const base = createBestEffortJournalIo();
+    const base = createTestJournalIo();
     const phases: string[] = [];
     const io = wrappedIo({
       openFile: async (path, flags) => {
@@ -570,7 +603,7 @@ describe('JsonlExecutionJournal snapshots', () => {
     'does not claim snapshot durability when %s fails',
     async (phase) => {
       const root = await tempRoot();
-      const base = createBestEffortJournalIo();
+      const base = createTestJournalIo();
       let directorySyncs = 0;
       const io = wrappedIo({
         openFile: async (path, flags) => {
