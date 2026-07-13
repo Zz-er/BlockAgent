@@ -6,8 +6,10 @@ import type {
 import {
   EXECUTION_FORMAT_VERSION,
   admissionFingerprint,
+  assertCompatibleDeliveryBinding,
   canonicalObjectiveKey,
   createExecutionState,
+  immutableClone,
   normalizeAdmission,
   reduceExecutionEvent,
   unionCompletionContracts,
@@ -29,18 +31,33 @@ export interface ExecutionJournalOptions {
 }
 
 export class ExecutionJournal {
-  readonly events: ExecutionEventEnvelopeV1[] = [];
-  state: ExecutionState = createExecutionState();
+  #events: readonly ExecutionEventEnvelopeV1[] = Object.freeze([]);
+  #state: ExecutionState = createExecutionState();
+  #admissionQueue: Promise<void> = Promise.resolve();
+  readonly #options: ExecutionJournalOptions;
 
-  private admissionQueue: Promise<void> = Promise.resolve();
-
-  constructor(private readonly options: ExecutionJournalOptions) {
+  constructor(options: ExecutionJournalOptions) {
     assertNonEmpty(options.journal_id, 'journal_id');
+    this.#options = Object.freeze({ ...options });
+  }
+
+  get events(): readonly ExecutionEventEnvelopeV1[] {
+    return this.#events;
+  }
+
+  get state(): ExecutionState {
+    return this.#state;
   }
 
   admit(admission: ObjectiveAdmissionV1): Promise<ObjectiveAdmissionReceipt> {
-    const result = this.admissionQueue.then(() => this.admitSerialized(admission));
-    this.admissionQueue = result.then(() => undefined, () => undefined);
+    let admissionSnapshot: ObjectiveAdmissionV1;
+    try {
+      admissionSnapshot = immutableClone(admission);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.#admissionQueue.then(() => this.admitSerialized(admissionSnapshot));
+    this.#admissionQueue = result.then(() => undefined, () => undefined);
     return result;
   }
 
@@ -66,7 +83,7 @@ export class ExecutionJournal {
     }
 
     const objective_id = this.createId('objective', 'objective_id');
-    const trigger_id = this.options.create_id('trigger');
+    const trigger_id = this.#options.create_id('trigger');
     assertNonEmpty(trigger_id, 'trigger_id');
     const objective: ObjectiveRecord = {
       objective_id,
@@ -88,7 +105,7 @@ export class ExecutionJournal {
     };
     const unhashed: UnhashedExecutionEventEnvelopeV1 = {
       format_version: EXECUTION_FORMAT_VERSION,
-      journal_id: this.options.journal_id,
+      journal_id: this.#options.journal_id,
       seq: this.state.seq + 1,
       event_id: this.createId('event', 'event_id'),
       aggregate_id: objective_id,
@@ -109,21 +126,32 @@ export class ExecutionJournal {
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(objective.state)) {
       throw new Error('terminal Objective cannot accept another Trigger');
     }
-    const completion = unionCompletionContracts(objective.completion, admission.completion_contract);
+    if (objective.terminal_run_id !== undefined) {
+      throw new Error('Objective is sealed for terminal publication');
+    }
+    const status = admission.source_revision > objective.admitted_source_revision
+      ? 'accepted'
+      : 'stale';
+    const completion = status === 'accepted'
+      ? unionCompletionContracts(objective.completion, admission.completion_contract)
+      : objective.completion;
+    if (status === 'stale') {
+      assertCompatibleDeliveryBinding(objective.completion, admission.completion_contract);
+    }
     const trigger_id = this.createId('trigger', 'trigger_id');
     const trigger: TriggerRecord = {
       trigger_id,
       delivery_dedupe_key: admission.delivery_dedupe_key,
       objective_id,
       source_revision: admission.source_revision,
-      status: admission.source_revision > objective.admitted_source_revision ? 'accepted' : 'stale',
+      status,
       ...(admission.delivery_binding_ref === undefined
         ? {}
         : { delivery_binding_ref: admission.delivery_binding_ref }),
     };
     const unhashed: UnhashedExecutionEventEnvelopeV1 = {
       format_version: EXECUTION_FORMAT_VERSION,
-      journal_id: this.options.journal_id,
+      journal_id: this.#options.journal_id,
       seq: this.state.seq + 1,
       event_id: this.createId('event', 'event_id'),
       aggregate_id: objective_id,
@@ -136,18 +164,19 @@ export class ExecutionJournal {
   }
 
   private createId(kind: ExecutionIdKind, field: string): string {
-    const id = this.options.create_id(kind);
+    const id = this.#options.create_id(kind);
     assertNonEmpty(id, field);
     return id;
   }
 
   private append(unhashed: UnhashedExecutionEventEnvelopeV1): void {
-    const hash = this.options.hash_event(unhashed);
+    const unpublished = immutableClone(unhashed);
+    const hash = this.#options.hash_event(unpublished);
     assertNonEmpty(hash, 'hash');
-    const event: ExecutionEventEnvelopeV1 = { ...unhashed, hash };
+    const event = immutableClone<ExecutionEventEnvelopeV1>({ ...unpublished, hash });
     const nextState = reduceExecutionEvent(this.state, event);
-    this.events.push(event);
-    this.state = nextState;
+    this.#events = Object.freeze([...this.#events, event]);
+    this.#state = nextState;
   }
 }
 

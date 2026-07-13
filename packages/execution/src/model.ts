@@ -50,6 +50,7 @@ export interface ObjectiveRecord {
   completion: CompletionContractV1;
   state: ObjectiveState;
   active_run_id?: string;
+  terminal_run_id?: string;
 }
 
 export interface TriggerRecord {
@@ -73,6 +74,8 @@ export interface RunRecord {
   started_at: string;
   deadline_at: string;
   stop_reason?: StopReason;
+  objective_disposition?: 'terminal' | 'retryable';
+  /** V1 run.started begins at cursor 0; recovery may only advance it in later recovery events. */
   recovery_cursor: number;
 }
 
@@ -100,6 +103,7 @@ export interface RunTerminalEvent {
   run_id: string;
   state: Extract<RunState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
   stop_reason: StopReason;
+  objective_disposition: 'terminal' | 'retryable';
 }
 
 export interface ObjectiveTerminalEvent {
@@ -133,6 +137,7 @@ export interface ExecutionState {
   journal_id: string | null;
   seq: number;
   hash: string | null;
+  event_ids: Readonly<Record<string, true>>;
   objectives: Readonly<Record<string, ObjectiveRecord>>;
   triggers: Readonly<Record<string, TriggerRecord>>;
   runs: Readonly<Record<string, RunRecord>>;
@@ -142,17 +147,31 @@ export interface ExecutionState {
 }
 
 export function createExecutionState(): ExecutionState {
-  return {
+  return immutableClone({
     journal_id: null,
     seq: 0,
     hash: null,
+    event_ids: {},
     objectives: {},
     triggers: {},
     runs: {},
     objective_ids_by_canonical_key: {},
     trigger_ids_by_delivery_dedupe_key: {},
     admission_fingerprints_by_delivery_dedupe_key: {},
+  });
+}
+
+export function immutableClone<T>(value: T): T {
+  const clone = structuredClone(value);
+  const seen = new WeakSet<object>();
+  const freeze = (current: unknown): void => {
+    if (typeof current !== 'object' || current === null || seen.has(current)) return;
+    seen.add(current);
+    for (const nested of Object.values(current)) freeze(nested);
+    Object.freeze(current);
   };
+  freeze(clone);
+  return clone;
 }
 
 export function canonicalObjectiveKey(subject: ObjectiveSubjectV1): string {
@@ -176,10 +195,29 @@ function assertRevision(value: unknown, field: string): asserts value is number 
   }
 }
 
+function assertZero(value: unknown, field: string): asserts value is 0 {
+  assertRevision(value, field);
+  if (value !== 0) throw new Error(`${field} must be 0 when a Run starts`);
+}
+
+function canonicalIsoMillis(value: unknown, field: string): number {
+  assertNonEmpty(value, field);
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== value) {
+    throw new Error(`${field} must be a canonical ISO timestamp with milliseconds`);
+  }
+  return timestamp;
+}
+
 function normalizeSubject(subject: ObjectiveSubjectV1, field: string): ObjectiveSubjectV1 {
   if (typeof subject !== 'object' || subject === null) {
     throw new Error(`${field} must be an object`);
   }
+  assertExactKeys(
+    subject as unknown as Record<string, unknown>,
+    ['authority', 'organization_id', 'object_type', 'object_id'],
+    field,
+  );
   assertNonEmpty(subject.authority, `${field}.authority`);
   assertNonEmpty(subject.object_type, `${field}.object_type`);
   assertNonEmpty(subject.object_id, `${field}.object_id`);
@@ -202,6 +240,18 @@ function normalizeRequirement(
   if (typeof requirement !== 'object' || requirement === null) {
     throw new Error(`${field} must be an object`);
   }
+  assertExactKeys(
+    requirement as unknown as Record<string, unknown>,
+    [
+      'requirement_id',
+      'kind',
+      'subject',
+      'minimum_source_revision',
+      'trusted_issuers',
+      'expected_state',
+    ],
+    field,
+  );
   assertNonEmpty(requirement.requirement_id, `${field}.requirement_id`);
   if (!['delivery_receipt', 'task_terminal', 'verification_receipt'].includes(requirement.kind)) {
     throw new Error(`${field}.kind is unsupported`);
@@ -233,6 +283,18 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
   if (typeof admission !== 'object' || admission === null) {
     throw new Error('admission must be an object');
   }
+  assertExactKeys(
+    admission as unknown as Record<string, unknown>,
+    [
+      'version',
+      'delivery_dedupe_key',
+      'canonical_subject',
+      'source_revision',
+      'completion_contract',
+      'delivery_binding_ref',
+    ],
+    'admission',
+  );
   if (admission.version !== 1) throw new Error('admission.version must be 1');
   assertNonEmpty(admission.delivery_dedupe_key, 'delivery_dedupe_key');
   assertRevision(admission.source_revision, 'source_revision');
@@ -241,6 +303,11 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
     throw new Error('completion_contract must be an object');
   }
   const contract = admission.completion_contract;
+  assertExactKeys(
+    contract as unknown as Record<string, unknown>,
+    ['version', 'mode', 'requirements', 'delivery_binding_ref'],
+    'completion_contract',
+  );
   if (contract.version !== 1) throw new Error('completion_contract.version must be 1');
   if (contract.mode !== 'reply' && contract.mode !== 'task') {
     throw new Error('completion_contract.mode is unsupported');
@@ -260,6 +327,7 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
       && admission.delivery_binding_ref !== contract.delivery_binding_ref) {
     throw new Error('admission delivery bindings conflict');
   }
+  const canonicalSubject = normalizeSubject(admission.canonical_subject, 'canonical_subject');
   const requirements = contract.requirements.map(normalizeRequirement);
   const seen = new Set<string>();
   for (const current of requirements) {
@@ -267,11 +335,14 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
       throw new Error(`duplicate requirement ID ${current.requirement_id}`);
     }
     seen.add(current.requirement_id);
+    if (!sameValue(current.subject, canonicalSubject)) {
+      throw new Error('completion requirement subject must equal canonical_subject');
+    }
   }
   return {
     version: 1,
     delivery_dedupe_key: admission.delivery_dedupe_key,
-    canonical_subject: normalizeSubject(admission.canonical_subject, 'canonical_subject'),
+    canonical_subject: canonicalSubject,
     source_revision: admission.source_revision,
     completion_contract: {
       version: 1,
@@ -303,9 +374,12 @@ export function unionCompletionContracts(
   if (current.mode !== incoming.mode) {
     throw new Error('completion mode conflicts with the existing Objective');
   }
-  if (current.delivery_binding_ref !== incoming.delivery_binding_ref) {
+  if (current.delivery_binding_ref !== undefined
+      && incoming.delivery_binding_ref !== undefined
+      && current.delivery_binding_ref !== incoming.delivery_binding_ref) {
     throw new Error('delivery binding conflicts with the existing Objective');
   }
+  const deliveryBinding = current.delivery_binding_ref ?? incoming.delivery_binding_ref;
   const requirements = [...current.requirements];
   const byId = new Map(requirements.map((requirement) => [requirement.requirement_id, requirement]));
   for (const requirement of incoming.requirements) {
@@ -323,14 +397,33 @@ export function unionCompletionContracts(
     version: 1,
     mode: current.mode,
     requirements,
-    ...(current.delivery_binding_ref === undefined
-      ? {}
-      : { delivery_binding_ref: current.delivery_binding_ref }),
+    ...(deliveryBinding === undefined ? {} : { delivery_binding_ref: deliveryBinding }),
   };
+}
+
+export function assertCompatibleDeliveryBinding(
+  current: CompletionContractV1,
+  incoming: CompletionContractV1,
+): void {
+  if (current.delivery_binding_ref !== undefined
+      && incoming.delivery_binding_ref !== undefined
+      && current.delivery_binding_ref !== incoming.delivery_binding_ref) {
+    throw new Error('delivery binding conflicts with the existing Objective');
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertExactKeys(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  field: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) throw new Error(`${field} has unknown key ${key}`);
+  }
 }
 
 function parseFormatVersion(value: unknown): { major: number; minor: number } {
@@ -340,6 +433,7 @@ function parseFormatVersion(value: unknown): { major: number; minor: number } {
     if (match !== null) return { major: Number(match[1]), minor: Number(match[2]) };
   }
   if (isRecord(value)) {
+    assertExactKeys(value, ['major', 'minor'], 'format_version');
     if (typeof value.major === 'number' && typeof value.minor === 'number') {
       return { major: value.major, minor: value.minor };
     }
@@ -347,8 +441,41 @@ function parseFormatVersion(value: unknown): { major: number; minor: number } {
   return { major: Number.NaN, minor: Number.NaN };
 }
 
-export function upcastExecutionEventEnvelope(input: unknown): ExecutionEventEnvelopeV1 {
+export interface UpcastedExecutionEventEnvelope {
+  readonly format_version: typeof EXECUTION_FORMAT_VERSION;
+  readonly journal_id: unknown;
+  readonly seq: unknown;
+  readonly event_id: unknown;
+  readonly aggregate_id: unknown;
+  readonly causation_id: unknown;
+  readonly payload: unknown;
+  readonly previous_hash: unknown;
+  readonly hash: unknown;
+}
+
+/**
+ * Task 4 must verify the raw serialized record and hash chain before calling this pure upcaster.
+ * This boundary validates version/envelope shape only; payload remains unknown until reduction.
+ */
+export function upcastExecutionEventEnvelopeAfterHashVerification(
+  input: unknown,
+): UpcastedExecutionEventEnvelope {
   if (!isRecord(input)) throw new Error('execution event envelope must be an object');
+  assertExactKeys(
+    input,
+    [
+      'format_version',
+      'journal_id',
+      'seq',
+      'event_id',
+      'aggregate_id',
+      'causation_id',
+      'payload',
+      'previous_hash',
+      'hash',
+    ],
+    'execution event envelope',
+  );
   const version = parseFormatVersion(input.format_version);
   if (!Number.isSafeInteger(version.major)
       || !Number.isSafeInteger(version.minor)
@@ -357,14 +484,22 @@ export function upcastExecutionEventEnvelope(input: unknown): ExecutionEventEnve
       || version.minor > EXECUTION_FORMAT_VERSION.minor) {
     throw new Error('unsupported execution event format');
   }
-  return {
-    ...input,
+  return immutableClone({
     format_version: EXECUTION_FORMAT_VERSION,
-  } as unknown as ExecutionEventEnvelopeV1;
+    journal_id: input.journal_id,
+    seq: input.seq,
+    event_id: input.event_id,
+    aggregate_id: input.aggregate_id,
+    causation_id: input.causation_id,
+    payload: input.payload,
+    previous_hash: input.previous_hash,
+    hash: input.hash,
+  });
 }
 
 function validateEnvelope(state: ExecutionState, input: unknown): ExecutionEventEnvelopeV1 {
-  const event = upcastExecutionEventEnvelope(input);
+  const upcasted = upcastExecutionEventEnvelopeAfterHashVerification(input);
+  const event = upcasted as unknown as ExecutionEventEnvelopeV1;
   assertNonEmpty(event.journal_id, 'journal_id');
   assertNonEmpty(event.event_id, 'event_id');
   assertNonEmpty(event.aggregate_id, 'aggregate_id');
@@ -375,6 +510,9 @@ function validateEnvelope(state: ExecutionState, input: unknown): ExecutionEvent
   }
   if (event.seq !== state.seq + 1) {
     throw new Error(`event seq ${event.seq} does not follow cursor ${state.seq}`);
+  }
+  if (state.event_ids[event.event_id] !== undefined) {
+    throw new Error(`event_id ${event.event_id} already exists`);
   }
   if (state.journal_id !== null && event.journal_id !== state.journal_id) {
     throw new Error('event journal_id does not match replay state');
@@ -404,8 +542,13 @@ function assertNewId(records: Readonly<Record<string, unknown>>, id: string, fie
 function applyCursor(
   state: ExecutionState,
   event: ExecutionEventEnvelopeV1,
-): Pick<ExecutionState, 'journal_id' | 'seq' | 'hash'> {
-  return { journal_id: event.journal_id, seq: event.seq, hash: event.hash };
+): Pick<ExecutionState, 'journal_id' | 'seq' | 'hash' | 'event_ids'> {
+  return {
+    journal_id: event.journal_id,
+    seq: event.seq,
+    hash: event.hash,
+    event_ids: { ...state.event_ids, [event.event_id]: true },
+  };
 }
 
 const TERMINAL_OBJECTIVE_STATES: readonly ObjectiveState[] = [
@@ -431,14 +574,66 @@ const STOP_REASONS: readonly StopReason[] = [
   'internal_error',
   'cancelled',
 ];
+const RUN_TERMINAL_MATRIX: Readonly<Record<
+  Extract<RunState, 'completed' | 'failed' | 'blocked' | 'cancelled'>,
+  readonly StopReason[]
+>> = {
+  completed: ['completed'],
+  failed: [
+    'max_turns',
+    'max_commands',
+    'deadline_exceeded',
+    'no_progress',
+    'delivery_failed',
+    'provider_failed',
+    'recovery_failed',
+    'internal_error',
+  ],
+  blocked: [
+    'permission_denied',
+    'authorization_revoked',
+  ],
+  cancelled: ['cancelled'],
+};
 
 function reduceObjectiveAdmitted(
   state: ExecutionState,
   event: ExecutionEventEnvelopeV1,
 ): ExecutionState {
   const payload = event.payload as ObjectiveAdmittedEvent;
+  assertExactKeys(
+    payload as unknown as Record<string, unknown>,
+    ['type', 'objective', 'trigger', 'admission'],
+    'objective.admitted payload',
+  );
   assertRecord(payload.objective, 'objective');
   assertRecord(payload.trigger, 'trigger');
+  assertExactKeys(
+    payload.objective as unknown as Record<string, unknown>,
+    [
+      'objective_id',
+      'canonical_key',
+      'subject',
+      'admitted_source_revision',
+      'completion',
+      'state',
+      'active_run_id',
+      'terminal_run_id',
+    ],
+    'Objective record',
+  );
+  assertExactKeys(
+    payload.trigger as unknown as Record<string, unknown>,
+    [
+      'trigger_id',
+      'delivery_dedupe_key',
+      'objective_id',
+      'source_revision',
+      'status',
+      'delivery_binding_ref',
+    ],
+    'Trigger record',
+  );
   const admission = normalizeAdmission(payload.admission);
   const objective = payload.objective;
   const trigger = payload.trigger;
@@ -494,7 +689,24 @@ function reduceTriggerAccepted(
   event: ExecutionEventEnvelopeV1,
 ): ExecutionState {
   const payload = event.payload as TriggerAcceptedEvent;
+  assertExactKeys(
+    payload as unknown as Record<string, unknown>,
+    ['type', 'trigger', 'admission', 'completion'],
+    'trigger.accepted payload',
+  );
   assertRecord(payload.trigger, 'trigger');
+  assertExactKeys(
+    payload.trigger as unknown as Record<string, unknown>,
+    [
+      'trigger_id',
+      'delivery_dedupe_key',
+      'objective_id',
+      'source_revision',
+      'status',
+      'delivery_binding_ref',
+    ],
+    'Trigger record',
+  );
   const admission = normalizeAdmission(payload.admission);
   const trigger = payload.trigger;
   assertNewId(state.triggers, trigger.trigger_id, 'trigger_id');
@@ -503,16 +715,24 @@ function reduceTriggerAccepted(
   if (TERMINAL_OBJECTIVE_STATES.includes(objective.state)) {
     throw new Error('terminal Objective cannot accept another Trigger');
   }
+  if (objective.terminal_run_id !== undefined) {
+    throw new Error('Objective is sealed for terminal publication');
+  }
   if (canonicalObjectiveKey(admission.canonical_subject) !== objective.canonical_key) {
     throw new Error('trigger.accepted admission has a different canonical Objective');
   }
   if (state.trigger_ids_by_delivery_dedupe_key[admission.delivery_dedupe_key] !== undefined) {
     throw new Error('trigger.accepted duplicates a delivery dedupe key');
   }
-  const completion = unionCompletionContracts(objective.completion, admission.completion_contract);
   const expectedStatus = admission.source_revision > objective.admitted_source_revision
     ? 'accepted'
     : 'stale';
+  const completion = expectedStatus === 'accepted'
+    ? unionCompletionContracts(objective.completion, admission.completion_contract)
+    : objective.completion;
+  if (expectedStatus === 'stale') {
+    assertCompatibleDeliveryBinding(objective.completion, admission.completion_contract);
+  }
   if (trigger.delivery_dedupe_key !== admission.delivery_dedupe_key
       || trigger.source_revision !== admission.source_revision
       || trigger.status !== expectedStatus
@@ -552,27 +772,59 @@ function reduceRunStarted(
   event: ExecutionEventEnvelopeV1,
 ): ExecutionState {
   const payload = event.payload as RunStartedEvent;
+  assertExactKeys(
+    payload as unknown as Record<string, unknown>,
+    ['type', 'run'],
+    'run.started payload',
+  );
   assertRecord(payload.run, 'run');
   const run = payload.run;
+  assertExactKeys(
+    run as unknown as Record<string, unknown>,
+    [
+      'run_id',
+      'objective_id',
+      'trigger_id',
+      'delivery_binding_ref',
+      'state',
+      'authorization_epoch',
+      'turn_count',
+      'command_count',
+      'started_at',
+      'deadline_at',
+      'stop_reason',
+      'objective_disposition',
+      'recovery_cursor',
+    ],
+    'Run record',
+  );
   assertNewId(state.runs, run.run_id, 'run_id');
   assertNonEmpty(run.objective_id, 'run.objective_id');
   assertNonEmpty(run.trigger_id, 'run.trigger_id');
   assertNonEmpty(run.started_at, 'run.started_at');
   assertNonEmpty(run.deadline_at, 'run.deadline_at');
-  assertRevision(run.authorization_epoch, 'run.authorization_epoch');
-  assertRevision(run.turn_count, 'run.turn_count');
-  assertRevision(run.command_count, 'run.command_count');
-  assertRevision(run.recovery_cursor, 'run.recovery_cursor');
+  assertZero(run.authorization_epoch, 'run.authorization_epoch');
+  assertZero(run.turn_count, 'run.turn_count');
+  assertZero(run.command_count, 'run.command_count');
+  assertZero(run.recovery_cursor, 'run.recovery_cursor');
   if (run.delivery_binding_ref !== undefined) {
     assertNonEmpty(run.delivery_binding_ref, 'run.delivery_binding_ref');
   }
-  if (run.state !== 'running' || run.stop_reason !== undefined) {
+  const startedAt = canonicalIsoMillis(run.started_at, 'run.started_at');
+  const deadlineAt = canonicalIsoMillis(run.deadline_at, 'run.deadline_at');
+  if (deadlineAt <= startedAt) throw new Error('run.deadline_at must be after run.started_at');
+  if (run.state !== 'running'
+      || run.stop_reason !== undefined
+      || run.objective_disposition !== undefined) {
     throw new Error('run.started must create a nonterminal running Run');
   }
   const objective = state.objectives[run.objective_id];
   if (objective === undefined) throw new Error('run.started references an unknown Objective');
   if (TERMINAL_OBJECTIVE_STATES.includes(objective.state)) {
     throw new Error('terminal Objective cannot start a Run');
+  }
+  if (objective.terminal_run_id !== undefined) {
+    throw new Error('Objective is sealed for terminal publication');
   }
   if (objective.active_run_id !== undefined) {
     throw new Error('Objective already has an active Run');
@@ -604,12 +856,28 @@ function reduceRunTerminal(
   event: ExecutionEventEnvelopeV1,
 ): ExecutionState {
   const payload = event.payload as RunTerminalEvent;
+  assertExactKeys(
+    payload as unknown as Record<string, unknown>,
+    ['type', 'run_id', 'state', 'stop_reason', 'objective_disposition'],
+    'run.terminal payload',
+  );
   assertNonEmpty(payload.run_id, 'run_id');
   if (!TERMINAL_RUN_STATES.includes(payload.state)) {
     throw new Error('run.terminal state must be terminal');
   }
   if (!STOP_REASONS.includes(payload.stop_reason)) {
     throw new Error('run.terminal stop_reason is unsupported');
+  }
+  if (!RUN_TERMINAL_MATRIX[payload.state].includes(payload.stop_reason)) {
+    throw new Error('invalid Run terminal state/stop_reason combination');
+  }
+  if (payload.objective_disposition !== 'terminal'
+      && payload.objective_disposition !== 'retryable') {
+    throw new Error('run.terminal objective_disposition is unsupported');
+  }
+  if (payload.objective_disposition === 'retryable'
+      && (payload.state === 'completed' || payload.state === 'cancelled')) {
+    throw new Error('completed or cancelled Run cannot be retryable');
   }
   const run = state.runs[payload.run_id];
   if (run === undefined) throw new Error('run.terminal references an unknown Run');
@@ -626,13 +894,17 @@ function reduceRunTerminal(
     ...run,
     state: payload.state,
     stop_reason: payload.stop_reason,
+    objective_disposition: payload.objective_disposition,
   };
+  const updatedObjective: ObjectiveRecord = payload.objective_disposition === 'terminal'
+    ? { ...objectiveWithoutActiveRun, terminal_run_id: run.run_id }
+    : { ...objectiveWithoutActiveRun, state: 'accepted' };
   return {
     ...state,
     ...applyCursor(state, event),
     objectives: {
       ...state.objectives,
-      [objective.objective_id]: objectiveWithoutActiveRun,
+      [objective.objective_id]: updatedObjective,
     },
     runs: { ...state.runs, [run.run_id]: terminalRun },
   };
@@ -643,6 +915,11 @@ function reduceObjectiveTerminal(
   event: ExecutionEventEnvelopeV1,
 ): ExecutionState {
   const payload = event.payload as ObjectiveTerminalEvent;
+  assertExactKeys(
+    payload as unknown as Record<string, unknown>,
+    ['type', 'objective_id', 'state'],
+    'objective.terminal payload',
+  );
   assertNonEmpty(payload.objective_id, 'objective_id');
   if (!TERMINAL_OBJECTIVE_STATES.includes(payload.state)) {
     throw new Error('objective.terminal state must be terminal');
@@ -657,6 +934,24 @@ function reduceObjectiveTerminal(
   }
   if (event.aggregate_id !== objective.objective_id) {
     throw new Error('objective.terminal aggregate_id does not match its Objective');
+  }
+  if (objective.terminal_run_id === undefined
+      || event.causation_id !== objective.terminal_run_id) {
+    throw new Error('objective.terminal causation must identify its sealed terminal Run');
+  }
+  const terminalRun = state.runs[objective.terminal_run_id];
+  if (terminalRun === undefined
+      || terminalRun.objective_id !== objective.objective_id
+      || !TERMINAL_RUN_STATES.includes(terminalRun.state)
+      || terminalRun.objective_disposition !== 'terminal') {
+    throw new Error('objective.terminal causation must identify its sealed terminal Run');
+  }
+  if (payload.state !== terminalRun.state) {
+    throw new Error('Objective terminal state must agree with its terminal Run');
+  }
+  if (payload.state === 'completed'
+      && (terminalRun.state !== 'completed' || terminalRun.stop_reason !== 'completed')) {
+    throw new Error('completed Objective requires a completed/completed Run');
   }
   return {
     ...state,
@@ -674,18 +969,25 @@ export function reduceExecutionEvent(
 ): ExecutionState {
   const event = validateEnvelope(state, input);
   const payloadType = (event.payload as { type: string }).type;
+  let nextState: ExecutionState;
   switch (payloadType) {
     case 'objective.admitted':
-      return reduceObjectiveAdmitted(state, event);
+      nextState = reduceObjectiveAdmitted(state, event);
+      break;
     case 'trigger.accepted':
-      return reduceTriggerAccepted(state, event);
+      nextState = reduceTriggerAccepted(state, event);
+      break;
     case 'run.started':
-      return reduceRunStarted(state, event);
+      nextState = reduceRunStarted(state, event);
+      break;
     case 'run.terminal':
-      return reduceRunTerminal(state, event);
+      nextState = reduceRunTerminal(state, event);
+      break;
     case 'objective.terminal':
-      return reduceObjectiveTerminal(state, event);
+      nextState = reduceObjectiveTerminal(state, event);
+      break;
     default:
       throw new Error(`unsupported execution event type ${payloadType}`);
   }
+  return immutableClone(nextState);
 }

@@ -6,13 +6,15 @@ import {
   EXECUTION_FORMAT_VERSION,
   createExecutionState,
   reduceExecutionEvent,
-  upcastExecutionEventEnvelope,
+  upcastExecutionEventEnvelopeAfterHashVerification,
 } from '../src/model.js';
 import type {
   ExecutionEventEnvelopeV1,
   ExecutionEventV1,
   ExecutionState,
   RunRecord,
+  RunState,
+  StopReason,
 } from '../src/model.js';
 
 const ADMISSION: ObjectiveAdmissionV1 = {
@@ -92,10 +94,11 @@ describe('execution event compatibility and envelope validation', () => {
       format_version: { major: 1, minor: 0 },
     };
 
-    const upcast = upcastExecutionEventEnvelope(legacy);
+    const upcast = upcastExecutionEventEnvelopeAfterHashVerification(legacy);
 
     expect(upcast).not.toBe(legacy);
     expect(upcast.format_version).toEqual(EXECUTION_FORMAT_VERSION);
+    expect(upcast.hash).toBe('hash-1');
     expect(reduceExecutionEvent(createExecutionState(), legacy)).toMatchObject({
       seq: 1,
       hash: 'hash-1',
@@ -130,6 +133,33 @@ describe('execution event compatibility and envelope validation', () => {
     );
   });
 
+  it('rejects unknown envelope and format keys instead of retaining them during upcast', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    const current = executionJournal.events[0]!;
+
+    expect(() => upcastExecutionEventEnvelopeAfterHashVerification({
+      ...current,
+      injected: true,
+    })).toThrow('execution event envelope has unknown key injected');
+    expect(() => upcastExecutionEventEnvelopeAfterHashVerification({
+      ...current,
+      format_version: { major: 1, minor: 0, injected: true },
+    })).toThrow('format_version has unknown key injected');
+  });
+
+  it('returns an unvalidated payload from the hash-verification-only upcast boundary', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    const upcast = upcastExecutionEventEnvelopeAfterHashVerification({
+      ...executionJournal.events[0],
+      format_version: { major: 1, minor: 0 },
+    });
+
+    const payload: unknown = upcast.payload;
+    expect(payload).toMatchObject({ type: 'objective.admitted' });
+  });
+
   it.each([
     ['sequence gap', { seq: 3 }],
     ['fractional sequence', { seq: 1.5 }],
@@ -154,6 +184,70 @@ describe('execution event compatibility and envelope validation', () => {
     expect(() => reduceExecutionEvent(state, candidate)).toThrow();
     expect(state).toMatchObject({ seq: 1, hash: 'hash-1' });
   });
+
+  it('rejects a duplicate event_id even when sequence and hash linkage advance', async () => {
+    const state = await admittedState();
+    const duplicateId = {
+      ...envelope(
+        state,
+        { type: 'run.started', run: run() },
+        'objective-1',
+        'trigger-1',
+      ),
+      event_id: 'event-1',
+    };
+
+    expect(() => reduceExecutionEvent(state, duplicateId)).toThrow(
+      'event_id event-1 already exists',
+    );
+  });
+
+  it.each([
+    ['envelope', (event: Record<string, unknown>) => { event.injected = true; }],
+    ['objective.admitted payload', (event: Record<string, unknown>) => {
+      (event.payload as Record<string, unknown>).injected = true;
+    }],
+    ['Objective record', (event: Record<string, unknown>) => {
+      const payload = event.payload as { objective: Record<string, unknown> };
+      payload.objective.injected = true;
+    }],
+    ['Trigger record', (event: Record<string, unknown>) => {
+      const payload = event.payload as { trigger: Record<string, unknown> };
+      payload.trigger.injected = true;
+    }],
+  ])('rejects an unknown key in the %s', async (_name, attack) => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    const attacked = structuredClone(executionJournal.events[0]) as unknown as Record<string, unknown>;
+    attack(attacked);
+
+    expect(() => reduceExecutionEvent(createExecutionState(), attacked)).toThrow('unknown key');
+  });
+
+  it.each([
+    ['trigger.accepted payload', (event: Record<string, unknown>) => {
+      (event.payload as Record<string, unknown>).injected = true;
+    }],
+    ['accepted Trigger record', (event: Record<string, unknown>) => {
+      const payload = event.payload as { trigger: Record<string, unknown> };
+      payload.trigger.injected = true;
+    }],
+  ])('rejects an unknown key in the %s', async (_name, attack) => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    await executionJournal.admit({
+      ...ADMISSION,
+      delivery_dedupe_key: 'delivery-2',
+      source_revision: 2,
+    });
+    const attacked = structuredClone(executionJournal.events[1]) as unknown as Record<string, unknown>;
+    attack(attacked);
+
+    expect(() => reduceExecutionEvent(executionJournal.events.slice(0, 1).reduce(
+      (state, event) => reduceExecutionEvent(state, event),
+      createExecutionState(),
+    ), attacked)).toThrow('unknown key');
+  });
 });
 
 describe('execution lifecycle reducer', () => {
@@ -175,6 +269,47 @@ describe('execution lifecycle reducer', () => {
       state: 'running',
       active_run_id: 'run-1',
     });
+  });
+
+  it.each([
+    ['authorization epoch', { authorization_epoch: 1 }],
+    ['turn count', { turn_count: 1 }],
+    ['command count', { command_count: 1 }],
+    ['recovery cursor', { recovery_cursor: 1 }],
+    ['invalid start timestamp', { started_at: 'not-a-date' }],
+    ['noncanonical start timestamp', { started_at: '2026-07-14T00:00:00Z' }],
+    ['invalid deadline timestamp', { deadline_at: 'tomorrow' }],
+    ['equal deadline', { deadline_at: '2026-07-14T00:00:00.000Z' }],
+    ['earlier deadline', { deadline_at: '2026-07-13T23:59:59.999Z' }],
+  ])('rejects run.started with malformed %s', async (_name, override) => {
+    const state = await admittedState();
+
+    expect(() => reduceExecutionEvent(
+      state,
+      envelope(
+        state,
+        { type: 'run.started', run: { ...run(), ...override } },
+        'objective-1',
+        'trigger-1',
+      ),
+    )).toThrow();
+  });
+
+  it.each([
+    ['run.started payload', { type: 'run.started', run: run(), injected: true }],
+    ['Run record', { type: 'run.started', run: { ...run(), injected: true } }],
+  ])('rejects an unknown key in the %s', async (_name, payload) => {
+    const state = await admittedState();
+
+    expect(() => reduceExecutionEvent(
+      state,
+      envelope(
+        state,
+        payload as unknown as ExecutionEventV1,
+        'objective-1',
+        'trigger-1',
+      ),
+    )).toThrow('unknown key');
   });
 
   it('rejects a second active Run for the same Objective', async () => {
@@ -252,6 +387,7 @@ describe('execution lifecycle reducer', () => {
           run_id: 'run-1',
           state: 'completed',
           stop_reason: 'completed',
+          objective_disposition: 'terminal',
         },
         'objective-1',
         'run-1',
@@ -297,6 +433,7 @@ describe('execution lifecycle reducer', () => {
           run_id: 'run-1',
           state: 'failed',
           stop_reason: 'internal_error',
+          objective_disposition: 'terminal',
         },
         'objective-1',
         'run-1',
@@ -312,6 +449,7 @@ describe('execution lifecycle reducer', () => {
           run_id: 'run-1',
           state: 'completed',
           stop_reason: 'completed',
+          objective_disposition: 'terminal',
         },
         'objective-1',
         'run-1',
@@ -350,10 +488,314 @@ describe('execution lifecycle reducer', () => {
           run_id: 'run-missing',
           state: 'failed',
           stop_reason: 'internal_error',
+          objective_disposition: 'terminal',
         },
         'objective-1',
         'run-missing',
       ),
     )).toThrow('run.terminal references an unknown Run');
+  });
+
+  const terminalStates: Array<Extract<RunState, 'completed' | 'failed' | 'blocked' | 'cancelled'>> = [
+    'completed',
+    'failed',
+    'blocked',
+    'cancelled',
+  ];
+  const stopReasons: StopReason[] = [
+    'completed',
+    'yielded',
+    'max_turns',
+    'max_commands',
+    'deadline_exceeded',
+    'no_progress',
+    'approval_required',
+    'command_uncertain',
+    'delivery_failed',
+    'provider_failed',
+    'permission_denied',
+    'authorization_revoked',
+    'recovery_failed',
+    'internal_error',
+    'cancelled',
+  ];
+  const allowed: Record<(typeof terminalStates)[number], readonly StopReason[]> = {
+    completed: ['completed'],
+    failed: [
+      'max_turns',
+      'max_commands',
+      'deadline_exceeded',
+      'no_progress',
+      'delivery_failed',
+      'provider_failed',
+      'recovery_failed',
+      'internal_error',
+    ],
+    blocked: [
+      'permission_denied',
+      'authorization_revoked',
+    ],
+    cancelled: ['cancelled'],
+  };
+  const terminalMatrix = terminalStates.flatMap((state) => stopReasons.map((stopReason) => [
+    state,
+    stopReason,
+    allowed[state].includes(stopReason),
+  ] as const));
+
+  it.each(terminalMatrix)(
+    'enforces terminal matrix %s/%s (allowed=%s)',
+    async (terminalState, stopReason, isAllowed) => {
+      const admitted = await admittedState();
+      const running = reduceExecutionEvent(
+        admitted,
+        envelope(
+          admitted,
+          { type: 'run.started', run: run() },
+          'objective-1',
+          'trigger-1',
+        ),
+      );
+      const transition = () => reduceExecutionEvent(
+        running,
+        envelope(
+          running,
+          {
+            type: 'run.terminal',
+            run_id: 'run-1',
+            state: terminalState,
+            stop_reason: stopReason,
+            objective_disposition: 'terminal',
+          },
+          'objective-1',
+          'run-1',
+        ),
+      );
+
+      if (isAllowed) {
+        expect(transition).not.toThrow();
+      } else {
+        expect(transition).toThrow('invalid Run terminal state/stop_reason combination');
+      }
+    },
+  );
+
+  it('requires objective.terminal causation and state to match its sealed terminal Run', async () => {
+    const admitted = await admittedState();
+    const running = reduceExecutionEvent(
+      admitted,
+      envelope(
+        admitted,
+        { type: 'run.started', run: run() },
+        'objective-1',
+        'trigger-1',
+      ),
+    );
+    const runTerminal = reduceExecutionEvent(
+      running,
+      envelope(
+        running,
+        {
+          type: 'run.terminal',
+          run_id: 'run-1',
+          state: 'completed',
+          stop_reason: 'completed',
+          objective_disposition: 'terminal',
+        },
+        'objective-1',
+        'run-1',
+      ),
+    );
+
+    expect(() => reduceExecutionEvent(
+      runTerminal,
+      envelope(
+        runTerminal,
+        { type: 'objective.terminal', objective_id: 'objective-1', state: 'completed' },
+        'objective-1',
+        'run-other',
+      ),
+    )).toThrow('objective.terminal causation must identify its sealed terminal Run');
+    expect(() => reduceExecutionEvent(
+      runTerminal,
+      envelope(
+        runTerminal,
+        { type: 'objective.terminal', objective_id: 'objective-1', state: 'failed' },
+        'objective-1',
+        'run-1',
+      ),
+    )).toThrow('Objective terminal state must agree with its terminal Run');
+  });
+
+  it('seals the run-terminal/objective-terminal gap against new Triggers and Runs', async () => {
+    const admitted = await admittedState();
+    const running = reduceExecutionEvent(
+      admitted,
+      envelope(
+        admitted,
+        { type: 'run.started', run: run() },
+        'objective-1',
+        'trigger-1',
+      ),
+    );
+    const sealed = reduceExecutionEvent(
+      running,
+      envelope(
+        running,
+        {
+          type: 'run.terminal',
+          run_id: 'run-1',
+          state: 'failed',
+          stop_reason: 'internal_error',
+          objective_disposition: 'terminal',
+        },
+        'objective-1',
+        'run-1',
+      ),
+    );
+    const laterAdmission: ObjectiveAdmissionV1 = {
+      ...ADMISSION,
+      delivery_dedupe_key: 'delivery-2',
+      source_revision: 2,
+    };
+
+    expect(() => reduceExecutionEvent(
+      sealed,
+      envelope(
+        sealed,
+        {
+          type: 'trigger.accepted',
+          admission: laterAdmission,
+          completion: ADMISSION.completion_contract,
+          trigger: {
+            trigger_id: 'trigger-2',
+            delivery_dedupe_key: 'delivery-2',
+            objective_id: 'objective-1',
+            source_revision: 2,
+            status: 'accepted',
+          },
+        },
+        'objective-1',
+        'trigger-2',
+      ),
+    )).toThrow('Objective is sealed for terminal publication');
+    expect(() => reduceExecutionEvent(
+      sealed,
+      envelope(
+        sealed,
+        { type: 'run.started', run: run('run-2') },
+        'objective-1',
+        'trigger-1',
+      ),
+    )).toThrow('Objective is sealed for terminal publication');
+  });
+
+  it('allows a new Run only when retry disposition was explicitly committed', async () => {
+    const admitted = await admittedState();
+    const running = reduceExecutionEvent(
+      admitted,
+      envelope(
+        admitted,
+        { type: 'run.started', run: run() },
+        'objective-1',
+        'trigger-1',
+      ),
+    );
+    const retryable = reduceExecutionEvent(
+      running,
+      envelope(
+        running,
+        {
+          type: 'run.terminal',
+          run_id: 'run-1',
+          state: 'failed',
+          stop_reason: 'provider_failed',
+          objective_disposition: 'retryable',
+        },
+        'objective-1',
+        'run-1',
+      ),
+    );
+
+    expect(retryable.objectives['objective-1']).toMatchObject({ state: 'accepted' });
+    expect(retryable.objectives['objective-1']).not.toHaveProperty('terminal_run_id');
+    expect(() => reduceExecutionEvent(
+      retryable,
+      envelope(
+        retryable,
+        { type: 'run.started', run: run('run-2') },
+        'objective-1',
+        'trigger-1',
+      ),
+    )).not.toThrow();
+    expect(() => reduceExecutionEvent(
+      retryable,
+      envelope(
+        retryable,
+        { type: 'objective.terminal', objective_id: 'objective-1', state: 'failed' },
+        'objective-1',
+        'run-1',
+      ),
+    )).toThrow('objective.terminal causation must identify its sealed terminal Run');
+  });
+
+  it('rejects unknown keys in run.terminal and objective.terminal payloads', async () => {
+    const admitted = await admittedState();
+    const running = reduceExecutionEvent(
+      admitted,
+      envelope(
+        admitted,
+        { type: 'run.started', run: run() },
+        'objective-1',
+        'trigger-1',
+      ),
+    );
+    const terminalPayload = {
+      type: 'run.terminal',
+      run_id: 'run-1',
+      state: 'failed',
+      stop_reason: 'internal_error',
+      objective_disposition: 'terminal',
+      injected: true,
+    };
+    expect(() => reduceExecutionEvent(
+      running,
+      envelope(
+        running,
+        terminalPayload as unknown as ExecutionEventV1,
+        'objective-1',
+        'run-1',
+      ),
+    )).toThrow('unknown key');
+
+    const runTerminal = reduceExecutionEvent(
+      running,
+      envelope(
+        running,
+        {
+          type: 'run.terminal',
+          run_id: 'run-1',
+          state: 'failed',
+          stop_reason: 'internal_error',
+          objective_disposition: 'terminal',
+        },
+        'objective-1',
+        'run-1',
+      ),
+    );
+    expect(() => reduceExecutionEvent(
+      runTerminal,
+      envelope(
+        runTerminal,
+        {
+          type: 'objective.terminal',
+          objective_id: 'objective-1',
+          state: 'failed',
+          injected: true,
+        } as unknown as ExecutionEventV1,
+        'objective-1',
+        'run-1',
+      ),
+    )).toThrow('unknown key');
   });
 });

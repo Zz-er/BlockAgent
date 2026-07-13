@@ -243,4 +243,171 @@ describe('ExecutionJournal admission', () => {
       'trigger.accepted',
     ]);
   });
+
+  it('snapshots admission input before queued processing can observe caller mutation', async () => {
+    const journal = deterministicJournal();
+    const input = admission({ requirements: [requirement('terminal')] });
+    const pending = journal.admit(input);
+    const mutableSubject = input.canonical_subject as { object_id: string };
+    const mutableRequirements = input.completion_contract.requirements as CompletionRequirementV1[];
+
+    mutableSubject.object_id = 'mutated-task';
+    mutableRequirements.push(requirement('injected'));
+    await pending;
+
+    expect(journal.state.objectives['objective-1']?.subject.object_id).toBe('task-1');
+    expect(journal.state.objectives['objective-1']?.completion.requirements).toEqual([
+      requirement('terminal'),
+    ]);
+  });
+
+  it('publishes deeply frozen state records that cannot mutate authority', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission({ requirements: [requirement('terminal')] }));
+    const objective = journal.state.objectives['objective-1']!;
+
+    expect(Object.isFrozen(journal.state)).toBe(true);
+    expect(Object.isFrozen(objective)).toBe(true);
+    expect(Object.isFrozen(objective.completion.requirements)).toBe(true);
+    expect(() => {
+      (objective as { state: string }).state = 'failed';
+    }).toThrow(TypeError);
+
+    expect(journal.state.objectives['objective-1']?.state).toBe('accepted');
+    expect(journal.state.seq).toBe(1);
+  });
+
+  it('publishes deeply frozen event payloads that cannot mutate authority', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission());
+    const event = journal.events[0]!;
+
+    expect(Object.isFrozen(event)).toBe(true);
+    expect(Object.isFrozen(event.payload)).toBe(true);
+    expect(() => {
+      if (event.payload.type === 'objective.admitted') {
+        (event.payload.objective as { state: string }).state = 'failed';
+      }
+    }).toThrow(TypeError);
+
+    expect(journal.state.objectives['objective-1']?.state).toBe('accepted');
+    expect(journal.events[0]?.hash).toBe('hash-1');
+  });
+
+  it('exposes a frozen readonly event list that cannot accept forged events', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission());
+
+    expect(Object.isFrozen(journal.events)).toBe(true);
+    expect(() => {
+      (journal.events as unknown[]).push({ forged: true });
+    }).toThrow(TypeError);
+
+    expect(journal.events).toHaveLength(1);
+    expect(journal.state.seq).toBe(1);
+  });
+
+  it('keeps authoritative storage private from property injection attacks', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission());
+    const attacked = journal as unknown as Record<string, unknown>;
+
+    attacked._state = { forged: true };
+    attacked._events = [];
+    attacked.options = {
+      journal_id: 'forged-journal',
+      create_id: () => 'forged-id',
+      hash_event: () => 'forged-hash',
+    };
+    attacked.admissionQueue = Promise.resolve();
+
+    await journal.admit(admission({ dedupe: 'delivery-2', revision: 4 }));
+
+    expect(journal.state).toMatchObject({ seq: 2, hash: 'hash-2' });
+    expect(journal.events).toHaveLength(2);
+    expect(journal.events[1]).toMatchObject({
+      journal_id: 'journal-1',
+      event_id: 'event-2',
+      causation_id: 'trigger-2',
+    });
+  });
+
+  it('rejects a CompletionRequirement for a different canonical subject', async () => {
+    const journal = deterministicJournal();
+    const crossSubject = {
+      ...requirement('terminal'),
+      subject: { ...SUBJECT, object_id: 'task-2' },
+    };
+
+    await expect(journal.admit(admission({ requirements: [crossSubject] }))).rejects.toThrow(
+      'completion requirement subject must equal canonical_subject',
+    );
+    expect(journal.events).toHaveLength(0);
+  });
+
+  it.each([
+    ['older', 4],
+    ['equal', 5],
+  ])('records a %s revision stale without merging new or conflicting requirements', async (
+    _name,
+    revision,
+  ) => {
+    const journal = deterministicJournal();
+    await journal.admit(admission({
+      revision: 5,
+      requirements: [requirement('terminal')],
+    }));
+
+    await expect(journal.admit(admission({
+      dedupe: `delivery-${revision}`,
+      revision,
+      requirements: [
+        requirement('terminal', 'failed'),
+        requirement('must-not-merge'),
+      ],
+    }))).resolves.toEqual({ admission_id: 'trigger-2' });
+
+    expect(journal.state.triggers['trigger-2']?.status).toBe('stale');
+    expect(journal.state.objectives['objective-1']?.admitted_source_revision).toBe(5);
+    expect(journal.state.objectives['objective-1']?.completion.requirements).toEqual([
+      requirement('terminal'),
+    ]);
+  });
+
+  it('lets a no-delivery scan merge requirements while preserving the Objective binding', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission({
+      delivery: 'im-thread-1',
+      requirements: [requirement('terminal')],
+    }));
+
+    await journal.admit(admission({
+      dedupe: 'scan-1',
+      revision: 4,
+      requirements: [requirement('terminal'), requirement('verified')],
+    }));
+
+    expect(journal.state.objectives['objective-1']?.completion).toMatchObject({
+      delivery_binding_ref: 'im-thread-1',
+      requirements: [requirement('terminal'), requirement('verified')],
+    });
+    expect(journal.state.triggers['trigger-2']).not.toHaveProperty('delivery_binding_ref');
+  });
+
+  it('lets the first non-empty delivery establish an unbound Objective binding', async () => {
+    const journal = deterministicJournal();
+    await journal.admit(admission());
+
+    await journal.admit(admission({
+      dedupe: 'delivery-2',
+      revision: 4,
+      delivery: 'im-thread-1',
+    }));
+
+    expect(journal.state.objectives['objective-1']?.completion.delivery_binding_ref).toBe(
+      'im-thread-1',
+    );
+    expect(journal.state.triggers['trigger-1']).not.toHaveProperty('delivery_binding_ref');
+    expect(journal.state.triggers['trigger-2']?.delivery_binding_ref).toBe('im-thread-1');
+  });
 });
