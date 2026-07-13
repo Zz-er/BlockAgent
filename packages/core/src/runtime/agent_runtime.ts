@@ -56,6 +56,21 @@ import type {
   CommandResult,
 } from '../app/types.js';
 import { combineResults, validateAgainstSchema } from '../app/contracts.js';
+import type {
+  AuthorizationGrant,
+  AuthorizationOutcome,
+  CommandReceipt,
+  ExecutionDriver,
+  ExecutionPort,
+  GenerateTurnInput,
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ObservationCommitReceipt,
+  ProposedCall,
+  ProposedTurn,
+  ReconciliationOutcome,
+  TurnTelemetry,
+} from './execution_contract.js';
 
 /**
  * ThinkingListener — a UI subscriber on the runtime's thinking channel (§4.3).
@@ -143,6 +158,8 @@ export interface AgentRuntimeOptions {
    * empty-tree root `root:root` (matches core/block.ts boot + fixtures + index.ts).
    */
   root_name?: BlockName;
+  /** Optional managed execution owner. Omit to retain the legacy Core loop. */
+  execution_driver?: ExecutionDriver;
 }
 
 /** The block name the runtime writes commands-only rejection feedback to (§4.2). */
@@ -231,7 +248,7 @@ interface PendingWakeWaiter {
  * The agent itself never sees `state` directly (it is exposed to Apps via
  * AppContext, not to the LLM); this class owns the transitions.
  */
-export class AgentRuntime {
+export class AgentRuntime implements ExecutionPort {
   state: AgentState = { kind: 'idle' };
   spawn_depth: number;
 
@@ -244,6 +261,7 @@ export class AgentRuntime {
   private readonly send_timeout_ms: number;
   private readonly root_name: BlockName;
   private readonly tool_catalog: (() => ToolCatalog) | undefined;
+  private readonly execution_driver: ExecutionDriver | undefined;
 
   /** UI subscribers on the thinking channel (§4.3). */
   private readonly thinking_listeners = new Set<ThinkingListener>();
@@ -356,6 +374,7 @@ export class AgentRuntime {
     this.send_timeout_ms = opts.send_timeout_ms ?? DEFAULT_SEND_TIMEOUT_MS;
     this.root_name = opts.root_name ?? DEFAULT_ROOT_NAME;
     this.tool_catalog = opts.tool_catalog;
+    this.execution_driver = opts.execution_driver;
 
     // B1 (CM-5): register the runtime's commands-only feedback system builder AFTER all
     // state fields exist (it closes over `this.pending_feedback`). It belongs to no
@@ -494,6 +513,28 @@ export class AgentRuntime {
     this.wake_signatures = new Set<string>();
     this.stall_turns = 0;
 
+    if (this.execution_driver !== undefined) {
+      let result: WakeResult | undefined;
+      let failure: { error: unknown } | null = null;
+      try {
+        result = await this.execution_driver.execute_admission(admissionIdOf(event), this);
+      } catch (error) {
+        failure = { error };
+      } finally {
+        this.state = { kind: 'idle' };
+      }
+
+      let drain_failure: { error: unknown } | null = null;
+      try {
+        await this.drainPendingWake();
+      } catch (error) {
+        drain_failure = { error };
+      }
+      if (failure !== null) throw failure.error;
+      if (drain_failure !== null) throw drain_failure.error;
+      return result!;
+    }
+
     let turns = 0;
     let stop_reason: WakeResult['stop_reason'] = 'completed';
     try {
@@ -562,63 +603,36 @@ export class AgentRuntime {
     // unreachable while parked. Recursion depth is bounded: each re-run can leave at most
     // one new pending wake (coalesced), and it only fires while idle, so this is a tail
     // drain of at most the wakes that genuinely overlapped running turns, not a busy loop.
-    if (this.stateKind() === 'idle' && this.pending_wake !== null) {
-      const next = this.pending_wake;
-      const waiters = this.pending_wake_waiters;
-      this.pending_wake = null;
-      this.pending_wake_waiters = [];
-      try {
-        const pending_result = await this.on_wake(next);
-        for (const waiter of waiters) waiter.resolve(pending_result);
-      } catch (err) {
-        for (const waiter of waiters) waiter.reject(err);
-        throw err;
-      }
-    }
+    await this.drainPendingWake();
     return { wake_seq, stop_reason, turns };
   }
 
+  private async drainPendingWake(): Promise<void> {
+    if (this.stateKind() !== 'idle' || this.pending_wake === null) return;
+    const next = this.pending_wake;
+    const waiters = this.pending_wake_waiters;
+    this.pending_wake = null;
+    this.pending_wake_waiters = [];
+    try {
+      const pending_result = await this.on_wake(next);
+      for (const waiter of waiters) waiter.resolve(pending_result);
+    } catch (err) {
+      for (const waiter of waiters) waiter.reject(err);
+      throw err;
+    }
+  }
+
   /**
-   * runTurn — one render→send→extract→process cycle.
-   *
-   * Returns whether the turn progressed plus an explicit stop reason when that turn
-   * terminates the wake.
+   * Generate one provider turn without authorizing or executing proposed commands.
    */
-  private async runTurn(): Promise<LegacyTurnResult> {
-    // 0) Consume-refresh (§3.5 / R-4): BEFORE the snapshot, pull each consumer App's
-    //    declared contracts from their providers and fold the merged result into the
-    //    consumer's state[as]. It runs OUTSIDE the builder sandbox and BEFORE the
-    //    snapshot, so builders stay pure and rendering stays byte-identical (INV #1):
-    //    the only state it touches is App state via set_state, and it never writes the
-    //    tree (it pulls via Operations.invoke_query, which drops ops). The method holds
-    //    the three-layer guardrail (R-4/CM-2) and never throws, so it cannot crash the
-    //    turn even if a provider/validate/set_state misbehaves.
+  async generate_turn(input: GenerateTurnInput): Promise<ProposedTurn> {
     await this.consumeRefresh();
 
-    // 1) Render the current snapshot into a prompt (§10). Byte-identical for a
-    //    given (snapshot, tiers) — the runtime relies on Operations.snapshot()
-    //    being a frozen COW capture (INV #1).
     const snapshot = this.ops.snapshot();
     const prompt = await this.renderer.render(snapshot);
     this.pending_feedback = null;
-    // Telemetry copied straight off the render OUTPUT (no re-hash, no re-render) for
-    // this turn's TurnRecord. Captured here so even a failed send still reports the
-    // prompt it tried to send (INV #1 untouched — this reads render output).
-    const telemetry = this.turnTelemetry(prompt);
+    const renderTelemetry = this.turnTelemetry(prompt);
 
-    // 2) Send to the provider and accumulate the stream into one response. We
-    //    advertise the agent-invokable command catalog as SendOpts.tools so a
-    //    native-tool-dispatch model can actually emit tool_calls (commands); without
-    //    it the model only ever produces plain text → commands-only rejection (§4.2).
-    //    A provider/transport failure (endpoint 4xx/5xx, network drop, unparseable
-    //    stream) is NOT a command refusal — it aborts the whole turn. We surface it on
-    //    the error channel and end the turn (no progress) instead of throwing, so the
-    //    caller who submitted a message gets a failure signal rather than silence.
-    //    A hung/half-open stream (no bytes, no FIN) would otherwise block HERE forever,
-    //    pinning the runtime in `running` and silently dropping every later wake. We arm
-    //    an idle deadline that ABORTS the send (via SendOpts.signal) after send_timeout_ms
-    //    of no chunk; the abort surfaces as a send failure below, so the agent self-heals.
-    //    The timer re-arms on every chunk (collect's onChunk), so only a STALL aborts.
     let response: ProviderResponse;
     const sendAbort = new AbortController();
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -632,23 +646,93 @@ export class AgentRuntime {
           }
         : null;
     try {
-      armIdle?.(); // covers time-to-first-token
+      armIdle?.();
       response = await this.collect(
         this.provider.send(prompt, this.buildSendOpts(sendAbort.signal)),
         armIdle,
       );
     } catch (err) {
       this.emitError(err, 'send');
-      this.emitTurn({ ...this.turnEnvelope('send_error'), ...telemetry });
-      return { progressed: false, stop_reason: 'provider_failed' };
+      return {
+        kind: 'send_failed',
+        turn_id: input.turn_id,
+        error: err instanceof Error ? err.message : String(err),
+        telemetry: renderTelemetry,
+      };
     } finally {
       if (idleTimer !== null) clearTimeout(idleTimer);
     }
 
-    // 3) Extract via the provider's thinking adapter. This is the seam that
-    //    enforces INV #13: tool_calls are commands; thoughts/raw_text are NOT.
     const { thoughts, tool_calls, raw_text } =
       this.provider.thinking_adapter.extract(response);
+    this.emitThoughts(thoughts);
+    const telemetry: TurnTelemetry = response.usage
+      ? { ...renderTelemetry, usage: response.usage }
+      : renderTelemetry;
+
+    if (tool_calls.length > 0) {
+      return {
+        kind: 'calls',
+        turn_id: input.turn_id,
+        calls: tool_calls,
+        telemetry,
+        ...(this.hasDisallowedText(raw_text) ? { final_candidate: raw_text } : {}),
+      };
+    }
+    if (this.hasDisallowedText(raw_text)) {
+      return { kind: 'final_candidate', turn_id: input.turn_id, text: raw_text, telemetry };
+    }
+    return { kind: 'idle', turn_id: input.turn_id, telemetry };
+  }
+
+  async authorize_command(
+    _call: ProposedCall,
+    _envelope: InvocationEnvelopeV1,
+  ): Promise<AuthorizationOutcome> {
+    throw managedExecutionUnavailable();
+  }
+
+  async execute_command(
+    _call: ProposedCall,
+    _envelope: InvocationEnvelopeV1,
+    _grant: AuthorizationGrant,
+  ): Promise<InvocationOutcome> {
+    throw managedExecutionUnavailable();
+  }
+
+  async reconcile_command(
+    _call: ProposedCall,
+    _envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome> {
+    throw managedExecutionUnavailable();
+  }
+
+  async commit_observation(_receipt: CommandReceipt): Promise<ObservationCommitReceipt> {
+    throw managedExecutionUnavailable();
+  }
+
+  /**
+   * runTurn — one render→send→extract→process cycle.
+   *
+   * Returns whether the turn progressed plus an explicit stop reason when that turn
+   * terminates the wake.
+   */
+  private async runTurn(): Promise<LegacyTurnResult> {
+    const proposal = await this.generate_turn({
+      admission_id: `legacy:${this._wake_seq}`,
+      turn_id: `${this._wake_seq}.${this._turn_index}`,
+    });
+    const telemetry = proposal.telemetry;
+    if (proposal.kind === 'send_failed') {
+      this.emitTurn({ ...this.turnEnvelope('send_error'), ...telemetry });
+      return { progressed: false, stop_reason: 'provider_failed' };
+    }
+    const tool_calls: ToolCall[] = proposal.kind === 'calls' ? [...proposal.calls] : [];
+    const raw_text = proposal.kind === 'final_candidate'
+      ? proposal.text
+      : proposal.kind === 'calls'
+        ? proposal.final_candidate ?? ''
+        : '';
 
     // Stall-guard signature tracking (§8.1): count how many of this turn's tool_calls
     // are NEW (a (name+args) signature not yet seen this wake), then record them all.
@@ -667,23 +751,16 @@ export class AgentRuntime {
 
     let progressed = false;
 
-    // 4a) thinking → UI thinking channel (§4.3). The text is OPAQUE: we EMIT it to
-    //     subscribers and do nothing else — never write it to the tree, never feed
-    //     it into the next prompt, never parse it for commands.
-    this.emitThoughts(thoughts);
-
     // 4b) tool_use (commands) → invoke_command one by one (§4.2). PolicyEngine
     //     runs inside Operations.invoke_command; a `pending` decision parks the
     //     runtime (paused_for_approval) and aborts the rest of this turn.
     // Recaptured token usage (computed in collect() at :809/:822-829, previously
     // dropped on the floor). Spread into the TurnRecord; absent when the provider
     // reported none (preserves exactOptionalPropertyTypes).
-    const usage = response.usage ? { usage: response.usage } : {};
-
     const { parked, end_turn, yielded } = await this.handleToolCalls(tool_calls);
     if (tool_calls.length > 0) progressed = true;
     if (parked) {
-      this.emitTurn({ ...this.turnEnvelope('parked'), ...telemetry, ...usage });
+      this.emitTurn({ ...this.turnEnvelope('parked'), ...telemetry });
       return { progressed: true, stop_reason: 'approval_required' };
     }
     // The agent finished responding (a command set end_turn): stop the loop and return to
@@ -694,7 +771,7 @@ export class AgentRuntime {
     if (end_turn) {
       this.stall_turns = 0;
       this.pending_loop_feedback = null;
-      this.emitTurn({ ...this.turnEnvelope(yielded ? 'yield' : 'reply'), ...telemetry, ...usage });
+      this.emitTurn({ ...this.turnEnvelope(yielded ? 'yield' : 'reply'), ...telemetry });
       return { progressed: false, stop_reason: yielded ? 'yielded' : 'completed' };
     }
 
@@ -729,7 +806,7 @@ export class AgentRuntime {
       : tool_calls.length > 0
         ? 'tool_calls'
         : 'idle';
-    this.emitTurn({ ...this.turnEnvelope(ended_by), ...telemetry, ...usage });
+    this.emitTurn({ ...this.turnEnvelope(ended_by), ...telemetry });
     return { progressed };
   }
 
@@ -1448,6 +1525,24 @@ function segmentBytes(rendered: string | ContentPart[]): number {
  * this is unreachable in practice; it keeps the record's wake_event non-null).
  */
 const UNKNOWN_WAKE: WakeEvent = { kind: 'app_event', source: 'unknown' };
+
+function admissionIdOf(event: WakeEvent): string {
+  switch (event.kind) {
+    case 'app_event':
+      if (event.ref) return event.ref;
+      throw new Error('managed execution requires app_event.ref to contain a durable admission ID');
+    case 'scheduled_tick':
+      return event.cron_id;
+    case 'builder_completed':
+      return event.output_block_id;
+    case 'sub_agent_returned':
+      return event.sub_id;
+  }
+}
+
+function managedExecutionUnavailable(): Error {
+  return new Error('managed command execution adapters are not available in Core');
+}
 
 /**
  * approvalTokenOf — recognize a PolicyEngine `pending` signal surfaced as a thrown
