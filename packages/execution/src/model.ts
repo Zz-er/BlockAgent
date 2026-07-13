@@ -441,6 +441,25 @@ function parseFormatVersion(value: unknown): { major: number; minor: number } {
   return { major: Number.NaN, minor: Number.NaN };
 }
 
+function upcastMinorZeroPayload(payload: unknown): unknown {
+  if (!isRecord(payload) || typeof payload.type !== 'string') {
+    throw new Error('format 1.0 event payload must have a string type');
+  }
+  switch (payload.type) {
+    case 'objective.admitted':
+    case 'trigger.accepted':
+    case 'run.started':
+    case 'objective.terminal':
+      return payload;
+    case 'run.terminal':
+      throw new Error(
+        'run.terminal format 1.0 cannot be upcast without objective_disposition',
+      );
+    default:
+      throw new Error(`unsupported execution event type ${payload.type} for format 1.0`);
+  }
+}
+
 export interface UpcastedExecutionEventEnvelope {
   readonly format_version: typeof EXECUTION_FORMAT_VERSION;
   readonly journal_id: unknown;
@@ -455,7 +474,9 @@ export interface UpcastedExecutionEventEnvelope {
 
 /**
  * Task 4 must verify the raw serialized record and hash chain before calling this pure upcaster.
- * This boundary validates version/envelope shape only; payload remains unknown until reduction.
+ * This boundary validates version/envelope shape and legacy event-family compatibility only;
+ * payload contents remain unknown until reduction. V1.0 run.terminal is intentionally rejected
+ * because its missing objective disposition cannot be inferred safely.
  */
 export function upcastExecutionEventEnvelopeAfterHashVerification(
   input: unknown,
@@ -484,6 +505,9 @@ export function upcastExecutionEventEnvelopeAfterHashVerification(
       || version.minor > EXECUTION_FORMAT_VERSION.minor) {
     throw new Error('unsupported execution event format');
   }
+  const payload = version.minor === 0
+    ? upcastMinorZeroPayload(input.payload)
+    : input.payload;
   return immutableClone({
     format_version: EXECUTION_FORMAT_VERSION,
     journal_id: input.journal_id,
@@ -491,7 +515,7 @@ export function upcastExecutionEventEnvelopeAfterHashVerification(
     event_id: input.event_id,
     aggregate_id: input.aggregate_id,
     causation_id: input.causation_id,
-    payload: input.payload,
+    payload,
     previous_hash: input.previous_hash,
     hash: input.hash,
   });
@@ -511,7 +535,7 @@ function validateEnvelope(state: ExecutionState, input: unknown): ExecutionEvent
   if (event.seq !== state.seq + 1) {
     throw new Error(`event seq ${event.seq} does not follow cursor ${state.seq}`);
   }
-  if (state.event_ids[event.event_id] !== undefined) {
+  if (ownRecordValue(state.event_ids, event.event_id) !== undefined) {
     throw new Error(`event_id ${event.event_id} already exists`);
   }
   if (state.journal_id !== null && event.journal_id !== state.journal_id) {
@@ -534,9 +558,18 @@ function sameValue(left: unknown, right: unknown): boolean {
   return JSON.stringify(canonicalize(left)) === JSON.stringify(canonicalize(right));
 }
 
+function ownRecordValue<T>(
+  records: Readonly<Record<string, T>>,
+  key: string,
+): T | undefined {
+  return Object.prototype.hasOwnProperty.call(records, key) ? records[key] : undefined;
+}
+
 function assertNewId(records: Readonly<Record<string, unknown>>, id: string, field: string): void {
   assertNonEmpty(id, field);
-  if (records[id] !== undefined) throw new Error(`${field} ${id} already exists`);
+  if (ownRecordValue(records, id) !== undefined) {
+    throw new Error(`${field} ${id} already exists`);
+  }
 }
 
 function applyCursor(
@@ -640,10 +673,13 @@ function reduceObjectiveAdmitted(
   assertNewId(state.objectives, objective.objective_id, 'objective_id');
   assertNewId(state.triggers, trigger.trigger_id, 'trigger_id');
   const canonicalKey = canonicalObjectiveKey(admission.canonical_subject);
-  if (state.objective_ids_by_canonical_key[canonicalKey] !== undefined) {
+  if (ownRecordValue(state.objective_ids_by_canonical_key, canonicalKey) !== undefined) {
     throw new Error('objective.admitted duplicates a canonical Objective');
   }
-  if (state.trigger_ids_by_delivery_dedupe_key[admission.delivery_dedupe_key] !== undefined) {
+  if (ownRecordValue(
+    state.trigger_ids_by_delivery_dedupe_key,
+    admission.delivery_dedupe_key,
+  ) !== undefined) {
     throw new Error('objective.admitted duplicates a delivery dedupe key');
   }
   if (objective.canonical_key !== canonicalKey
@@ -653,6 +689,9 @@ function reduceObjectiveAdmitted(
       || objective.state !== 'accepted'
       || objective.active_run_id !== undefined) {
     throw new Error('objective.admitted Objective does not match its admission');
+  }
+  if (objective.terminal_run_id !== undefined) {
+    throw new Error('objective.admitted Objective cannot have terminal_run_id');
   }
   if (trigger.objective_id !== objective.objective_id
       || trigger.delivery_dedupe_key !== admission.delivery_dedupe_key
@@ -710,7 +749,7 @@ function reduceTriggerAccepted(
   const admission = normalizeAdmission(payload.admission);
   const trigger = payload.trigger;
   assertNewId(state.triggers, trigger.trigger_id, 'trigger_id');
-  const objective = state.objectives[trigger.objective_id];
+  const objective = ownRecordValue(state.objectives, trigger.objective_id);
   if (objective === undefined) throw new Error('trigger.accepted references an unknown Objective');
   if (TERMINAL_OBJECTIVE_STATES.includes(objective.state)) {
     throw new Error('terminal Objective cannot accept another Trigger');
@@ -721,7 +760,10 @@ function reduceTriggerAccepted(
   if (canonicalObjectiveKey(admission.canonical_subject) !== objective.canonical_key) {
     throw new Error('trigger.accepted admission has a different canonical Objective');
   }
-  if (state.trigger_ids_by_delivery_dedupe_key[admission.delivery_dedupe_key] !== undefined) {
+  if (ownRecordValue(
+    state.trigger_ids_by_delivery_dedupe_key,
+    admission.delivery_dedupe_key,
+  ) !== undefined) {
     throw new Error('trigger.accepted duplicates a delivery dedupe key');
   }
   const expectedStatus = admission.source_revision > objective.admitted_source_revision
@@ -818,7 +860,7 @@ function reduceRunStarted(
       || run.objective_disposition !== undefined) {
     throw new Error('run.started must create a nonterminal running Run');
   }
-  const objective = state.objectives[run.objective_id];
+  const objective = ownRecordValue(state.objectives, run.objective_id);
   if (objective === undefined) throw new Error('run.started references an unknown Objective');
   if (TERMINAL_OBJECTIVE_STATES.includes(objective.state)) {
     throw new Error('terminal Objective cannot start a Run');
@@ -829,7 +871,7 @@ function reduceRunStarted(
   if (objective.active_run_id !== undefined) {
     throw new Error('Objective already has an active Run');
   }
-  const trigger = state.triggers[run.trigger_id];
+  const trigger = ownRecordValue(state.triggers, run.trigger_id);
   if (trigger === undefined || trigger.objective_id !== objective.objective_id) {
     throw new Error('run.started references an invalid Trigger');
   }
@@ -879,10 +921,10 @@ function reduceRunTerminal(
       && (payload.state === 'completed' || payload.state === 'cancelled')) {
     throw new Error('completed or cancelled Run cannot be retryable');
   }
-  const run = state.runs[payload.run_id];
+  const run = ownRecordValue(state.runs, payload.run_id);
   if (run === undefined) throw new Error('run.terminal references an unknown Run');
   if (TERMINAL_RUN_STATES.includes(run.state)) throw new Error('terminal Run is immutable');
-  const objective = state.objectives[run.objective_id];
+  const objective = ownRecordValue(state.objectives, run.objective_id);
   if (objective === undefined || objective.active_run_id !== run.run_id) {
     throw new Error('run.terminal Run is not active for its Objective');
   }
@@ -924,7 +966,7 @@ function reduceObjectiveTerminal(
   if (!TERMINAL_OBJECTIVE_STATES.includes(payload.state)) {
     throw new Error('objective.terminal state must be terminal');
   }
-  const objective = state.objectives[payload.objective_id];
+  const objective = ownRecordValue(state.objectives, payload.objective_id);
   if (objective === undefined) throw new Error('objective.terminal references an unknown Objective');
   if (TERMINAL_OBJECTIVE_STATES.includes(objective.state)) {
     throw new Error('terminal Objective is immutable');
@@ -939,7 +981,7 @@ function reduceObjectiveTerminal(
       || event.causation_id !== objective.terminal_run_id) {
     throw new Error('objective.terminal causation must identify its sealed terminal Run');
   }
-  const terminalRun = state.runs[objective.terminal_run_id];
+  const terminalRun = ownRecordValue(state.runs, objective.terminal_run_id);
   if (terminalRun === undefined
       || terminalRun.objective_id !== objective.objective_id
       || !TERMINAL_RUN_STATES.includes(terminalRun.state)

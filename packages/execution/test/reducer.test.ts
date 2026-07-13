@@ -160,6 +160,74 @@ describe('execution event compatibility and envelope validation', () => {
     expect(payload).toMatchObject({ type: 'objective.admitted' });
   });
 
+  it('explicitly migrates each unchanged 1.0 event family', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    await executionJournal.admit({
+      ...ADMISSION,
+      delivery_dedupe_key: 'delivery-2',
+      source_revision: 2,
+    });
+    const state = executionJournal.state;
+    const currentEvents = [
+      executionJournal.events[0]!,
+      executionJournal.events[1]!,
+      envelope(state, { type: 'run.started', run: run() }, 'objective-1', 'trigger-1'),
+      envelope(
+        state,
+        { type: 'objective.terminal', objective_id: 'objective-1', state: 'completed' },
+        'objective-1',
+        'run-1',
+      ),
+    ];
+
+    for (const current of currentEvents) {
+      const legacy = { ...current, format_version: { major: 1, minor: 0 } };
+      const upcast = upcastExecutionEventEnvelopeAfterHashVerification(legacy);
+
+      expect(upcast.format_version).toEqual(EXECUTION_FORMAT_VERSION);
+      expect(upcast.payload).toEqual(current.payload);
+      expect(upcast.payload).not.toBe(current.payload);
+    }
+  });
+
+  it('rejects historical run.terminal because 1.0 cannot supply objective disposition', () => {
+    const legacy = {
+      ...envelope(
+        createExecutionState(),
+        {
+          type: 'run.terminal',
+          run_id: 'run-1',
+          state: 'failed',
+          stop_reason: 'internal_error',
+        } as unknown as ExecutionEventV1,
+        'objective-1',
+        'run-1',
+      ),
+      format_version: { major: 1, minor: 0 },
+    };
+
+    expect(() => upcastExecutionEventEnvelopeAfterHashVerification(legacy)).toThrow(
+      'run.terminal format 1.0 cannot be upcast without objective_disposition',
+    );
+  });
+
+  it('rejects unknown 1.0 event families instead of blindly stamping the current minor', () => {
+    const legacy = {
+      ...envelope(
+        createExecutionState(),
+        { type: 'objective.reopened' } as unknown as ExecutionEventV1,
+        'objective-1',
+        'cause-1',
+      ),
+      format_version: { major: 1, minor: 0 },
+    };
+
+    expect(() => upcastExecutionEventEnvelopeAfterHashVerification(legacy)).toThrow(
+      'unsupported execution event type objective.reopened for format 1.0',
+    );
+  });
+
   it.each([
     ['sequence gap', { seq: 3 }],
     ['fractional sequence', { seq: 1.5 }],
@@ -200,6 +268,18 @@ describe('execution event compatibility and envelope validation', () => {
     expect(() => reduceExecutionEvent(state, duplicateId)).toThrow(
       'event_id event-1 already exists',
     );
+  });
+
+  it('treats prototype-named event IDs as ordinary own keys', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    const first = structuredClone(executionJournal.events[0]!);
+    first.event_id = 'toString';
+
+    const state = reduceExecutionEvent(createExecutionState(), first);
+
+    expect(Object.prototype.hasOwnProperty.call(state.event_ids, 'toString')).toBe(true);
+    expect(state.event_ids.toString).toBe(true);
   });
 
   it.each([
@@ -251,6 +331,20 @@ describe('execution event compatibility and envelope validation', () => {
 });
 
 describe('execution lifecycle reducer', () => {
+  it('rejects objective.admitted with an initial terminal Run ID', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    const attacked = structuredClone(executionJournal.events[0]!);
+    if (attacked.payload.type !== 'objective.admitted') {
+      throw new Error('expected objective.admitted fixture');
+    }
+    attacked.payload.objective.terminal_run_id = 'run-forged';
+
+    expect(() => reduceExecutionEvent(createExecutionState(), attacked)).toThrow(
+      'objective.admitted Objective cannot have terminal_run_id',
+    );
+  });
+
   it('starts a Run from an accepted Trigger and marks its Objective running', async () => {
     const state = await admittedState();
 

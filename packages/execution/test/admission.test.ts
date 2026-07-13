@@ -225,6 +225,136 @@ describe('ExecutionJournal admission', () => {
     expect(journal.state.seq).toBe(0);
   });
 
+  it('treats prototype-named IDs and delivery dedupe keys as ordinary own keys', async () => {
+    const counters = { objective: 0, trigger: 0, event: 0 };
+    const ids = {
+      objective: ['constructor'],
+      trigger: ['toString', 'trigger-2'],
+      event: ['hasOwnProperty', 'event-2'],
+    } as const;
+    const journal = new ExecutionJournal({
+      journal_id: 'journal-1',
+      create_id: (kind) => ids[kind][counters[kind]++]!,
+      hash_event: (event) => `hash-${event.seq}`,
+    });
+
+    const first = await journal.admit(admission({ dedupe: 'toString' }));
+    const duplicate = await journal.admit(admission({ dedupe: 'toString' }));
+    const second = await journal.admit(admission({ dedupe: 'constructor', revision: 4 }));
+
+    expect(first).toEqual({ admission_id: 'toString' });
+    expect(duplicate).toEqual(first);
+    expect(second).toEqual({ admission_id: 'trigger-2' });
+    expect(journal.events).toHaveLength(2);
+    expect(Object.prototype.hasOwnProperty.call(journal.state.objectives, 'constructor')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(journal.state.triggers, 'toString')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(journal.state.event_ids, 'hasOwnProperty')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(
+      journal.state.trigger_ids_by_delivery_dedupe_key,
+      'constructor',
+    )).toBe(true);
+  });
+
+  it('is failure-atomic when an ID factory throws and accepts the next admission', async () => {
+    let fail = true;
+    const counters = { objective: 0, trigger: 0, event: 0 };
+    const journal = new ExecutionJournal({
+      journal_id: 'journal-1',
+      create_id: (kind) => {
+        if (fail) {
+          fail = false;
+          throw new Error('injected ID failure');
+        }
+        return `${kind}-${++counters[kind]}`;
+      },
+      hash_event: (event) => `hash-${event.seq}`,
+    });
+
+    await expect(journal.admit(admission())).rejects.toThrow('injected ID failure');
+    expect(journal.events).toHaveLength(0);
+    expect(journal.state).toMatchObject({ seq: 0, hash: null });
+
+    await expect(journal.admit(admission())).resolves.toEqual({ admission_id: 'trigger-1' });
+    expect(journal.events).toHaveLength(1);
+    expect(journal.state.seq).toBe(1);
+  });
+
+  it('is failure-atomic when a hash factory throws and accepts the next admission', async () => {
+    let fail = true;
+    const counters = { objective: 0, trigger: 0, event: 0 };
+    const journal = new ExecutionJournal({
+      journal_id: 'journal-1',
+      create_id: (kind) => `${kind}-${++counters[kind]}`,
+      hash_event: (event) => {
+        if (fail) {
+          fail = false;
+          throw new Error('injected hash failure');
+        }
+        return `hash-${event.seq}`;
+      },
+    });
+
+    await expect(journal.admit(admission())).rejects.toThrow('injected hash failure');
+    expect(journal.events).toHaveLength(0);
+    expect(journal.state).toMatchObject({ seq: 0, hash: null });
+
+    await expect(journal.admit(admission())).resolves.toEqual({ admission_id: 'trigger-2' });
+    expect(journal.events).toHaveLength(1);
+    expect(journal.state.seq).toBe(1);
+  });
+
+  it('prevents hash callback mutation atomically and accepts the next admission', async () => {
+    let attack = true;
+    const counters = { objective: 0, trigger: 0, event: 0 };
+    const journal = new ExecutionJournal({
+      journal_id: 'journal-1',
+      create_id: (kind) => `${kind}-${++counters[kind]}`,
+      hash_event: (event) => {
+        if (attack) {
+          attack = false;
+          (event as { seq: number }).seq = 999;
+        }
+        return `hash-${event.seq}`;
+      },
+    });
+
+    await expect(journal.admit(admission())).rejects.toThrow(TypeError);
+    expect(journal.events).toHaveLength(0);
+    expect(journal.state).toMatchObject({ seq: 0, hash: null });
+
+    await expect(journal.admit(admission())).resolves.toEqual({ admission_id: 'trigger-2' });
+    expect(journal.events[0]).toMatchObject({ seq: 1, hash: 'hash-1' });
+    expect(journal.state.seq).toBe(1);
+  });
+
+  it('does not publish reducer rejection and accepts a later admission', async () => {
+    const counters = { objective: 0, trigger: 0, event: 0 };
+    const eventIds = ['event-1', 'event-1', 'event-2'];
+    const journal = new ExecutionJournal({
+      journal_id: 'journal-1',
+      create_id: (kind) => kind === 'event'
+        ? eventIds[counters.event++]!
+        : `${kind}-${++counters[kind]}`,
+      hash_event: (event) => `hash-${event.seq}`,
+    });
+    await journal.admit(admission());
+    const stateBeforeFailure = journal.state;
+    const eventsBeforeFailure = journal.events;
+
+    await expect(journal.admit(admission({ dedupe: 'delivery-2', revision: 4 }))).rejects.toThrow(
+      'event_id event-1 already exists',
+    );
+    expect(journal.state).toBe(stateBeforeFailure);
+    expect(journal.events).toBe(eventsBeforeFailure);
+    expect(journal.state.objectives['objective-1']?.admitted_source_revision).toBe(3);
+
+    await expect(journal.admit(admission({ dedupe: 'delivery-3', revision: 5 }))).resolves.toEqual({
+      admission_id: 'trigger-3',
+    });
+    expect(journal.events.map((event) => event.event_id)).toEqual(['event-1', 'event-2']);
+    expect(journal.state).toMatchObject({ seq: 2, hash: 'hash-2' });
+  });
+
   it('serializes concurrent admissions so the canonical Objective is created once', async () => {
     const journal = deterministicJournal();
 

@@ -63,13 +63,15 @@ export class ExecutionJournal {
 
   private admitSerialized(admissionInput: ObjectiveAdmissionV1): ObjectiveAdmissionReceipt {
     const admission = normalizeAdmission(admissionInput);
-    const existingTriggerId = this.state.trigger_ids_by_delivery_dedupe_key[
-      admission.delivery_dedupe_key
-    ];
+    const existingTriggerId = ownRecordValue(
+      this.state.trigger_ids_by_delivery_dedupe_key,
+      admission.delivery_dedupe_key,
+    );
     if (existingTriggerId !== undefined) {
-      const existingFingerprint = this.state.admission_fingerprints_by_delivery_dedupe_key[
-        admission.delivery_dedupe_key
-      ];
+      const existingFingerprint = ownRecordValue(
+        this.state.admission_fingerprints_by_delivery_dedupe_key,
+        admission.delivery_dedupe_key,
+      );
       if (existingFingerprint !== admissionFingerprint(admission)) {
         throw new Error('delivery_dedupe_key already identifies a different admission');
       }
@@ -77,7 +79,10 @@ export class ExecutionJournal {
     }
 
     const canonicalKey = canonicalObjectiveKey(admission.canonical_subject);
-    const existingObjectiveId = this.state.objective_ids_by_canonical_key[canonicalKey];
+    const existingObjectiveId = ownRecordValue(
+      this.state.objective_ids_by_canonical_key,
+      canonicalKey,
+    );
     if (existingObjectiveId !== undefined) {
       return this.admitTrigger(admission, existingObjectiveId);
     }
@@ -121,7 +126,7 @@ export class ExecutionJournal {
     admission: ObjectiveAdmissionV1,
     objective_id: string,
   ): ObjectiveAdmissionReceipt {
-    const objective = this.state.objectives[objective_id];
+    const objective = ownRecordValue(this.state.objectives, objective_id);
     if (objective === undefined) throw new Error('canonical Objective index is corrupt');
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(objective.state)) {
       throw new Error('terminal Objective cannot accept another Trigger');
@@ -184,4 +189,11 @@ function assertNonEmpty(value: unknown, field: string): asserts value is string 
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error(`${field} must be non-empty`);
   }
+}
+
+function ownRecordValue<T>(
+  records: Readonly<Record<string, T>>,
+  key: string,
+): T | undefined {
+  return Object.prototype.hasOwnProperty.call(records, key) ? records[key] : undefined;
 }
