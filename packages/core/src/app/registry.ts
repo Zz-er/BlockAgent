@@ -42,9 +42,16 @@ import type {
   CommandResult,
   InstallResult,
   JsonSchema,
+  ManagedCommandDeclaration,
   SystemAgentHandle,
   TokenBudget,
 } from './types.js';
+import type {
+  CommandReceipt,
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 import type { ContractDef } from './contracts.js';
 import { effectiveTrust, resolveHost } from './host.js';
 import { assertStateWithinQuota } from './state_quota.js';
@@ -52,6 +59,12 @@ import { makeGenericProjectionBuilder } from '../apps/_projection.js';
 import type { AppHost } from './app_host.js';
 import { InProcessHost } from './in_process_host.js';
 import { current_chain_trust } from '../core/taint.js';
+import {
+  executeManagedRegistration,
+  lockManagedRegistration,
+  reconcileManagedRegistration,
+  validateManagedRegistration,
+} from './managed.js';
 
 // ============================================================================
 // Capability ceiling (INV #19 — O(1) set-membership, injected seam)
@@ -1158,6 +1171,10 @@ export class AppRegistry
     return this.apps.get(app_id)?.commands.get(command) ?? null;
   }
 
+  resolve_managed(full_name: string): ManagedCommandDeclaration | null {
+    return this.resolve_command(full_name)?.managed?.declaration ?? null;
+  }
+
   /**
    * Resolve the AUTHORED trust of the App that owns a command (UH-2 §3.8). The
    * PolicyEngine consults this (via the injected `trust_resolver`) so the
@@ -1196,6 +1213,34 @@ export class AppRegistry
     // the child. route stays thin: it does not applyOps and does not re-policy (that is
     // Operations' job, INV#11).
     return instance.host.route_command(command, args, invoker);
+  }
+
+  async route_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<InvocationOutcome> {
+    const { app_id, command } = splitCommandName(full_name);
+    const instance = this.apps.get(app_id);
+    if (!instance?.commands.get(command)?.managed) {
+      throw new Error(`no managed command: ${full_name}`);
+    }
+    if (!instance.host.route_managed_command) throw new Error(`managed host unavailable: ${app_id}`);
+    return instance.host.route_managed_command(command, args, envelope);
+  }
+
+  async reconcile_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome> {
+    const { app_id, command } = splitCommandName(full_name);
+    const instance = this.apps.get(app_id);
+    if (!instance?.commands.get(command)?.managed) {
+      throw new Error(`no managed command: ${full_name}`);
+    }
+    if (!instance.host.reconcile_managed_command) throw new Error(`managed host unavailable: ${app_id}`);
+    return instance.host.reconcile_managed_command(command, args, envelope);
   }
 
   // --------------------------------------------------------------------------
@@ -1383,6 +1428,34 @@ export class AppRegistry
     // would run untrusted code in the trusted domain, defeating resolveHost). A boot
     // that installs a sandboxed app MUST wire the factory.
     const kind = resolveHost(manifest);
+    for (const [name, command] of commands) {
+      try {
+        validateManagedRegistration(installed_id, command, kind);
+      } catch (error) {
+        throw new AppManifestError(error instanceof Error ? error.message : String(error), installed_id);
+      }
+      if (command.managed) {
+        commands.set(name, { ...command, managed: lockManagedRegistration(command.managed) });
+      }
+    }
+    const run_managed_command = async (
+      command: string,
+      args: unknown,
+      envelope: InvocationEnvelopeV1,
+    ): Promise<InvocationOutcome> => {
+      const registration = commands.get(command)?.managed;
+      if (!registration) throw new Error(`no managed command: ${installed_id}.${command}`);
+      return executeManagedRegistration(installed_id, command, registration, args, envelope);
+    };
+    const reconcile_managed = async (
+      command: string,
+      args: unknown,
+      envelope: InvocationEnvelopeV1,
+    ): Promise<ReconciliationOutcome> => {
+      const registration = commands.get(command)?.managed;
+      if (!registration) throw new Error(`no managed command: ${installed_id}.${command}`);
+      return reconcileManagedRegistration(installed_id, command, registration, args, envelope);
+    };
     let host: AppHost;
     if (kind === 'in-process') {
       host = new InProcessHost(
@@ -1390,6 +1463,8 @@ export class AppRegistry
         ctx,
         () => this.runUninstallHook(installed_id),
         run_command,
+        run_managed_command,
+        reconcile_managed,
       );
     } else {
       if (!this.child_host_factory) {

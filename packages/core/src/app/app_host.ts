@@ -37,6 +37,11 @@
 import type { AppContext, CommandResult } from './types.js';
 import type { AppHostKind } from './types.js';
 import type { InvokerContext } from '../core/types.js';
+import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 
 export interface AppHost {
   /** Installed app id (post collision-rename) — the key the registry indexes by. */
@@ -55,6 +60,19 @@ export interface AppHost {
    * `command` is the BARE command name (registry splits `<app_id>.<command>`).
    */
   route_command(command: string, args: unknown, invoker: InvokerContext): Promise<CommandResult>;
+
+  /** Whether this carrier has an audited managed-command transport. */
+  readonly supports_managed_commands?: boolean;
+  route_managed_command?(
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<InvocationOutcome>;
+  reconcile_managed_command?(
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome>;
 
   /**
    * Whether the app is currently activated. The registry reads this to decide

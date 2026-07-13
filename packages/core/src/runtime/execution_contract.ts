@@ -70,15 +70,15 @@ export type ProposedTurn =
   | { kind: 'send_failed'; turn_id: string; error: string; telemetry: TurnTelemetry };
 
 export interface InvocationEnvelopeV1 {
-  version: 1;
-  objective_id: string;
-  run_id: string;
-  turn_id: string;
-  call_id: string;
-  attempt: number;
-  idempotency_key: string;
-  deadline_at: string;
-  fence_token: string;
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly attempt: number;
+  readonly idempotency_key: string;
+  readonly deadline_at: string;
+  readonly fence_token: string;
 }
 
 export interface AuthorizationGrant {
@@ -94,17 +94,17 @@ export type AuthorizationOutcome =
   | { kind: 'denied'; reason: string };
 
 export type CommandReceipt =
-  | { kind: 'succeeded'; call_id: string; result: unknown }
-  | { kind: 'rejected'; call_id: string; error: string };
+  | { readonly kind: 'succeeded'; readonly call_id: string; readonly result: unknown }
+  | { readonly kind: 'rejected'; readonly call_id: string; readonly error: string };
 
 export type InvocationOutcome =
-  | { kind: 'receipt'; receipt: CommandReceipt }
-  | { kind: 'uncertain'; reason: string; safe_to_retry: false };
+  | { readonly kind: 'receipt'; readonly receipt: CommandReceipt }
+  | { readonly kind: 'uncertain'; readonly reason: string; readonly safe_to_retry: false };
 
 export type ReconciliationOutcome =
-  | { kind: 'receipt'; receipt: CommandReceipt }
-  | { kind: 'pending'; safe_to_retry: false }
-  | { kind: 'unknown'; reason: string; safe_to_retry: false };
+  | { readonly kind: 'receipt'; readonly receipt: CommandReceipt }
+  | { readonly kind: 'pending'; readonly safe_to_retry: false }
+  | { readonly kind: 'unknown'; readonly reason: string; readonly safe_to_retry: false };
 
 export interface ObservationCommitReceipt {
   call_id: string;

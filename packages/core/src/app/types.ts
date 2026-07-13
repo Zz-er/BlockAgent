@@ -36,6 +36,12 @@ import type {
 // Type-only import; erased at compile time, so the contracts.ts↔types.ts cycle is
 // purely structural (no runtime dependency edge, core's runtime closure unchanged).
 import type { ContractDef } from './contracts.js';
+import type {
+  CommandReceipt,
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 
 // ============================================================================
 // §9 Capabilities (referenced by manifests; full ACL model lives in policy.ts)
@@ -194,6 +200,66 @@ export interface CommandResult {
   end_turn_kind?: 'reply' | 'yield';
 }
 
+/** Versioned declaration for the only two command lanes the managed kernel accepts. */
+export interface ManagedCommandDeclaration {
+  readonly effect: 'read' | 'external';
+  readonly idempotency: 'intrinsic' | 'keyed' | 'none';
+  readonly reconciliation: 'status_lookup' | 'none';
+  readonly sensitive_paths?: readonly string[];
+}
+
+/** Auditable V1 guarantees an external adapter must declare and implement. */
+export interface ManagedExternalProtocolV1 {
+  readonly version: 1;
+  readonly reservation: 'atomic';
+  readonly request_digest: 'sha256';
+  readonly status_consistency: 'linearizable';
+  readonly terminal_receipts: 'immutable';
+  readonly retention: 'no_expiry';
+}
+
+export interface ManagedExternalReservation {
+  readonly call_id: string;
+  readonly idempotency_key: string;
+  readonly request_sha256: string;
+}
+
+export type ManagedReservationOutcome =
+  | ({ readonly kind: 'reserved' | 'existing' } & ManagedExternalReservation)
+  | ({ readonly kind: 'conflict' } & ManagedExternalReservation);
+
+export interface ManagedExternalInvocation {
+  readonly args: unknown;
+  readonly envelope: InvocationEnvelopeV1;
+  readonly request_sha256: string;
+}
+
+export interface ManagedExternalStatus extends ManagedExternalReservation {}
+
+export type ManagedAdapterStatusOutcome =
+  | { readonly kind: 'receipt'; readonly receipt: CommandReceipt }
+  | { readonly kind: 'pending' }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'conflict' };
+
+export interface ManagedExternalAdapter {
+  readonly protocol: ManagedExternalProtocolV1;
+  reserve(request: ManagedExternalReservation): Promise<ManagedReservationOutcome>;
+  invoke(request: ManagedExternalInvocation): Promise<InvocationOutcome>;
+  status(request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome>;
+}
+
+export type ManagedReadonlyHandler = (
+  args: unknown,
+  envelope: InvocationEnvelopeV1,
+) => Promise<CommandReceipt>;
+
+export interface ManagedCommandRegistration {
+  readonly declaration: ManagedCommandDeclaration;
+  readonly readonly?: ManagedReadonlyHandler;
+  readonly external?: ManagedExternalAdapter;
+}
+
 /**
  * CommandManifest — declares one command exposed by an App (§4). The SAME command
  * is available to every invoker (user / agent / app); there is no separate
@@ -242,6 +308,8 @@ export interface CommandManifest<TState = unknown> {
    * decoupled from this manifest and O(1) (INV #19).
    */
   allowed_invokers?: InvokerContext['invoker'][];
+  /** Separate, fail-closed Kernel entry. It is never inferred from legacy readonly/invoke. */
+  managed?: ManagedCommandRegistration;
   /**
    * Execute the command. Receives validated args, the App's runtime handle, and
    * the invoker context (so a command may behave differently for user vs agent
@@ -607,6 +675,18 @@ export interface CommandRegistry {
    * assume the PolicyEngine has already allowed this call.
    */
   route(full_name: string, args: unknown, invoker: InvokerContext): Promise<CommandResult>;
+  /** Resolve and route only explicit managed registrations; never fall back to route(). */
+  resolve_managed(full_name: string): ManagedCommandDeclaration | null;
+  route_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<InvocationOutcome>;
+  reconcile_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome>;
 }
 
 /**

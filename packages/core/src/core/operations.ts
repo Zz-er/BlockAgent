@@ -43,6 +43,11 @@ import type {
   Operations as OperationsContract,
 } from './types.js';
 import { BlockTree, BlockTreeError, is_valid_block_name, owner_app_id } from './block.js';
+import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 import { current_chain_trust, run_in_chain, stricter_trust } from './taint.js';
 import { PolicyEngine, PRIMITIVE_COMMANDS } from './policy.js';
 // UH-2 SS4c (task#19): the SHARED, pure provenance helpers — the SAME injection scanner +
@@ -314,6 +319,38 @@ export class Operations implements OperationsContract {
     }
 
     return { status: 'ok', result };
+  }
+
+  /** Policy-gated entry for explicit managed registrations. Never calls legacy route(). */
+  async invoke_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+    invoker_ctx: InvokerContext,
+  ): Promise<InvocationOutcome> {
+    const decision = this.policy.check({ full_name, args }, invoker_ctx);
+    if (decision.kind === 'deny') throw new Error(`managed command denied: ${decision.reason}`);
+    if (decision.kind === 'pending') throw new Error('managed command requires policy approval');
+    if (this.registry.resolve_managed(full_name) === null) {
+      throw new Error(`no managed command: ${full_name}`);
+    }
+    return this.registry.route_managed(full_name, args, envelope);
+  }
+
+  /** Recovery entry. External commands reach status only; readonly commands re-execute. */
+  async reconcile_managed(
+    full_name: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+    invoker_ctx: InvokerContext,
+  ): Promise<ReconciliationOutcome> {
+    const decision = this.policy.check({ full_name, args }, invoker_ctx);
+    if (decision.kind === 'deny') throw new Error(`managed reconciliation denied: ${decision.reason}`);
+    if (decision.kind === 'pending') throw new Error('managed reconciliation requires policy approval');
+    if (this.registry.resolve_managed(full_name) === null) {
+      throw new Error(`no managed command: ${full_name}`);
+    }
+    return this.registry.reconcile_managed(full_name, args, envelope);
   }
 
   /**

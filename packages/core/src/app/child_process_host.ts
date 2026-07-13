@@ -46,6 +46,11 @@ import type {
 } from '../core/types.js';
 import { FramedRpcChannel, type RpcChannel } from './rpc/channel.js';
 import { parentTransport, type ChildProcessLike } from './rpc/child_process_transport.js';
+import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 
 /**
  * The main-side capabilities ChildProcessHost needs, injected so it stays decoupled.
@@ -98,6 +103,7 @@ export interface ChildProcessHostOptions {
 export class ChildProcessHost implements AppHost {
   readonly app_id: string;
   readonly kind = 'child-process' as const;
+  readonly supports_managed_commands = false;
 
   private readonly pkg_path: string;
   private readonly deps: HostDeps;
@@ -188,6 +194,22 @@ export class ChildProcessHost implements AppHost {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  async route_managed_command(
+    _command: string,
+    _args: unknown,
+    _envelope: InvocationEnvelopeV1,
+  ): Promise<InvocationOutcome> {
+    throw new Error(`app '${this.app_id}' child carrier does not implement managed commands`);
+  }
+
+  async reconcile_managed_command(
+    _command: string,
+    _args: unknown,
+    _envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome> {
+    throw new Error(`app '${this.app_id}' child carrier does not implement managed commands`);
   }
 
   /**

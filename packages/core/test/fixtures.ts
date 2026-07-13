@@ -116,6 +116,18 @@ export class TestCommandRegistry implements CommandRegistry {
     return handler(args, invoker);
   }
 
+  resolve_managed(): null {
+    return null;
+  }
+
+  async route_managed(): Promise<never> {
+    throw new Error('managed commands are not configured in TestCommandRegistry');
+  }
+
+  async reconcile_managed(): Promise<never> {
+    throw new Error('managed commands are not configured in TestCommandRegistry');
+  }
+
   /** A CapabilityResolver wired to this registry, for the PolicyEngine. */
   capabilityResolver(): CapabilityResolver {
     return (full_name) => this.commands.get(full_name)?.capabilities ?? [];

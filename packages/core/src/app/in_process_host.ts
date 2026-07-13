@@ -21,9 +21,15 @@
 import type { AppContext, CommandResult } from './types.js';
 import type { AppHost } from './app_host.js';
 import type { InvokerContext } from '../core/types.js';
+import type {
+  InvocationEnvelopeV1,
+  InvocationOutcome,
+  ReconciliationOutcome,
+} from '../runtime/execution_contract.js';
 
 export class InProcessHost implements AppHost {
   readonly kind = 'in-process' as const;
+  readonly supports_managed_commands = true;
 
   /**
    * @param app_id  installed app id (registry key).
@@ -54,6 +60,16 @@ export class InProcessHost implements AppHost {
       args: unknown,
       invoker: InvokerContext,
     ) => Promise<CommandResult>,
+    private readonly run_managed_command?: (
+      command: string,
+      args: unknown,
+      envelope: InvocationEnvelopeV1,
+    ) => Promise<InvocationOutcome>,
+    private readonly reconcile_managed?: (
+      command: string,
+      args: unknown,
+      envelope: InvocationEnvelopeV1,
+    ) => Promise<ReconciliationOutcome>,
   ) {}
 
   /**
@@ -63,6 +79,24 @@ export class InProcessHost implements AppHost {
    */
   async route_command(command: string, args: unknown, invoker: InvokerContext): Promise<CommandResult> {
     return this.run_command(command, args, invoker);
+  }
+
+  async route_managed_command(
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<InvocationOutcome> {
+    if (!this.run_managed_command) throw new Error(`app '${this.app_id}' has no managed carrier`);
+    return this.run_managed_command(command, args, envelope);
+  }
+
+  async reconcile_managed_command(
+    command: string,
+    args: unknown,
+    envelope: InvocationEnvelopeV1,
+  ): Promise<ReconciliationOutcome> {
+    if (!this.reconcile_managed) throw new Error(`app '${this.app_id}' has no managed carrier`);
+    return this.reconcile_managed(command, args, envelope);
   }
 
   /** In-process is always active — the ctx is live from install onward. */
