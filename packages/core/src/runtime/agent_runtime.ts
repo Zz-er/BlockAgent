@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * runtime/agent_runtime.ts — owned by impl-runtime
  *
@@ -59,9 +61,12 @@ import { combineResults, validateAgainstSchema } from '../app/contracts.js';
 import type {
   AuthorizationGrant,
   AuthorizationOutcome,
+  CommandReceiptCommitReceiptV1,
+  CommandReceiptCommitRequestV1,
   ExecutionDriver,
   ExecutionPort,
   GenerateTurnInput,
+  GenerationContextProjectionV1,
   InvocationEnvelopeV1,
   InvocationOutcome,
   ObservationCommitPort,
@@ -657,8 +662,19 @@ export class AgentRuntime implements ExecutionPort {
   private async generateTurnInternal(input: GenerateTurnInput): Promise<InternalGeneratedTurn> {
     await this.observation_barrier;
     if (this.observation_failed) throw this.observation_failure;
+    let projection: GenerationContextProjectionV1 | undefined;
+    if (this.execution_driver !== undefined) {
+      if (this.observation_commit_port === undefined) {
+        throw new Error('managed generation requires an observation commit port');
+      }
+      projection = validateGenerationProjection(
+        await this.observation_commit_port.prepare_generation(input.run_id),
+        input.run_id,
+      );
+    }
     const snapshot = this.ops.snapshot();
-    const prompt = await this.renderer.render(snapshot);
+    const rendered = await this.renderer.render(snapshot);
+    const prompt = projection === undefined ? rendered : withGenerationProjection(rendered, projection);
     this.pending_feedback = null;
     const renderTelemetry = this.turnTelemetry(prompt);
 
@@ -752,6 +768,32 @@ export class AgentRuntime implements ExecutionPort {
     throw managedExecutionUnavailable();
   }
 
+  commit_command_receipt(
+    request: CommandReceiptCommitRequestV1,
+  ): Promise<CommandReceiptCommitReceiptV1> {
+    if (this.observation_commit_port === undefined) {
+      return Promise.reject(managedExecutionUnavailable());
+    }
+    let snapshot: CommandReceiptCommitRequestV1;
+    try {
+      snapshot = structuredClone(request);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.observation_barrier.then(async () => {
+      if (this.observation_failed) throw this.observation_failure;
+      return this.observation_commit_port!.commit_command_receipt(snapshot);
+    });
+    this.observation_barrier = result.then(
+      () => undefined,
+      (error) => {
+        this.observation_failed = true;
+        this.observation_failure = error;
+      },
+    );
+    return result;
+  }
+
   commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1> {
     if (this.observation_commit_port === undefined) {
       return Promise.reject(managedExecutionUnavailable());
@@ -787,6 +829,7 @@ export class AgentRuntime implements ExecutionPort {
     await this.consumeRefresh();
     const generated = await this.generateTurnInternal({
       admission_id: `legacy:${this._wake_seq}`,
+      run_id: `legacy:${this._wake_seq}`,
       turn_id: `${this._wake_seq}.${this._turn_index}`,
     });
     const proposal = generated.proposal;
@@ -1624,14 +1667,83 @@ function validateObservationCommitReceipt(
       || !Number.isSafeInteger(receipt.journal_seq) || receipt.journal_seq <= 0) {
     throw new Error('observation commit receipt has invalid durable metadata');
   }
-  const envelope = request.envelope;
-  if (receipt.objective_id !== envelope.objective_id
-      || receipt.run_id !== envelope.run_id
-      || receipt.turn_id !== envelope.turn_id
-      || receipt.call_id !== envelope.call_id) {
+  if (receipt.call_id !== request.call_id) {
     throw new Error('observation commit receipt binding mismatch');
   }
   return Object.freeze(structuredClone(receipt));
+}
+
+function validateGenerationProjection(
+  projection: GenerationContextProjectionV1,
+  runId: string,
+): GenerationContextProjectionV1 {
+  const keys = ['version', 'run_id', 'serialized', 'serialized_bytes', 'sha256'];
+  if (typeof projection !== 'object' || projection === null || Array.isArray(projection)
+      || Object.getPrototypeOf(projection) !== Object.prototype
+      || Object.getOwnPropertySymbols(projection).length > 0
+      || Object.keys(projection).length !== keys.length) {
+    throw new Error('generation context projection has an invalid shape');
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(projection);
+  for (const key of keys) {
+    const descriptor = descriptors[key];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)
+        || descriptor.value === undefined) {
+      throw new Error(`generation context projection.${key} is invalid`);
+    }
+  }
+  if (projection.version !== 1 || projection.run_id !== runId
+      || typeof projection.serialized !== 'string'
+      || !Number.isSafeInteger(projection.serialized_bytes)
+      || projection.serialized_bytes !== Buffer.byteLength(projection.serialized, 'utf8')
+      || !/^[a-f0-9]{64}$/.test(projection.sha256)
+      || sha256(projection.serialized) !== projection.sha256) {
+    throw new Error('generation context projection binding or digest mismatch');
+  }
+  return Object.freeze(structuredClone(projection));
+}
+
+function withGenerationProjection(
+  prompt: RenderedPrompt,
+  projection: GenerationContextProjectionV1,
+): RenderedPrompt {
+  const overlay = `managed:observation_projection\n${projection.serialized}`;
+  const segments = prompt.segments.map((segment) => ({
+    ...segment,
+    rendered: typeof segment.rendered === 'string'
+      ? segment.rendered
+      : segment.rendered.map((part) => ({ ...part })),
+  }));
+  const volatile = segments.find((segment) => segment.tier === 'volatile');
+  if (volatile === undefined) {
+    segments.push({ tier: 'volatile', rendered: overlay, cache_boundary: true });
+  } else if (typeof volatile.rendered === 'string') {
+    volatile.rendered = `${volatile.rendered}\n\n${overlay}`;
+  } else {
+    volatile.rendered = [...volatile.rendered, { type: 'text', value: overlay }];
+  }
+  const actualVolatile = segments.find((segment) => segment.tier === 'volatile')!;
+  const volatileHash = sha256(
+    typeof actualVolatile.rendered === 'string'
+      ? actualVolatile.rendered
+      : JSON.stringify(actualVolatile.rendered),
+  );
+  const segment_hashes = new Map(prompt.segment_hashes);
+  segment_hashes.set('volatile', volatileHash);
+  return {
+    segments,
+    segment_hashes,
+    snapshot_hash: sha256(JSON.stringify([
+      prompt.snapshot_hash,
+      projection.run_id,
+      projection.sha256,
+      volatileHash,
+    ])),
+  };
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
 /**

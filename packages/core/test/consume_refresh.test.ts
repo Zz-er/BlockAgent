@@ -342,7 +342,9 @@ describe('consume-refresh (real runtime + Operations + registry + renderer)', ()
       [COUNT_SUM],
     );
 
-    await w.runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-1' });
+    await w.runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'legacy:admission-1', turn_id: 'turn-1',
+    });
 
     expect(queryInvocations).toBe(0);
     expect(totalOf(w.reg, 'cons')).toBe(3);

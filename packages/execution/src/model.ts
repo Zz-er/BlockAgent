@@ -8,7 +8,7 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 2 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 3 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -120,6 +120,10 @@ export interface CommandReceiptRecordV1 {
   readonly command: { readonly name: string; readonly args: unknown };
   readonly envelope: InvocationEnvelopeV1;
   readonly declaration: ManagedCommandDeclaration;
+  readonly sanitization: {
+    readonly version: 1;
+    readonly credential_keys: readonly string[];
+  };
   readonly receipt: CommandReceipt;
 }
 
@@ -565,9 +569,14 @@ export function upcastExecutionEventEnvelopeAfterHashVerification(
       || version.minor > EXECUTION_FORMAT_VERSION.minor) {
     throw new Error('unsupported execution event format');
   }
-  const payload = version.minor === 0
+  let payload = version.minor === 0
     ? upcastMinorZeroPayload(input.payload)
     : input.payload;
+  if (version.minor === 2 && isRecord(payload)
+      && (payload.type === 'command.receipt_committed'
+        || payload.type === 'observation.receipt_committed')) {
+    throw new Error('format 1.2 command observations lack replay-verifiable sanitization');
+  }
   return immutableClone({
     format_version: EXECUTION_FORMAT_VERSION,
     journal_id: input.journal_id,
@@ -1159,7 +1168,12 @@ function reduceCommandReceiptCommitted(
   assertStrictKeys(payload, ['type', 'receipt'], [], 'command.receipt_committed payload');
   if (payload.type !== 'command.receipt_committed') throw new Error('command receipt type mismatch');
   const receipt = payload.receipt;
-  assertStrictKeys(receipt, ['version', 'command', 'envelope', 'declaration', 'receipt'], [], 'command receipt');
+  assertStrictKeys(
+    receipt,
+    ['version', 'command', 'envelope', 'declaration', 'sanitization', 'receipt'],
+    [],
+    'command receipt',
+  );
   if (receipt.version !== 1) throw new Error('command receipt.version must be 1');
   assertStrictKeys(receipt.command, ['name', 'args'], [], 'command receipt.command');
   assertNonEmpty(receipt.command.name, 'command receipt.command.name');
@@ -1193,7 +1207,34 @@ function reduceCommandReceiptCommitted(
     receipt.declaration.sensitive_paths.forEach((path, index) =>
       assertNonEmpty(path, `command receipt declaration sensitive_paths[${index}]`));
   }
+  assertStrictKeys(
+    receipt.sanitization,
+    ['version', 'credential_keys'],
+    [],
+    'command receipt.sanitization',
+  );
+  if (receipt.sanitization.version !== 1
+      || !Array.isArray(receipt.sanitization.credential_keys)) {
+    throw new Error('command receipt sanitization metadata is invalid');
+  }
+  const credentialKeys = receipt.sanitization.credential_keys.map((key, index) => {
+    assertNonEmpty(key, `command receipt sanitization credential_keys[${index}]`);
+    if (key !== key.toLowerCase()) {
+      throw new Error('command receipt sanitization credential keys must be lowercase');
+    }
+    return key;
+  });
+  if (new Set(credentialKeys).size !== credentialKeys.length
+      || [...credentialKeys].sort().some((key, index) => key !== credentialKeys[index])) {
+    throw new Error('command receipt sanitization credential keys must be sorted and unique');
+  }
   validateCommandReceipt(receipt.receipt, envelope.call_id);
+  assertCommandReceiptSanitized(
+    receipt.command.args,
+    receipt.receipt as unknown as CommandReceipt,
+    receipt.declaration as unknown as ManagedCommandDeclaration,
+    new Set(credentialKeys),
+  );
   const run = ownRecordValue(state.runs, envelope.run_id);
   if (run === undefined) throw new Error('command receipt references an unknown Run');
   if (run.objective_id !== envelope.objective_id) throw new Error('command receipt objective/run mismatch');
@@ -1216,6 +1257,68 @@ function reduceCommandReceiptCommitted(
       [envelope.call_id]: committed,
     },
   };
+}
+
+function assertCommandReceiptSanitized(
+  args: unknown,
+  receipt: CommandReceipt,
+  declaration: ManagedCommandDeclaration,
+  credentialKeys: ReadonlySet<string>,
+): void {
+  for (const path of declaration.sensitive_paths ?? []) {
+    if (path === '/error') {
+      if (receipt.kind !== 'rejected' || receipt.error !== '[REDACTED]') {
+        throw new Error('command receipt contains unsanitized sensitive path /error');
+      }
+      continue;
+    }
+    if (readJsonPointer(args, path) !== '[REDACTED]') {
+      throw new Error(`command receipt contains unsanitized sensitive path ${path} in args`);
+    }
+    if (receipt.kind === 'succeeded' && readJsonPointer(receipt.result, path) !== '[REDACTED]') {
+      throw new Error(`command receipt contains unsanitized sensitive path ${path} in result`);
+    }
+  }
+  assertCredentialKeysSanitized(args, credentialKeys, 'command args');
+  if (receipt.kind === 'succeeded') {
+    assertCredentialKeysSanitized(receipt.result, credentialKeys, 'command result');
+  }
+}
+
+function readJsonPointer(value: unknown, pointer: string): unknown {
+  if (!pointer.startsWith('/') || pointer === '/') {
+    throw new Error(`command receipt sensitive path ${pointer} is invalid`);
+  }
+  let current = value;
+  for (const encoded of pointer.slice(1).split('/')) {
+    if (/~(?:[^01]|$)/.test(encoded)) {
+      throw new Error(`command receipt sensitive path ${pointer} is invalid`);
+    }
+    const key = encoded.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (typeof current !== 'object' || current === null || !Object.hasOwn(current, key)) {
+      throw new Error(`command receipt sensitive path ${pointer} is missing`);
+    }
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+function assertCredentialKeysSanitized(
+  value: unknown,
+  credentialKeys: ReadonlySet<string>,
+  field: string,
+): void {
+  if (Array.isArray(value)) {
+    value.forEach((nested) => assertCredentialKeysSanitized(nested, credentialKeys, field));
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  for (const [key, nested] of Object.entries(value)) {
+    if (credentialKeys.has(key.toLowerCase()) && nested !== '[REDACTED]') {
+      throw new Error(`${field} contains unsanitized credential key ${key}`);
+    }
+    assertCredentialKeysSanitized(nested, credentialKeys, field);
+  }
 }
 
 function reduceObservationReceiptCommitted(
@@ -1253,6 +1356,55 @@ function reduceObservationReceiptCommitted(
   }
   if ((receipt.serialized_bytes as number) > (receipt.source_bytes as number)) {
     throw new Error('observation receipt serialized bytes exceed source bytes');
+  }
+  if (receipt.truncated !== ((receipt.serialized_bytes as number) < (receipt.source_bytes as number))) {
+    throw new Error('observation receipt truncated flag does not match byte lengths');
+  }
+  let document: unknown;
+  try {
+    document = JSON.parse(receipt.serialized as string);
+  } catch {
+    throw new Error('observation receipt serialized must be valid JSON');
+  }
+  try {
+    assertStrictKeys(document, [
+      'version', 'run_id', 'turn_id', 'call_id', 'command', 'receipt', 'truncated',
+    ], [], 'observation document');
+    if (document.version !== 1 || document.run_id !== receipt.run_id
+        || document.turn_id !== receipt.turn_id || document.call_id !== receipt.call_id
+        || document.truncated !== receipt.truncated) {
+      throw new Error('binding mismatch');
+    }
+    assertStrictKeys(document.command, ['name', 'args'], [], 'observation document.command');
+    if (document.command.name !== receipt.command_name) throw new Error('command mismatch');
+    assertStrictKeys(
+      document.receipt,
+      ['kind', 'call_id'],
+      ['result', 'error'],
+      'observation document.receipt',
+    );
+    if (document.receipt.call_id !== receipt.call_id
+        || !['succeeded', 'rejected'].includes(document.receipt.kind as string)) {
+      throw new Error('receipt mismatch');
+    }
+    if (document.receipt.kind === 'succeeded') {
+      if (!Object.hasOwn(document.receipt, 'result') || Object.hasOwn(document.receipt, 'error')) {
+        throw new Error('outcome mismatch');
+      }
+    } else if (!Object.hasOwn(document.receipt, 'error')
+        || Object.hasOwn(document.receipt, 'result')) {
+      throw new Error('outcome mismatch');
+    }
+    if (receipt.truncated === true) {
+      const outcome = document.receipt.kind === 'succeeded'
+        ? document.receipt.result
+        : document.receipt.error;
+      if (document.command.args !== '[TRUNCATED]' || outcome !== '[TRUNCATED]') {
+        throw new Error('truncation marker mismatch');
+      }
+    }
+  } catch (error) {
+    throw new Error(`observation receipt serialized minimum structure is invalid: ${(error as Error).message}`);
   }
   const command = ownRecordValue(state.command_receipts_by_call_id, receipt.call_id as string);
   if (command === undefined) throw new Error('observation references an unknown call');

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { PolicyEngine } from '../src/core/policy.js';
@@ -64,8 +65,11 @@ function wire(
   onCommand: () => void,
   execution_driver?: ExecutionDriver,
   renderer?: Renderer,
+  observation_commit_port?: ObservationCommitPort,
 ): AgentRuntime {
-  return wireFixture(provider, onCommand, execution_driver, renderer).runtime;
+  return wireFixture(
+    provider, onCommand, execution_driver, renderer, observation_commit_port,
+  ).runtime;
 }
 
 type Equal<A, B> =
@@ -109,10 +113,33 @@ const SUCCEEDED_RECEIPT: CommandReceipt = {
 };
 const OBSERVATION_REQUEST: ObservationCommitRequestV1 = {
   version: 1,
-  command_name: 'work.first',
-  envelope: MANAGED_ENVELOPE,
-  receipt: SUCCEEDED_RECEIPT,
+  call_id: 'call-1',
 };
+
+function readyObservationPort(): ObservationCommitPort {
+  return {
+    commit_command_receipt: async () => ({
+      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+      call_id: 'call-1', command_receipt_event_id: 'event-command-1', journal_seq: 3,
+      committed: true,
+    }),
+    commit_observation: async () => ({
+      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
+      call_id: 'call-1', observation_event_id: 'event-observation-1', journal_seq: 4,
+      committed: true,
+    }),
+    prepare_generation: async (run_id) => {
+      const serialized = JSON.stringify({ version: 1, run_id, observations: [] });
+      return {
+        version: 1,
+        run_id,
+        serialized,
+        serialized_bytes: Buffer.byteLength(serialized),
+        sha256: createHash('sha256').update(serialized).digest('hex'),
+      };
+    },
+  };
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -137,6 +164,7 @@ class RecordingDriver implements ExecutionDriver {
     this.admissions.push(admission_id);
     this.proposals.push(await port.generate_turn({
       admission_id,
+      run_id: `run:${admission_id}`,
       turn_id: `${admission_id}:1`,
     }));
     return { wake_seq: this.admissions.length, stop_reason: 'completed', turns: 1 };
@@ -148,13 +176,15 @@ describe('ExecutionPort generation boundary', () => {
     const provider = new MockProvider([{}]);
     const pending = deferred<Awaited<ReturnType<ObservationCommitPort['commit_observation']>>>();
     const port: ObservationCommitPort = {
+      ...readyObservationPort(),
       commit_observation: () => pending.promise,
-      assert_generation_ready: async () => undefined,
     };
     const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
 
     const commit = runtime.commit_observation(OBSERVATION_REQUEST);
-    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+    const generation = runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'run-1', turn_id: 'turn-2',
+    });
     await Promise.resolve();
     await Promise.resolve();
     expect(provider.turns_consumed).toBe(0);
@@ -178,13 +208,15 @@ describe('ExecutionPort generation boundary', () => {
     const provider = new MockProvider([{}]);
     const pending = deferred<Awaited<ReturnType<ObservationCommitPort['commit_observation']>>>();
     const port: ObservationCommitPort = {
+      ...readyObservationPort(),
       commit_observation: () => pending.promise,
-      assert_generation_ready: async () => undefined,
     };
     const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
 
     const commit = runtime.commit_observation(OBSERVATION_REQUEST);
-    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+    const generation = runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'run-1', turn_id: 'turn-2',
+    });
     pending.reject(new Error('journal datasync failed'));
 
     await expect(commit).rejects.toThrow('journal datasync failed');
@@ -195,6 +227,7 @@ describe('ExecutionPort generation boundary', () => {
   it('fail-stops when the observation port returns a receipt bound to another call', async () => {
     const provider = new MockProvider([{}]);
     const port: ObservationCommitPort = {
+      ...readyObservationPort(),
       commit_observation: async () => ({
         version: 1,
         objective_id: 'objective-1',
@@ -205,12 +238,13 @@ describe('ExecutionPort generation boundary', () => {
         journal_seq: 4,
         committed: true,
       }),
-      assert_generation_ready: async () => undefined,
     };
     const runtime = wireFixture(provider, () => undefined, undefined, undefined, port).runtime;
 
     const commit = runtime.commit_observation(OBSERVATION_REQUEST);
-    const generation = runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-2' });
+    const generation = runtime.generate_turn({
+      admission_id: 'admission-1', run_id: 'run-1', turn_id: 'turn-2',
+    });
 
     await expect(commit).rejects.toThrow('observation commit receipt binding mismatch');
     await expect(generation).rejects.toThrow('observation commit receipt binding mismatch');
@@ -219,21 +253,24 @@ describe('ExecutionPort generation boundary', () => {
 
   it('returns ordered proposed calls without executing command handlers', async () => {
     let executions = 0;
+    const provider = new MockProvider([
+      {
+        tool_calls: [
+          { id: 'call-1', name: 'work.first', args: { order: 1 } },
+          { id: 'call-2', name: 'work.second', args: { order: 2 } },
+        ],
+      },
+    ]);
     const runtime = wire(
-      new MockProvider([
-        {
-          tool_calls: [
-            { id: 'call-1', name: 'work.first', args: { order: 1 } },
-            { id: 'call-2', name: 'work.second', args: { order: 2 } },
-          ],
-        },
-      ]),
+      provider,
       () => {
         executions += 1;
       },
     );
 
-    const turn = await runtime.generate_turn({ turn_id: 'turn-1', admission_id: 'admission-1' });
+    const turn = await runtime.generate_turn({
+      turn_id: 'turn-1', admission_id: 'admission-1', run_id: 'legacy:admission-1',
+    });
 
     expect(turn).toMatchObject({
       kind: 'calls',
@@ -244,13 +281,18 @@ describe('ExecutionPort generation boundary', () => {
       ],
     });
     expect(executions).toBe(0);
+    const rendered = provider.last_prompt?.segments.map((segment) =>
+      typeof segment.rendered === 'string' ? segment.rendered : '').join('\n') ?? '';
+    expect(rendered).not.toContain('managed:observation_projection');
   });
 
   it('returns idle when generation proposes no calls or final text', async () => {
     const runtime = wire(new MockProvider([{}]), () => undefined);
 
     await expect(
-      runtime.generate_turn({ turn_id: 'turn-idle', admission_id: 'admission-1' }),
+      runtime.generate_turn({
+        turn_id: 'turn-idle', admission_id: 'admission-1', run_id: 'legacy:admission-1',
+      }),
     ).resolves.toMatchObject({ kind: 'idle', turn_id: 'turn-idle' });
   });
 
@@ -258,7 +300,9 @@ describe('ExecutionPort generation boundary', () => {
     const runtime = wire(new MockProvider([{ text: 'candidate response' }]), () => undefined);
 
     await expect(
-      runtime.generate_turn({ turn_id: 'turn-final', admission_id: 'admission-1' }),
+      runtime.generate_turn({
+        turn_id: 'turn-final', admission_id: 'admission-1', run_id: 'legacy:admission-1',
+      }),
     ).resolves.toMatchObject({
       kind: 'final_candidate',
       turn_id: 'turn-final',
@@ -278,6 +322,7 @@ describe('ExecutionPort generation boundary', () => {
     const turn = await runtime.generate_turn({
       turn_id: 'turn-mixed',
       admission_id: 'admission-1',
+      run_id: 'legacy:admission-1',
     });
 
     expect(turn).toMatchObject({
@@ -339,7 +384,9 @@ describe('ExecutionPort generation boundary', () => {
     });
 
     await expect(
-      runtime.generate_turn({ turn_id: 'turn-failed', admission_id: 'admission-1' }),
+      runtime.generate_turn({
+        turn_id: 'turn-failed', admission_id: 'admission-1', run_id: 'legacy:admission-1',
+      }),
     ).resolves.toMatchObject({
       kind: 'send_failed',
       turn_id: 'turn-failed',
@@ -409,6 +456,91 @@ describe('managed execution outcome contracts', () => {
 });
 
 describe('ExecutionDriver delegation', () => {
+  it('prepares the bound Journal projection and injects it into prompt hashes and bytes', async () => {
+    const driver = new RecordingDriver();
+    const provider = new MockProvider([{}]);
+    const prepared: string[] = [];
+    const projection = JSON.stringify({
+      version: 1,
+      run_id: 'run:admission-1',
+      observations: [{ call_id: 'call-previous', receipt: { kind: 'succeeded' } }],
+    });
+    const observationPort = {
+      ...readyObservationPort(),
+      commit_observation: async () => ({
+        version: 1 as const,
+        objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
+        observation_event_id: 'event-observation-1', journal_seq: 4, committed: true as const,
+      }),
+      prepare_generation: async (run_id: string) => {
+        prepared.push(run_id);
+        return {
+          version: 1 as const,
+          run_id,
+          serialized: projection,
+          serialized_bytes: Buffer.byteLength(projection),
+          sha256: createHash('sha256').update(projection).digest('hex'),
+        };
+      },
+    };
+    const runtime = wireFixture(
+      provider, () => undefined, driver, undefined, observationPort,
+    ).runtime;
+
+    const result = await runtime.on_wake(ADMISSION);
+
+    expect(result.turns).toBe(1);
+    expect(prepared).toEqual(['run:admission-1']);
+    const rendered = provider.last_prompt?.segments.map((segment) =>
+      typeof segment.rendered === 'string'
+        ? segment.rendered
+        : segment.rendered.map((part) => part.value).join('')).join('\n') ?? '';
+    expect(rendered).toContain('managed:observation_projection');
+    expect(rendered).toContain('call-previous');
+    expect(provider.last_prompt?.snapshot_hash).not.toBe(makeEmptyTree().snapshot().hash);
+    expect(provider.last_prompt?.segment_hashes.get('volatile')).toMatch(/^[a-f0-9]{64}$/);
+    const proposal = driver.proposals[0]!;
+    expect(proposal.telemetry.snapshot_hash).toBe(provider.last_prompt?.snapshot_hash);
+    expect(proposal.telemetry.segment_hashes.volatile)
+      .toBe(provider.last_prompt?.segment_hashes.get('volatile'));
+    const volatile = provider.last_prompt?.segments.find((segment) => segment.tier === 'volatile');
+    const volatileBytes = typeof volatile?.rendered === 'string'
+      ? Buffer.byteLength(volatile.rendered)
+      : Buffer.byteLength(JSON.stringify(volatile?.rendered ?? []));
+    expect(proposal.telemetry.per_tier_bytes.volatile).toBe(volatileBytes);
+  });
+
+  it('fails closed before provider use when managed generation has no observation port', async () => {
+    const driver = new RecordingDriver();
+    const provider = new MockProvider([{}]);
+    const runtime = wire(provider, () => undefined, driver);
+
+    await expect(runtime.on_wake(ADMISSION)).rejects.toThrow(
+      'managed generation requires an observation commit port',
+    );
+    expect(provider.turns_consumed).toBe(0);
+  });
+
+  it('does not consume the provider when recovered Journal readiness rejects', async () => {
+    const driver = new RecordingDriver();
+    const provider = new MockProvider([{}]);
+    const observationPort = {
+      ...readyObservationPort(),
+      commit_observation: async () => { throw new Error('unused'); },
+      prepare_generation: async () => {
+        throw new Error('durable command receipt call-1 has no observation');
+      },
+    };
+    const runtime = wireFixture(
+      provider, () => undefined, driver, undefined, observationPort,
+    ).runtime;
+
+    await expect(runtime.on_wake(ADMISSION)).rejects.toThrow(
+      'durable command receipt call-1 has no observation',
+    );
+    expect(provider.turns_consumed).toBe(0);
+  });
+
   it('gives Kernel mode the proposal without entering the legacy command loop', async () => {
     let executions = 0;
     const driver = new RecordingDriver();
@@ -418,7 +550,7 @@ describe('ExecutionDriver delegation', () => {
     ]);
     const runtime = wire(provider, () => {
       executions += 1;
-    }, driver);
+    }, driver, undefined, readyObservationPort());
 
     await expect(runtime.on_wake(ADMISSION)).resolves.toEqual({
       wake_seq: 1,
@@ -440,7 +572,9 @@ describe('ExecutionDriver delegation', () => {
 
   it('coalesces re-entrant wakes by durable admission ID and resolves every waiter', async () => {
     const driver = new RecordingDriver();
-    const runtime = wire(new MockProvider([{}, {}]), () => undefined, driver);
+    const runtime = wire(
+      new MockProvider([{}, {}]), () => undefined, driver, undefined, readyObservationPort(),
+    );
     const pending: Array<Promise<WakeResult>> = [];
     const originalExecute = driver.execute_admission.bind(driver);
     driver.execute_admission = async (admission_id, port) => {
@@ -514,7 +648,7 @@ describe('ExecutionDriver delegation', () => {
     };
     const driver = new RecordingDriver();
     const provider = new MockProvider([{}]);
-    const runtime = wire(provider, () => undefined, driver, renderer);
+    const runtime = wire(provider, () => undefined, driver, renderer, readyObservationPort());
     const turns: TurnRecord[] = [];
     runtime.onTurn((turn) => turns.push(turn));
 

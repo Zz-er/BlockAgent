@@ -1,4 +1,5 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -10,6 +11,10 @@ import type {
   InvocationEnvelopeV1,
   ObservationCommitRequestV1,
 } from '@block-agent/core/runtime/execution_contract.js';
+import { AgentRuntime } from '@block-agent/core/runtime/agent_runtime.js';
+import { MockProvider } from '@block-agent/core/provider/mock.js';
+import type { BuilderRegistry } from '@block-agent/core/app/types.js';
+import type { Operations, Renderer } from '@block-agent/core/core/types.js';
 import { JsonlExecutionJournal, createNodeJournalIo } from '../src/jsonl_journal.js';
 import type { JournalIo } from '../src/jsonl_journal.js';
 import {
@@ -20,6 +25,7 @@ import { EXECUTION_FORMAT_VERSION } from '../src/model.js';
 import type {
   CommandReceiptRecordV1,
   ExecutionEventV1,
+  ProjectedObservationV1,
   RunRecord,
   UnhashedExecutionEventEnvelopeV1,
 } from '../src/model.js';
@@ -69,7 +75,13 @@ const RUN: RunRecord = {
 
 const COMMAND: CommandReceiptRecordV1 = {
   version: 1,
-  command: { name: 'effects.inspect', args: { query: 'hello', api_key: 'arg-secret' } },
+  command: {
+    name: 'effects.inspect',
+    args: {
+      query: 'hello', api_key: 'arg-secret',
+      profile: { private: 'arg-declaration-redacted', visible: 'arg-visible' },
+    },
+  },
   envelope: ENVELOPE,
   declaration: {
     effect: 'read',
@@ -77,15 +89,14 @@ const COMMAND: CommandReceiptRecordV1 = {
     reconciliation: 'none',
     sensitive_paths: ['/profile/private'],
   },
+  sanitization: { version: 1, credential_keys: [] },
   receipt: RECEIPT,
 };
 
 function request(overrides: Partial<ObservationCommitRequestV1> = {}): ObservationCommitRequestV1 {
   return {
     version: 1,
-    command_name: 'effects.inspect',
-    envelope: ENVELOPE,
-    receipt: RECEIPT,
+    call_id: 'call-1',
     ...overrides,
   };
 }
@@ -150,7 +161,7 @@ function event(
   };
 }
 
-async function seedCommand(journal: JsonlExecutionJournal, command = COMMAND): Promise<void> {
+async function seedRun(journal: JsonlExecutionJournal): Promise<void> {
   await journal.admit({
     version: 1,
     delivery_dedupe_key: 'delivery-1',
@@ -164,13 +175,39 @@ async function seedCommand(journal: JsonlExecutionJournal, command = COMMAND): P
   await journal.append(event(
     journal, { type: 'run.started', run: RUN }, 'event-run', 'objective-1', 'trigger-1',
   ));
-  await journal.append(event(
+}
+
+async function seedCommand(journal: JsonlExecutionJournal, command = COMMAND): Promise<void> {
+  await seedRun(journal);
+  const port = new DurableObservationCommitter({
     journal,
-    { type: 'command.receipt_committed', receipt: command },
-    'event-command',
-    'objective-1',
-    'call-1',
-  ));
+    create_event_id: () => 'event-command',
+    managed_declarations: { [command.command.name]: command.declaration },
+  });
+  await port.commit_command_receipt({
+    version: 1,
+    command: command.command,
+    envelope: command.envelope,
+    receipt: command.receipt,
+  });
+}
+
+function controlledCommitter(
+  journal: JsonlExecutionJournal,
+  declaration: CommandReceiptRecordV1['declaration'],
+  options: { max?: number; trace?: DiagnosticTraceSink; credentials?: readonly string[] } = {},
+) {
+  let eventId = 0;
+  return new DurableObservationCommitter({
+    journal,
+    create_event_id: () => `event-controlled-${++eventId}`,
+    managed_declarations: { 'effects.inspect': declaration },
+    ...(options.max === undefined ? {} : { max_observation_bytes: options.max }),
+    ...(options.trace === undefined ? {} : { trace_sink: options.trace }),
+    ...(options.credentials === undefined
+      ? {}
+      : { host_credential_denylist: options.credentials }),
+  });
 }
 
 function committer(
@@ -181,6 +218,7 @@ function committer(
   return new DurableObservationCommitter({
     journal,
     create_event_id: () => `event-observation-${++eventId}`,
+    managed_declarations: { [COMMAND.command.name]: COMMAND.declaration },
     ...(options.max === undefined ? {} : { max_observation_bytes: options.max }),
     ...(options.trace === undefined ? {} : { trace_sink: options.trace }),
     ...(options.credentials === undefined
@@ -232,17 +270,26 @@ describe('durable observation barrier', () => {
       return value;
     });
     await writeStarted.promise;
+    let generationSettled = false;
+    const generation = port.prepare_generation('run-1').then(
+      (value) => { generationSettled = true; return value; },
+      (error: unknown) => { generationSettled = true; throw error; },
+    );
+    await Promise.resolve();
     expect(journal.state.context_projections_by_run_id['run-1']).toBeUndefined();
     expect(resolved).toBe(false);
+    expect(generationSettled).toBe(false);
     allowWrite.resolve();
     await syncStarted.promise;
     expect(journal.state.context_projections_by_run_id['run-1']).toBeUndefined();
     expect(resolved).toBe(false);
+    expect(generationSettled).toBe(false);
     allowSync.resolve();
 
     await expect(commit).resolves.toMatchObject({
       version: 1, run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1', committed: true,
     });
+    await expect(generation).resolves.toMatchObject({ run_id: 'run-1' });
     expect(journal.state.context_projections_by_run_id['run-1']?.observations).toHaveLength(1);
     await journal.close();
   });
@@ -275,6 +322,55 @@ describe('durable observation barrier', () => {
 });
 
 describe('observation binding and recovery', () => {
+  it.each([
+    ['truncated flag mismatch', (record: Record<string, unknown>) => {
+      record.truncated = true;
+      record.source_bytes = record.serialized_bytes;
+    }, /truncated/],
+    ['invalid serialized JSON', (record: Record<string, unknown>) => {
+      record.serialized = '{invalid';
+      record.serialized_bytes = Buffer.byteLength('{invalid');
+      record.source_bytes = Buffer.byteLength('{invalid');
+      record.source_sha256 = createHash('sha256').update('{invalid').digest('hex');
+    }, /valid JSON/],
+    ['missing minimum binding', (record: Record<string, unknown>) => {
+      const serialized = JSON.stringify({ version: 1, truncated: false });
+      record.serialized = serialized;
+      record.serialized_bytes = Buffer.byteLength(serialized);
+      record.source_bytes = Buffer.byteLength(serialized);
+      record.source_sha256 = createHash('sha256').update(serialized).digest('hex');
+    }, /minimum structure/],
+  ])('rejects observation event with %s', async (_label, mutate, expected) => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const serialized = JSON.stringify({
+      version: 1,
+      run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
+      command: { name: 'effects.inspect', args: {} },
+      receipt: { kind: 'succeeded', result: {} },
+      truncated: false,
+    });
+    const record: Record<string, unknown> = {
+      version: 1,
+      objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
+      command_name: 'effects.inspect', command_receipt_event_id: 'event-command',
+      serialized,
+      serialized_bytes: Buffer.byteLength(serialized),
+      source_bytes: Buffer.byteLength(serialized),
+      source_sha256: createHash('sha256').update(serialized).digest('hex'),
+      truncated: false,
+    };
+    mutate(record);
+
+    await expect(journal.append(event(
+      journal,
+      { type: 'observation.receipt_committed', receipt: record as never },
+      'event-malformed-observation', 'objective-1', 'call-1',
+    ))).rejects.toThrow(expected);
+    await journal.close();
+  });
+
   it('rejects an inconsistent audited managed declaration at durable receipt append', async () => {
     const root = await tempRoot();
     const journal = await open(root);
@@ -290,17 +386,30 @@ describe('observation binding and recovery', () => {
   it('rejects a non-plain nested receipt even when canonical JSON would collide', async () => {
     const root = await tempRoot();
     const journal = await open(root);
-    const emptyResult: CommandReceiptRecordV1 = {
-      ...COMMAND,
-      receipt: { kind: 'succeeded', call_id: 'call-1', result: {} },
-    };
-    await seedCommand(journal, emptyResult);
-    const malformed = request({
+    await seedRun(journal);
+    const port = controlledCommitter(journal, COMMAND.declaration);
+    await expect(port.commit_command_receipt({
+      version: 1,
+      command: { name: 'effects.inspect', args: {} },
+      envelope: ENVELOPE,
       receipt: { kind: 'succeeded', call_id: 'call-1', result: new Date(0) },
-    });
+    })).rejects.toThrow(
+      'plain JSON',
+    );
+    expect(journal.state.command_receipts_by_call_id['call-1']).toBeUndefined();
+    await journal.close();
+  });
+
+  it('rejects observation callers that try to inject receipt or declaration data', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const malformed = {
+      version: 1, call_id: 'call-1', receipt: RECEIPT, declaration: COMMAND.declaration,
+    } as unknown as ObservationCommitRequestV1;
 
     await expect(committer(journal).commit_observation(malformed)).rejects.toThrow(
-      'plain JSON',
+      'invalid shape',
     );
     await journal.close();
   });
@@ -313,25 +422,55 @@ describe('observation binding and recovery', () => {
     const replayed = await open(root);
     const port = committer(replayed);
 
-    await expect(port.assert_generation_ready('run-1')).rejects.toThrow(
+    await expect(port.prepare_generation('run-1')).rejects.toThrow(
       'durable command receipt call-1 has no observation',
     );
     await replayed.close();
   });
 
-  it.each([
-    ['unknown call', { envelope: { ...ENVELOPE, call_id: 'unknown' }, receipt: { ...RECEIPT, call_id: 'unknown' } }],
-    ['run mismatch', { envelope: { ...ENVELOPE, run_id: 'run-other' } }],
-    ['turn mismatch', { envelope: { ...ENVELOPE, turn_id: 'turn-other' } }],
-    ['command mismatch', { command_name: 'effects.other' }],
-    ['receipt mismatch', { receipt: { ...RECEIPT, result: { changed: true } } }],
-  ])('fails closed for %s', async (_label, override) => {
+  it('reopened Journal blocks the production runtime before provider consumption', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    await journal.close();
+    const replayed = await open(root);
+    const provider = new MockProvider([{}]);
+    const runtime = new AgentRuntime({
+      operations: {
+        snapshot: () => { throw new Error('snapshot must not run before readiness'); },
+      } as unknown as Operations,
+      renderer: {
+        render: async () => { throw new Error('render must not run before readiness'); },
+      } as Renderer,
+      provider,
+      registry: {
+        registerSystemBuilder: () => undefined,
+      } as unknown as BuilderRegistry,
+      execution_driver: {
+        execute_admission: async (admission_id, execution) => {
+          await execution.generate_turn({
+            admission_id, run_id: 'run-1', turn_id: 'turn-recovered',
+          });
+          return { wake_seq: 1, stop_reason: 'completed', turns: 1 };
+        },
+      },
+      observation_commit_port: committer(replayed),
+    });
+
+    await expect(runtime.on_wake({
+      kind: 'execution_admission', admission_id: 'trigger-recovered',
+    })).rejects.toThrow('durable command receipt call-1 has no observation');
+    expect(provider.turns_consumed).toBe(0);
+    await replayed.close();
+  });
+
+  it('fails closed for an unknown call', async () => {
     const root = await tempRoot();
     const journal = await open(root);
     await seedCommand(journal);
     const port = committer(journal);
 
-    await expect(port.commit_observation(request(override as Partial<ObservationCommitRequestV1>)))
+    await expect(port.commit_observation(request({ call_id: 'unknown' })))
       .rejects.toThrow();
     expect(journal.state.context_projections_by_run_id['run-1']).toBeUndefined();
     await journal.close();
@@ -367,14 +506,10 @@ describe('observation binding and recovery', () => {
     const journal = await open(root);
     await seedCommand(journal);
     const port = committer(journal);
-    const mutable = structuredClone(request()) as {
-      command_name: string;
-      receipt: { result: { public: string } };
-    } & ObservationCommitRequestV1;
+    const mutable = structuredClone(request()) as { version: 1; call_id: string };
 
     const pending = port.commit_observation(mutable);
-    mutable.command_name = 'effects.changed';
-    mutable.receipt.result.public = 'changed';
+    mutable.call_id = 'changed';
 
     await expect(pending).resolves.toMatchObject({ call_id: 'call-1', committed: true });
     expect(port.projection('run-1').observations[0]?.serialized).toContain('kept');
@@ -384,6 +519,150 @@ describe('observation binding and recovery', () => {
 });
 
 describe('observation serialization and replay authority', () => {
+  it('rejects a forged raw command receipt event before Journal persistence', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+    const forged = {
+      ...COMMAND,
+      sanitization: { version: 1, credential_keys: ['api_key', 'token'] },
+    };
+    const before = journal.events.length;
+
+    await expect(journal.append(event(
+      journal,
+      { type: 'command.receipt_committed', receipt: forged as never },
+      'event-forged-command', 'objective-1', 'call-1',
+    ))).rejects.toThrow('contains unsanitized sensitive path');
+    expect(journal.events).toHaveLength(before);
+    await journal.close();
+  });
+
+  it('sanitizes raw args and result before any Journal, snapshot, projection, or trace write', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+    const traced: unknown[] = [];
+    const port = controlledCommitter(journal, {
+      effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
+      sensitive_paths: ['/profile/private'],
+    }, {
+      credentials: ['tenant_credential'],
+      trace: { write: (value) => { traced.push(value); } },
+    });
+    const rawArgs = {
+      query: 'hello', token: 'args-token', tenant_credential: 'args-tenant',
+      profile: { private: 'args-private', visible: 'args-visible' },
+    };
+    const rawReceipt: CommandReceipt = {
+      kind: 'succeeded', call_id: 'call-1',
+      result: {
+        token: 'result-token', tenant_credential: 'result-tenant',
+        profile: { private: 'result-private', visible: 'result-visible' },
+      },
+    };
+
+    await port.commit_command_receipt({
+      version: 1,
+      command: { name: 'effects.inspect', args: rawArgs },
+      envelope: ENVELOPE,
+      receipt: rawReceipt,
+    });
+    await port.commit_observation({ version: 1, call_id: 'call-1' });
+    await journal.writeSnapshot();
+
+    const authority = [
+      await readFile(join(root, 'journal.jsonl'), 'utf8'),
+      await readFile(join(root, 'snapshot.json'), 'utf8'),
+      JSON.stringify(port.projection('run-1')),
+      JSON.stringify(traced),
+    ].join('\n');
+    for (const secret of [
+      'args-token', 'args-tenant', 'args-private',
+      'result-token', 'result-tenant', 'result-private',
+    ]) expect(authority).not.toContain(secret);
+    expect(authority).toContain('args-visible');
+    expect(authority).toContain('result-visible');
+    await journal.close();
+  });
+
+  it.each([
+    ['invalid pointer', ['profile/private']],
+    ['missing args/result target', ['/missing']],
+  ])('fails closed before append for %s', async (_label, sensitive_paths) => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+    const port = controlledCommitter(journal, {
+      effect: 'read', idempotency: 'intrinsic', reconciliation: 'none', sensitive_paths,
+    });
+    const before = journal.events.length;
+
+    await expect(port.commit_command_receipt({
+      version: 1,
+      command: { name: 'effects.inspect', args: { profile: {} } },
+      envelope: ENVELOPE,
+      receipt: { kind: 'succeeded', call_id: 'call-1', result: { profile: {} } },
+    })).rejects.toThrow(/sensitive path/);
+    expect(journal.events).toHaveLength(before);
+    await journal.close();
+  });
+
+  it('redacts an explicitly declared rejected error before first append', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedRun(journal);
+    const port = controlledCommitter(journal, {
+      effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
+      sensitive_paths: ['/error'],
+    });
+
+    await port.commit_command_receipt({
+      version: 1,
+      command: { name: 'effects.inspect', args: {} },
+      envelope: ENVELOPE,
+      receipt: { kind: 'rejected', call_id: 'call-1', error: 'raw-error-secret' },
+    });
+
+    const raw = await readFile(join(root, 'journal.jsonl'), 'utf8');
+    expect(raw).not.toContain('raw-error-secret');
+    expect(raw).toContain('[REDACTED]');
+    await journal.close();
+  });
+
+  it('emits deterministic valid structured JSON within the UTF-8 budget', async () => {
+    const rootsForRuns = [await tempRoot(), await tempRoot()];
+    const serialized: string[] = [];
+    for (const root of rootsForRuns) {
+      const journal = await open(root);
+      await seedRun(journal);
+      const port = controlledCommitter(journal, {
+        effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
+      }, { max: 320 });
+      await port.commit_command_receipt({
+        version: 1,
+        command: { name: 'effects.inspect', args: { text: '你好'.repeat(300) } },
+        envelope: ENVELOPE,
+        receipt: {
+          kind: 'succeeded', call_id: 'call-1', result: { text: '世界'.repeat(300) },
+        },
+      });
+      await port.commit_observation({ version: 1, call_id: 'call-1' });
+      const observation = port.projection('run-1').observations[0]!;
+      const document = JSON.parse(observation.serialized) as Record<string, unknown>;
+      expect(document).toMatchObject({
+        version: 1, run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
+        command: { name: 'effects.inspect', args: '[TRUNCATED]' },
+        receipt: { kind: 'succeeded', result: '[TRUNCATED]' },
+        truncated: true,
+      });
+      expect(Buffer.byteLength(observation.serialized)).toBeLessThanOrEqual(320);
+      serialized.push(observation.serialized);
+      await journal.close();
+    }
+    expect(serialized[0]).toBe(serialized[1]);
+  });
+
   it('uses the audited declaration snapshot rather than later caller mutation', async () => {
     const root = await tempRoot();
     const journal = await open(root);
@@ -408,6 +687,7 @@ describe('observation serialization and replay authority', () => {
       command: CommandReceiptRecordV1['command'];
       envelope: CommandReceiptRecordV1['envelope'];
       declaration: CommandReceiptRecordV1['declaration'];
+      sanitization: CommandReceiptRecordV1['sanitization'];
       receipt: { kind: 'succeeded'; call_id: string; result: unknown };
     };
     if (command.receipt.kind !== 'succeeded') throw new Error('expected succeeded fixture');
@@ -415,13 +695,19 @@ describe('observation serialization and replay authority', () => {
       ...(command.receipt.result as Record<string, unknown>),
       tenant_credential: 'host-owned-secret',
     };
-    await seedCommand(journal, command);
-    const port = committer(journal, {
+    await seedRun(journal);
+    const port = controlledCommitter(journal, command.declaration, {
       trace: { write: (value) => { traced.push(value); } },
       credentials: ['tenant_credential'],
     });
+    await port.commit_command_receipt({
+      version: 1,
+      command: command.command,
+      envelope: command.envelope,
+      receipt: command.receipt,
+    });
 
-    await port.commit_observation({ ...request(), receipt: command.receipt });
+    await port.commit_observation(request());
     const observation = port.projection('run-1').observations[0]!;
     const traceJson = JSON.stringify(traced);
 
@@ -449,22 +735,27 @@ describe('observation serialization and replay authority', () => {
       command: CommandReceiptRecordV1['command'];
       envelope: CommandReceiptRecordV1['envelope'];
       declaration: CommandReceiptRecordV1['declaration'];
+      sanitization: CommandReceiptRecordV1['sanitization'];
       receipt: { kind: 'succeeded'; call_id: string; result: unknown };
     };
     if (oversized.receipt.kind !== 'succeeded') throw new Error('expected succeeded fixture');
-    oversized.receipt.result = { text: '你好'.repeat(300) };
+    oversized.receipt.result = {
+      text: '你好'.repeat(300),
+      profile: { private: 'oversized-private', visible: 'oversized-visible' },
+    };
     const journals = [await open(rootA), await open(rootB)];
-    const observations = [];
+    const observations: ProjectedObservationV1[] = [];
     for (const journal of journals) {
       await seedCommand(journal, oversized);
-      const port = committer(journal, { max: 127 });
-      await port.commit_observation({ ...request(), receipt: oversized.receipt });
+      const port = committer(journal, { max: 320 });
+      await port.commit_observation(request());
       observations.push(port.projection('run-1').observations[0]!);
     }
 
     expect(observations[0]).toEqual(observations[1]);
     expect(observations[0]?.truncated).toBe(true);
-    expect(Buffer.byteLength(observations[0]!.serialized, 'utf8')).toBeLessThanOrEqual(127);
+    expect(Buffer.byteLength(observations[0]!.serialized, 'utf8')).toBeLessThanOrEqual(320);
+    expect(() => JSON.parse(observations[0]!.serialized)).not.toThrow();
     expect(observations[0]?.serialized).not.toContain('�');
     expect(observations[0]?.source_bytes).toBeGreaterThan(observations[0]!.serialized_bytes);
     await Promise.all(journals.map((journal) => journal.close()));
@@ -485,9 +776,13 @@ describe('observation serialization and replay authority', () => {
 
     const replayed = await open(root);
     const recovered = committer(replayed).projection('run-1');
+    const prepared = await committer(replayed).prepare_generation('run-1');
 
     expect(recovered).toEqual(expected);
-    await expect(committer(replayed).assert_generation_ready('run-1')).resolves.toBeUndefined();
+    expect(prepared).toMatchObject({ version: 1, run_id: 'run-1' });
+    expect(Object.isFrozen(prepared)).toBe(true);
+    expect(prepared.serialized).toBe(JSON.stringify(JSON.parse(prepared.serialized)));
+    expect(createHash('sha256').update(prepared.serialized).digest('hex')).toBe(prepared.sha256);
     await replayed.close();
   });
 });

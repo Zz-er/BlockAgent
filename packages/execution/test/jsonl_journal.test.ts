@@ -317,6 +317,25 @@ describe('JsonlExecutionJournal append and replay', () => {
     await expect(open(root)).rejects.toThrow('hash mismatch');
   });
 
+  it('reopens and upcasts a real hash-valid format 1.1 JSONL record', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const record = JSON.parse((await readFile(path, 'utf8')).trim()) as Record<string, unknown>;
+    record.format_version = { major: 1, minor: 1 };
+    record.hash = hashJournalRecord(record);
+    await writeFile(path, `${canonicalJournalJson(record)}\n`);
+
+    const replayed = await open(root);
+
+    expect(replayed.events).toHaveLength(1);
+    expect(replayed.events[0]?.format_version).toEqual(EXECUTION_FORMAT_VERSION);
+    expect(replayed.state.seq).toBe(1);
+    await replayed.close();
+  });
+
   it('fails closed on unknown serialized fields and corruption in a newline-terminated record', async () => {
     const root = await tempRoot();
     const first = await open(root);

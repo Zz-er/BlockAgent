@@ -42,6 +42,7 @@ export interface ObjectiveAdmissionPort {
 
 export interface GenerateTurnInput {
   admission_id: string;
+  run_id: string;
   turn_id: string;
 }
 
@@ -106,11 +107,27 @@ export type ReconciliationOutcome =
   | { readonly kind: 'pending'; readonly safe_to_retry: false }
   | { readonly kind: 'unknown'; readonly reason: string; readonly safe_to_retry: false };
 
-export interface ObservationCommitRequestV1 {
+export interface CommandReceiptCommitRequestV1 {
   readonly version: 1;
-  readonly command_name: string;
+  readonly command: { readonly name: string; readonly args: unknown };
   readonly envelope: InvocationEnvelopeV1;
   readonly receipt: CommandReceipt;
+}
+
+export interface CommandReceiptCommitReceiptV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly command_receipt_event_id: string;
+  readonly journal_seq: number;
+  readonly committed: true;
+}
+
+export interface ObservationCommitRequestV1 {
+  readonly version: 1;
+  readonly call_id: string;
 }
 
 export interface ObservationCommitReceiptV1 {
@@ -124,9 +141,20 @@ export interface ObservationCommitReceiptV1 {
   readonly committed: true;
 }
 
+export interface GenerationContextProjectionV1 {
+  readonly version: 1;
+  readonly run_id: string;
+  readonly serialized: string;
+  readonly serialized_bytes: number;
+  readonly sha256: string;
+}
+
 export interface ObservationCommitPort {
+  commit_command_receipt(
+    request: CommandReceiptCommitRequestV1,
+  ): Promise<CommandReceiptCommitReceiptV1>;
   commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1>;
-  assert_generation_ready(run_id: string): Promise<void>;
+  prepare_generation(run_id: string): Promise<GenerationContextProjectionV1>;
 }
 
 export interface ExecutionPort {
@@ -144,6 +172,9 @@ export interface ExecutionPort {
     call: ProposedCall,
     envelope: InvocationEnvelopeV1,
   ): Promise<ReconciliationOutcome>;
+  commit_command_receipt(
+    request: CommandReceiptCommitRequestV1,
+  ): Promise<CommandReceiptCommitReceiptV1>;
   commit_observation(request: ObservationCommitRequestV1): Promise<ObservationCommitReceiptV1>;
 }
 
