@@ -28,17 +28,27 @@ export interface ExecutionJournalOptions {
   journal_id: string;
   create_id: (kind: ExecutionIdKind) => string;
   hash_event: (event: UnhashedExecutionEventEnvelopeV1) => string;
+  initial_events?: readonly ExecutionEventEnvelopeV1[];
+  persist_event?: (
+    event: ExecutionEventEnvelopeV1,
+    nextState: ExecutionState,
+  ) => Promise<void>;
 }
 
 export class ExecutionJournal {
   #events: readonly ExecutionEventEnvelopeV1[] = Object.freeze([]);
   #state: ExecutionState = createExecutionState();
-  #admissionQueue: Promise<void> = Promise.resolve();
+  #operationQueue: Promise<void> = Promise.resolve();
   readonly #options: ExecutionJournalOptions;
 
   constructor(options: ExecutionJournalOptions) {
     assertNonEmpty(options.journal_id, 'journal_id');
     this.#options = Object.freeze({ ...options });
+    for (const event of options.initial_events ?? []) {
+      const immutableEvent = immutableClone(event);
+      this.#state = reduceExecutionEvent(this.#state, immutableEvent);
+      this.#events = Object.freeze([...this.#events, immutableEvent]);
+    }
   }
 
   get events(): readonly ExecutionEventEnvelopeV1[] {
@@ -56,12 +66,28 @@ export class ExecutionJournal {
     } catch (error) {
       return Promise.reject(error);
     }
-    const result = this.#admissionQueue.then(() => this.admitSerialized(admissionSnapshot));
-    this.#admissionQueue = result.then(() => undefined, () => undefined);
+    const result = this.#operationQueue.then(() => this.admitSerialized(admissionSnapshot));
+    this.#operationQueue = result.then(() => undefined, () => undefined);
     return result;
   }
 
-  private admitSerialized(admissionInput: ObjectiveAdmissionV1): ObjectiveAdmissionReceipt {
+  appendEvent(
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
+    try {
+      eventSnapshot = immutableClone(event);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const result = this.#operationQueue.then(() => this.append(eventSnapshot));
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private async admitSerialized(
+    admissionInput: ObjectiveAdmissionV1,
+  ): Promise<ObjectiveAdmissionReceipt> {
     const admission = normalizeAdmission(admissionInput);
     const existingTriggerId = ownRecordValue(
       this.state.trigger_ids_by_delivery_dedupe_key,
@@ -118,14 +144,14 @@ export class ExecutionJournal {
       payload: { type: 'objective.admitted', objective, trigger, admission },
       previous_hash: this.state.hash,
     };
-    this.append(unhashed);
+    await this.append(unhashed);
     return { admission_id: trigger_id };
   }
 
-  private admitTrigger(
+  private async admitTrigger(
     admission: ObjectiveAdmissionV1,
     objective_id: string,
-  ): ObjectiveAdmissionReceipt {
+  ): Promise<ObjectiveAdmissionReceipt> {
     const objective = ownRecordValue(this.state.objectives, objective_id);
     if (objective === undefined) throw new Error('canonical Objective index is corrupt');
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(objective.state)) {
@@ -164,7 +190,7 @@ export class ExecutionJournal {
       payload: { type: 'trigger.accepted', trigger, admission, completion },
       previous_hash: this.state.hash,
     };
-    this.append(unhashed);
+    await this.append(unhashed);
     return { admission_id: trigger_id };
   }
 
@@ -174,14 +200,18 @@ export class ExecutionJournal {
     return id;
   }
 
-  private append(unhashed: UnhashedExecutionEventEnvelopeV1): void {
+  private async append(
+    unhashed: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
     const unpublished = immutableClone(unhashed);
     const hash = this.#options.hash_event(unpublished);
     assertNonEmpty(hash, 'hash');
     const event = immutableClone<ExecutionEventEnvelopeV1>({ ...unpublished, hash });
     const nextState = reduceExecutionEvent(this.state, event);
+    await this.#options.persist_event?.(event, nextState);
     this.#events = Object.freeze([...this.#events, event]);
     this.#state = nextState;
+    return event;
   }
 }
 

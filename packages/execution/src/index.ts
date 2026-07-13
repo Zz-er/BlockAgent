@@ -1,2 +1,4 @@
+export * from './blob_store.js';
 export * from './journal.js';
+export * from './jsonl_journal.js';
 export * from './model.js';

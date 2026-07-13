@@ -1,0 +1,472 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_contract.js';
+import {
+  JsonlExecutionJournal,
+  canonicalJournalJson,
+  createNodeJournalIo,
+  hashJournalRecord,
+} from '../src/jsonl_journal.js';
+import type { JournalIo } from '../src/jsonl_journal.js';
+import { EXECUTION_FORMAT_VERSION } from '../src/model.js';
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'blockagent-journal-'));
+  roots.push(root);
+  return root;
+}
+
+const ADMISSION: ObjectiveAdmissionV1 = {
+  version: 1,
+  delivery_dedupe_key: 'delivery-1',
+  canonical_subject: {
+    authority: 'organization-node',
+    organization_id: 'org-1',
+    object_type: 'task',
+    object_id: 'task-1',
+  },
+  source_revision: 1,
+  completion_contract: { version: 1, mode: 'task', requirements: [] },
+};
+
+function ids() {
+  const counters = { objective: 0, trigger: 0, event: 0 };
+  return (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`;
+}
+
+async function open(root: string, overrides: Partial<Parameters<typeof JsonlExecutionJournal.open>[1]> = {}) {
+  return JsonlExecutionJournal.open(root, {
+    journal_id: 'journal-1',
+    create_id: ids(),
+    ...overrides,
+  });
+}
+
+function wrappedIo(overrides: Partial<JournalIo>): JournalIo {
+  return { ...createNodeJournalIo(), ...overrides };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('JsonlExecutionJournal append and replay', () => {
+  it('rejects an invalid candidate with the reducer before writing any bytes', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    let writes = 0;
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        return path.endsWith('journal.jsonl')
+          ? { ...file, write: async (...args) => { writes += 1; return file.write(...args); } }
+          : file;
+      },
+    });
+    const journal = await open(root, { io });
+
+    await expect(journal.append({
+      format_version: EXECUTION_FORMAT_VERSION,
+      journal_id: 'journal-1',
+      seq: 2,
+      event_id: 'event-invalid',
+      aggregate_id: 'objective-invalid',
+      causation_id: 'cause-invalid',
+      payload: { type: 'objective.terminal', objective_id: 'objective-invalid', state: 'failed' },
+      previous_hash: null,
+    })).rejects.toThrow('does not follow cursor');
+
+    expect(writes).toBe(0);
+    expect(journal.state.seq).toBe(0);
+    await journal.close();
+  });
+
+  it('writes the whole canonical record, datasyncs, and only then publishes state', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    const phases: string[] = [];
+    let journal!: JsonlExecutionJournal;
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        if (!path.endsWith('journal.jsonl')) return file;
+        return {
+          ...file,
+          write: async (...args) => {
+            phases.push(`write:${journal.state.seq}`);
+            const [buffer, offset, length, position] = args;
+            return file.write(buffer, offset, Math.min(length, 7), position);
+          },
+          datasync: async () => {
+            phases.push(`datasync:${journal.state.seq}`);
+            await file.datasync();
+          },
+        };
+      },
+    });
+    journal = await open(root, { io });
+
+    await journal.admit(ADMISSION);
+
+    expect(phases.filter((phase) => phase.startsWith('write:')).length).toBeGreaterThan(1);
+    expect(phases.every((phase) => phase.endsWith(':0'))).toBe(true);
+    expect(journal.state.seq).toBe(1);
+    const bytes = await readFile(join(root, 'journal.jsonl'), 'utf8');
+    expect(bytes.endsWith('\n')).toBe(true);
+    const record = JSON.parse(bytes.trim()) as Record<string, unknown>;
+    expect(Object.keys(record)).toEqual([
+      'aggregate_id', 'causation_id', 'event_id', 'format_version', 'hash',
+      'journal_id', 'payload', 'previous_hash', 'seq',
+    ]);
+    expect(record.hash).toBe(hashJournalRecord(record));
+    await journal.close();
+  });
+
+  it('keeps the lock and file live until an in-flight append settles before close', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    const syncStarted = deferred();
+    const allowSync = deferred();
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        return path.endsWith('journal.jsonl') ? {
+          ...file,
+          datasync: async () => {
+            syncStarted.resolve();
+            await allowSync.promise;
+            await file.datasync();
+          },
+        } : file;
+      },
+    });
+    const journal = await open(root, { io });
+    const append = journal.admit(ADMISSION);
+    await syncStarted.promise;
+    let closed = false;
+    const closing = journal.close().then(() => { closed = true; });
+
+    await Promise.resolve();
+    const closedBeforeRelease = closed;
+    let contenderError: unknown;
+    try {
+      const contender = await open(root);
+      await contender.close();
+    } catch (error) {
+      contenderError = error;
+    }
+    allowSync.resolve();
+    const [appendResult] = await Promise.allSettled([append, closing]);
+
+    expect(closedBeforeRelease).toBe(false);
+    expect(contenderError).toBeInstanceOf(Error);
+    expect((contenderError as Error).message).toContain('already has a live writer');
+    expect(appendResult.status).toBe('fulfilled');
+    if (appendResult.status === 'fulfilled') {
+      const replayed = await open(root);
+      expect(replayed.state.seq).toBe(1);
+      await replayed.close();
+    }
+  });
+
+  it('poisons after zero-progress write and retains the live lock until close', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        return path.endsWith('journal.jsonl')
+          ? { ...file, write: async () => ({ bytesWritten: 0 }) }
+          : file;
+      },
+    });
+    const journal = await open(root, { io });
+
+    await expect(journal.admit(ADMISSION)).rejects.toThrow('zero progress');
+    expect(() => journal.state).toThrow('poisoned');
+    await expect(journal.admit(ADMISSION)).rejects.toThrow('poisoned');
+    await expect(open(root)).rejects.toThrow('already has a live writer');
+    await journal.close();
+    const recovered = await open(root);
+    expect(recovered.state.seq).toBe(0);
+    await recovered.close();
+  });
+
+  it('poisons without publishing on datasync failure', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    let fail = true;
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        return path.endsWith('journal.jsonl')
+          ? { ...file, datasync: async () => { if (fail) { fail = false; throw new Error('sync fault'); } await file.datasync(); } }
+          : file;
+      },
+    });
+    const journal = await open(root, { io });
+
+    await expect(journal.admit(ADMISSION)).rejects.toThrow('sync fault');
+    expect(() => journal.events).toThrow('poisoned');
+    await journal.close();
+
+    const recovered = await open(root);
+    expect(recovered.state.seq).toBe(1);
+    await recovered.close();
+  });
+
+  it('reopens by verifying the SHA-256 chain and rejects an incompatible journal ID', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.admit({ ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2 });
+    const expected = first.state;
+    await first.close();
+
+    const replayed = await open(root);
+    expect(replayed.state).toEqual(expected);
+    expect(replayed.events[1]?.previous_hash).toBe(replayed.events[0]?.hash);
+    await replayed.close();
+    await expect(open(root, { journal_id: 'journal-other' })).rejects.toThrow('journal ID');
+  });
+
+  it('verifies the raw minor-version hash before invoking the upcaster', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const record = JSON.parse((await readFile(path, 'utf8')).trim()) as Record<string, unknown>;
+    record.format_version = { major: 1, minor: 0 };
+    await writeFile(path, `${canonicalJournalJson(record)}\n`);
+
+    await expect(open(root)).rejects.toThrow('hash mismatch');
+  });
+
+  it('fails closed on unknown serialized fields and corruption in a newline-terminated record', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const record = JSON.parse((await readFile(path, 'utf8')).trim()) as Record<string, unknown>;
+    record.injected = true;
+    await writeFile(path, `${JSON.stringify(record)}\n`);
+
+    await expect(open(root)).rejects.toThrow('unknown key');
+  });
+
+  it('rejects a noncanonical on-disk encoding even when its authority hash is valid', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const record = JSON.parse((await readFile(path, 'utf8')).trim()) as Record<string, unknown>;
+    const noncanonical = {
+      format_version: record.format_version,
+      journal_id: record.journal_id,
+      seq: record.seq,
+      event_id: record.event_id,
+      aggregate_id: record.aggregate_id,
+      causation_id: record.causation_id,
+      payload: record.payload,
+      previous_hash: record.previous_hash,
+      hash: record.hash,
+    };
+    await writeFile(path, `${JSON.stringify(noncanonical)}\n`);
+
+    await expect(open(root)).rejects.toThrow('not canonical JSON');
+  });
+
+  it('rejects an unknown major even when its raw record hash is valid', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const record = JSON.parse((await readFile(path, 'utf8')).trim()) as Record<string, unknown>;
+    record.format_version = { major: 2, minor: 0 };
+    record.hash = hashJournalRecord(record);
+    await writeFile(path, `${canonicalJournalJson(record)}\n`);
+
+    await expect(open(root)).rejects.toThrow('unsupported execution event format');
+  });
+
+  it('rejects duplicate event invariants after raw hash verification', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.admit({ ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2 });
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const records = (await readFile(path, 'utf8')).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    records[1]!.event_id = records[0]!.event_id;
+    records[1]!.hash = hashJournalRecord(records[1]!);
+    await writeFile(path, `${records.map(canonicalJournalJson).join('\n')}\n`);
+
+    await expect(open(root)).rejects.toThrow('already exists');
+  });
+
+  it('never truncates corruption before a later complete record', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.admit({ ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2 });
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    const records = (await readFile(path, 'utf8')).trim().split('\n');
+    records[0] = records[0]!.replace('organization-node', 'tampered-authority');
+    await writeFile(path, `${records.join('\n')}\n`);
+
+    await expect(open(root)).rejects.toThrow('line 1 hash mismatch');
+  });
+
+  it('truncates only a final record without a terminating newline', async () => {
+    const root = await tempRoot();
+    const first = await open(root);
+    await first.admit(ADMISSION);
+    await first.close();
+    const path = join(root, 'journal.jsonl');
+    await writeFile(path, `${await readFile(path, 'utf8')}{"partial":`);
+
+    const replayed = await open(root);
+    expect(replayed.state.seq).toBe(1);
+    await replayed.close();
+    expect((await readFile(path, 'utf8')).endsWith('\n')).toBe(true);
+  });
+});
+
+describe('JsonlExecutionJournal snapshots', () => {
+  it('publishes temp full-write, file sync, rename, then parent-directory sync', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    const phases: string[] = [];
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        if (path.endsWith('snapshot.json.tmp')) return {
+          ...file,
+          write: async (...args) => { phases.push('write'); return file.write(...args); },
+          sync: async () => { phases.push('file-sync'); await file.sync(); },
+        };
+        return file;
+      },
+      rename: async (from, to) => { phases.push('rename'); await base.rename(from, to); },
+      syncDirectory: async (path) => { phases.push('dir-sync'); await base.syncDirectory(path); },
+    });
+    const journal = await open(root, { io });
+    await journal.admit(ADMISSION);
+
+    await journal.writeSnapshot();
+
+    expect(phases.slice(-4)).toEqual(['write', 'file-sync', 'rename', 'dir-sync']);
+    await journal.close();
+  });
+
+  it('retains the writer lock until an in-flight snapshot finishes during close', async () => {
+    const root = await tempRoot();
+    const base = createNodeJournalIo();
+    const snapshotSyncStarted = deferred();
+    const allowSnapshotSync = deferred();
+    const io = wrappedIo({
+      openFile: async (path, flags) => {
+        const file = await base.openFile(path, flags);
+        return path.endsWith('snapshot.json.tmp') ? {
+          ...file,
+          sync: async () => {
+            snapshotSyncStarted.resolve();
+            await allowSnapshotSync.promise;
+            await file.sync();
+          },
+        } : file;
+      },
+    });
+    const journal = await open(root, { io });
+    await journal.admit(ADMISSION);
+    const snapshot = journal.writeSnapshot();
+    await snapshotSyncStarted.promise;
+    let closed = false;
+    const closing = journal.close().then(() => { closed = true; });
+
+    await Promise.resolve();
+    const closedBeforeRelease = closed;
+    let contenderError: unknown;
+    try {
+      const contender = await open(root);
+      await contender.close();
+    } catch (error) {
+      contenderError = error;
+    }
+    allowSnapshotSync.resolve();
+    const [snapshotResult] = await Promise.allSettled([snapshot, closing]);
+
+    expect(closedBeforeRelease).toBe(false);
+    expect(contenderError).toBeInstanceOf(Error);
+    expect((contenderError as Error).message).toContain('already has a live writer');
+    expect(snapshotResult.status).toBe('fulfilled');
+  });
+
+  it.each(['write', 'sync', 'rename', 'dir-sync'] as const)(
+    'does not claim snapshot durability when %s fails',
+    async (phase) => {
+      const root = await tempRoot();
+      const base = createNodeJournalIo();
+      const io = wrappedIo({
+        openFile: async (path, flags) => {
+          const file = await base.openFile(path, flags);
+          if (!path.endsWith('snapshot.json.tmp')) return file;
+          return {
+            ...file,
+            write: phase === 'write' ? async () => { throw new Error('snapshot write fault'); } : file.write,
+            sync: phase === 'sync' ? async () => { throw new Error('snapshot sync fault'); } : file.sync,
+          };
+        },
+        rename: phase === 'rename' ? async () => { throw new Error('snapshot rename fault'); } : base.rename,
+        syncDirectory: phase === 'dir-sync' ? async () => { throw new Error('snapshot dir fault'); } : base.syncDirectory,
+      });
+      const journal = await open(root, { io });
+      await journal.admit(ADMISSION);
+
+      await expect(journal.writeSnapshot()).rejects.toThrow('fault');
+      await journal.close();
+      const replayed = await open(root);
+      expect(replayed.state.seq).toBe(1);
+      await replayed.close();
+    },
+  );
+
+  it.each([
+    ['journal ID', (snapshot: Record<string, unknown>) => { snapshot.journal_id = 'journal-other'; }],
+    ['cursor', (snapshot: Record<string, unknown>) => { snapshot.cursor = 2; }],
+    ['cursor hash', (snapshot: Record<string, unknown>) => { snapshot.cursor_hash = 'wrong'; }],
+  ] as const)('ignores snapshot %s corruption and performs full verified replay', async (_name, mutate) => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await journal.admit(ADMISSION);
+    await journal.writeSnapshot();
+    await journal.close();
+    const snapshotPath = join(root, 'snapshot.json');
+    const snapshot = JSON.parse(await readFile(snapshotPath, 'utf8')) as Record<string, unknown>;
+    mutate(snapshot);
+    await writeFile(snapshotPath, JSON.stringify(snapshot));
+
+    const replayed = await open(root);
+    expect(replayed.state.seq).toBe(1);
+    expect(replayed.snapshotCursor).toBe(0);
+    await replayed.close();
+  });
+});
