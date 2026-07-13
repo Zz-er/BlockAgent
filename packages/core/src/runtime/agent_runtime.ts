@@ -237,6 +237,11 @@ interface LegacyTurnResult {
   stop_reason?: WakeResult['stop_reason'];
 }
 
+interface InternalGeneratedTurn {
+  proposal: ProposedTurn;
+  legacy_raw_text: string;
+}
+
 interface PendingWakeWaiter {
   resolve: (result: WakeResult) => void;
   reject: (error: unknown) => void;
@@ -639,6 +644,10 @@ export class AgentRuntime implements ExecutionPort {
    * Generate one provider turn without authorizing or executing proposed commands.
    */
   async generate_turn(input: GenerateTurnInput): Promise<ProposedTurn> {
+    return (await this.generateTurnInternal(input)).proposal;
+  }
+
+  private async generateTurnInternal(input: GenerateTurnInput): Promise<InternalGeneratedTurn> {
     const snapshot = this.ops.snapshot();
     const prompt = await this.renderer.render(snapshot);
     this.pending_feedback = null;
@@ -665,10 +674,13 @@ export class AgentRuntime implements ExecutionPort {
     } catch (err) {
       this.emitError(err, 'send');
       return {
-        kind: 'send_failed',
-        turn_id: input.turn_id,
-        error: err instanceof Error ? err.message : String(err),
-        telemetry: renderTelemetry,
+        proposal: {
+          kind: 'send_failed',
+          turn_id: input.turn_id,
+          error: err instanceof Error ? err.message : String(err),
+          telemetry: renderTelemetry,
+        },
+        legacy_raw_text: '',
       };
     } finally {
       if (idleTimer !== null) clearTimeout(idleTimer);
@@ -683,19 +695,30 @@ export class AgentRuntime implements ExecutionPort {
 
     if (tool_calls.length > 0) {
       return {
-        kind: 'calls',
-        turn_id: input.turn_id,
-        calls: tool_calls,
-        telemetry,
-        ...(this.hasDisallowedText(raw_text)
-          ? { protocol_violation: { kind: 'legacy_disallowed_text' as const, text: raw_text } }
-          : {}),
+        proposal: {
+          kind: 'calls',
+          turn_id: input.turn_id,
+          calls: tool_calls,
+          telemetry,
+        },
+        legacy_raw_text: raw_text,
       };
     }
     if (this.hasDisallowedText(raw_text)) {
-      return { kind: 'final_candidate', turn_id: input.turn_id, text: raw_text, telemetry };
+      return {
+        proposal: {
+          kind: 'final_candidate',
+          turn_id: input.turn_id,
+          text: raw_text,
+          telemetry,
+        },
+        legacy_raw_text: raw_text,
+      };
     }
-    return { kind: 'idle', turn_id: input.turn_id, telemetry };
+    return {
+      proposal: { kind: 'idle', turn_id: input.turn_id, telemetry },
+      legacy_raw_text: raw_text,
+    };
   }
 
   async authorize_command(
@@ -732,21 +755,18 @@ export class AgentRuntime implements ExecutionPort {
    */
   private async runTurn(): Promise<LegacyTurnResult> {
     await this.consumeRefresh();
-    const proposal = await this.generate_turn({
+    const generated = await this.generateTurnInternal({
       admission_id: `legacy:${this._wake_seq}`,
       turn_id: `${this._wake_seq}.${this._turn_index}`,
     });
+    const proposal = generated.proposal;
     const telemetry = proposal.telemetry;
     if (proposal.kind === 'send_failed') {
       this.emitTurn({ ...this.turnEnvelope('send_error'), ...telemetry });
       return { progressed: false, stop_reason: 'provider_failed' };
     }
     const tool_calls: ToolCall[] = proposal.kind === 'calls' ? [...proposal.calls] : [];
-    const raw_text = proposal.kind === 'final_candidate'
-      ? proposal.text
-      : proposal.kind === 'calls'
-        ? proposal.protocol_violation?.text ?? ''
-        : '';
+    const raw_text = generated.legacy_raw_text;
 
     // Stall-guard signature tracking (§8.1): count how many of this turn's tool_calls
     // are NEW (a (name+args) signature not yet seen this wake), then record them all.

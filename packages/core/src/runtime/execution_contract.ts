@@ -58,11 +58,6 @@ export interface TurnTelemetry {
   usage?: { input_tokens?: number; output_tokens?: number };
 }
 
-export interface LegacyDisallowedTextViolation {
-  kind: 'legacy_disallowed_text';
-  text: string;
-}
-
 export type ProposedTurn =
   | { kind: 'idle'; turn_id: string; telemetry: TurnTelemetry }
   | {
@@ -70,7 +65,6 @@ export type ProposedTurn =
       turn_id: string;
       calls: readonly ProposedCall[];
       telemetry: TurnTelemetry;
-      protocol_violation?: LegacyDisallowedTextViolation;
     }
   | { kind: 'final_candidate'; turn_id: string; text: string; telemetry: TurnTelemetry }
   | { kind: 'send_failed'; turn_id: string; error: string; telemetry: TurnTelemetry };
@@ -110,8 +104,7 @@ export type InvocationOutcome =
 export type ReconciliationOutcome =
   | { kind: 'receipt'; receipt: CommandReceipt }
   | { kind: 'pending'; safe_to_retry: false }
-  | { kind: 'unknown'; reason: string; safe_to_retry: false }
-  | { kind: 'not_found'; safe_to_retry: false };
+  | { kind: 'unknown'; reason: string; safe_to_retry: false };
 
 export interface ObservationCommitReceipt {
   call_id: string;

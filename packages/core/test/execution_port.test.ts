@@ -3,7 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { PolicyEngine } from '../src/core/policy.js';
 import type { Renderer, TurnRecord, WakeResult } from '../src/core/types.js';
 import { MockProvider } from '../src/provider/mock.js';
-import { AgentRuntime } from '../src/runtime/agent_runtime.js';
+import {
+  AgentRuntime,
+  COMMANDS_ONLY_FEEDBACK_BLOCK,
+  COMMANDS_ONLY_FEEDBACK_TEXT,
+} from '../src/runtime/agent_runtime.js';
 import type {
   CommandReceipt,
   ExecutionDriver,
@@ -20,12 +24,12 @@ import {
   makeEmptyTree,
 } from './fixtures.js';
 
-function wire(
+function wireFixture(
   provider: MockProvider,
   onCommand: () => void,
   execution_driver?: ExecutionDriver,
   renderer?: Renderer,
-): AgentRuntime {
+) {
   const tree = makeEmptyTree();
   const commands = new TestCommandRegistry();
   for (const name of ['work.first', 'work.second']) {
@@ -41,14 +45,33 @@ function wire(
   const policy = new PolicyEngine({ capability_resolver: commands.capabilityResolver() });
   const operations = new TestOperations(tree, policy, commands);
   const builders = new TestBuilderRegistry();
-  return new AgentRuntime({
+  const runtime = new AgentRuntime({
     operations,
     renderer: renderer ?? new TestRenderer(builders),
     provider,
     registry: builders,
     ...(execution_driver ? { execution_driver } : {}),
   });
+  return { runtime, operations };
 }
+
+function wire(
+  provider: MockProvider,
+  onCommand: () => void,
+  execution_driver?: ExecutionDriver,
+  renderer?: Renderer,
+): AgentRuntime {
+  return wireFixture(provider, onCommand, execution_driver, renderer).runtime;
+}
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2)
+    ? true
+    : false;
+type Assert<T extends true> = T;
+type ReconciliationKindsAreExact = Assert<
+  Equal<ReconciliationOutcome['kind'], 'receipt' | 'pending' | 'unknown'>
+>;
 
 const ADMISSION = {
   kind: 'execution_admission',
@@ -150,7 +173,7 @@ describe('ExecutionPort generation boundary', () => {
     });
   });
 
-  it('marks text mixed with calls as a non-authoritative protocol violation', async () => {
+  it('returns only the approved public calls proposal for mixed provider output', async () => {
     const runtime = wire(
       new MockProvider([{
         tool_calls: [{ id: 'call-1', name: 'work.first', args: {} }],
@@ -167,27 +190,40 @@ describe('ExecutionPort generation boundary', () => {
     expect(turn).toMatchObject({
       kind: 'calls',
       calls: [{ id: 'call-1', name: 'work.first', args: {} }],
-      protocol_violation: {
-        kind: 'legacy_disallowed_text',
-        text: 'must not become a final candidate',
-      },
     });
+    expect(Object.keys(turn).sort()).toEqual(['calls', 'kind', 'telemetry', 'turn_id']);
     expect(turn).not.toHaveProperty('final_candidate');
+    expect(turn).not.toHaveProperty('protocol_violation');
   });
 
   it('keeps mixed-output commands-only correction in the legacy adapter', async () => {
     let executions = 0;
-    const runtime = wire(
-      new MockProvider([
-        {
-          tool_calls: [{ id: 'call-1', name: 'work.first', args: {} }],
-          text: 'legacy disallowed text',
-        },
-        {},
-      ]),
+    const provider = new MockProvider([
+      {
+        tool_calls: [{ id: 'call-1', name: 'work.first', args: {} }],
+        text: 'legacy disallowed text',
+      },
+      {},
+    ]);
+    const { runtime, operations } = wireFixture(
+      provider,
       () => {
         executions += 1;
       },
+    );
+    await operations.apply(
+      [{
+        kind: 'create',
+        parent: runtime.root,
+        block: {
+          id: 'seed-commands-only-feedback',
+          name: COMMANDS_ONLY_FEEDBACK_BLOCK,
+          children: [],
+          content_text: null,
+          content_blob: null,
+        },
+      }],
+      { invoker: 'app', trust: 'trusted' },
     );
     const endedBy: string[] = [];
     runtime.onTurn((turn) => endedBy.push(turn.ended_by));
@@ -196,6 +232,11 @@ describe('ExecutionPort generation boundary', () => {
 
     expect(executions).toBe(1);
     expect(endedBy).toEqual(['disallowed_text', 'idle']);
+    const correctivePrompt = provider.last_prompt?.segments
+      .map((segment) => typeof segment.rendered === 'string' ? segment.rendered : '')
+      .join('\n') ?? '';
+    expect(correctivePrompt).toContain(COMMANDS_ONLY_FEEDBACK_BLOCK);
+    expect(correctivePrompt).toContain(COMMANDS_ONLY_FEEDBACK_TEXT);
   });
 
   it('returns send_failed instead of executing or throwing on provider failure', async () => {
@@ -217,6 +258,7 @@ describe('ExecutionPort generation boundary', () => {
 
 describe('managed execution outcome contracts', () => {
   it('expresses definitive receipts, uncertain dispatch, and fail-closed reconciliation', () => {
+    const kindsAreExact: ReconciliationKindsAreExact = true;
     const invocationOutcomes: InvocationOutcome[] = [
       { kind: 'receipt', receipt: SUCCEEDED_RECEIPT },
       { kind: 'receipt', receipt: REJECTED_RECEIPT },
@@ -225,8 +267,11 @@ describe('managed execution outcome contracts', () => {
     const reconciliationOutcomes: ReconciliationOutcome[] = [
       { kind: 'receipt', receipt: SUCCEEDED_RECEIPT },
       { kind: 'pending', safe_to_retry: false },
-      { kind: 'unknown', reason: 'status endpoint unavailable', safe_to_retry: false },
-      { kind: 'not_found', safe_to_retry: false },
+      {
+        kind: 'unknown',
+        reason: 'adapter record not found; dispatch status unavailable',
+        safe_to_retry: false,
+      },
     ];
 
     expect(invocationOutcomes.map((outcome) => outcome.kind)).toEqual([
@@ -234,7 +279,17 @@ describe('managed execution outcome contracts', () => {
       'receipt',
       'uncertain',
     ]);
-    expect(reconciliationOutcomes[3]).toEqual({ kind: 'not_found', safe_to_retry: false });
+    expect(kindsAreExact).toBe(true);
+    expect(reconciliationOutcomes.map((outcome) => outcome.kind)).toEqual([
+      'receipt',
+      'pending',
+      'unknown',
+    ]);
+    expect(reconciliationOutcomes[2]).toEqual({
+      kind: 'unknown',
+      reason: 'adapter record not found; dispatch status unavailable',
+      safe_to_retry: false,
+    });
   });
 
   it('rejects every managed command placeholder instead of running a legacy adapter', async () => {
