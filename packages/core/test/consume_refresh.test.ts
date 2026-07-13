@@ -100,6 +100,7 @@ function makeCountProvider(opts: {
   contract: string;
   value: number;
   bad?: boolean;
+  on_invoke?: () => void;
   /** Delay the via response by this many ms — to exceed the §3.7 per-provider deadline. */
   delay_ms?: number;
 }): AppManifest {
@@ -111,6 +112,7 @@ function makeCountProvider(opts: {
     result_schema: NUMBER_RESULT_SCHEMA,
     capabilities: [],
     async invoke(_args: unknown, ctx: AppContext): Promise<CommandResult> {
+      opts.on_invoke?.();
       const s = ctx.state as { value: number };
       // A slow provider (SS4d §3.7): exceed the per-provider deadline so the pull times
       // out. The runtime must NOT serialize/hang on it — the timeout degrades the entry.
@@ -323,6 +325,29 @@ async function seedViews(w: Wired): Promise<void> {
 // ============================================================================
 
 describe('consume-refresh (real runtime + Operations + registry + renderer)', () => {
+  it('generate_turn does not invoke consumer queries or mutate consumer state', async () => {
+    let queryInvocations = 0;
+    const w = wire(
+      [
+        makeCountProvider({
+          id: 'prov',
+          contract: COUNT_SUM.name,
+          value: 7,
+          on_invoke: () => {
+            queryInvocations += 1;
+          },
+        }),
+        makeNumberConsumer({ id: 'cons', contract: COUNT_SUM.name, seed: 3 }),
+      ],
+      [COUNT_SUM],
+    );
+
+    await w.runtime.generate_turn({ admission_id: 'admission-1', turn_id: 'turn-1' });
+
+    expect(queryInvocations).toBe(0);
+    expect(totalOf(w.reg, 'cons')).toBe(3);
+  });
+
   it('① normal round-trip: a provider count refreshes consumer state[as] and renders', async () => {
     const w = wire(
       [

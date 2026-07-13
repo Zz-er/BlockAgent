@@ -432,7 +432,11 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       parkedWakes.push(event);
       return;
     }
-    turnTail = turnTail.then(() => runtime.on_wake(event)).catch(() => undefined);
+    turnTail = turnTail
+      .then(async () => {
+        await runtime.on_wake(event);
+      })
+      .catch(() => undefined);
   };
   turnBarriers.set(runtime, () => turnTail);
 
@@ -509,7 +513,11 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       mutating = false;
       const replay = parkedWakes.splice(0, parkedWakes.length);
       for (const event of replay) {
-        turnTail = turnTail.then(() => runtime.on_wake(event)).catch(() => undefined);
+        turnTail = turnTail
+          .then(async () => {
+            await runtime.on_wake(event);
+          })
+          .catch(() => undefined);
       }
     }
   };

@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { PolicyEngine } from '../src/core/policy.js';
-import type { TurnRecord, WakeResult } from '../src/core/types.js';
+import type { Renderer, TurnRecord, WakeResult } from '../src/core/types.js';
 import { MockProvider } from '../src/provider/mock.js';
 import { AgentRuntime } from '../src/runtime/agent_runtime.js';
 import type {
+  CommandReceipt,
   ExecutionDriver,
   ExecutionPort,
+  InvocationOutcome,
   ProposedTurn,
+  ReconciliationOutcome,
 } from '../src/runtime/execution_contract.js';
 import {
   TestBuilderRegistry,
@@ -21,6 +24,7 @@ function wire(
   provider: MockProvider,
   onCommand: () => void,
   execution_driver?: ExecutionDriver,
+  renderer?: Renderer,
 ): AgentRuntime {
   const tree = makeEmptyTree();
   const commands = new TestCommandRegistry();
@@ -39,18 +43,48 @@ function wire(
   const builders = new TestBuilderRegistry();
   return new AgentRuntime({
     operations,
-    renderer: new TestRenderer(builders),
+    renderer: renderer ?? new TestRenderer(builders),
     provider,
     registry: builders,
     ...(execution_driver ? { execution_driver } : {}),
   });
 }
 
-const WAKE = {
-  kind: 'app_event',
-  source: 'objective_adapter',
-  ref: 'admission-1',
+const ADMISSION = {
+  kind: 'execution_admission',
+  admission_id: 'admission-1',
 } as const;
+
+const ORDINARY_WAKE = { kind: 'app_event', source: 'messages', ref: 'admission-1' } as const;
+
+const MANAGED_CALL = { id: 'call-1', name: 'work.first', args: {} } as const;
+const MANAGED_ENVELOPE = {
+  version: 1,
+  objective_id: 'objective-1',
+  run_id: 'run-1',
+  turn_id: 'turn-1',
+  call_id: 'call-1',
+  attempt: 1,
+  idempotency_key: 'idempotency-1',
+  deadline_at: '2026-07-15T00:00:00.000Z',
+  fence_token: 'fence-1',
+} as const;
+const MANAGED_GRANT = {
+  call_id: 'call-1',
+  policy_epoch: 'epoch-1',
+  deadline_at: '2026-07-15T00:00:00.000Z',
+  token: 'grant-1',
+} as const;
+const SUCCEEDED_RECEIPT: CommandReceipt = {
+  kind: 'succeeded',
+  call_id: 'call-1',
+  result: { value: 1 },
+};
+const REJECTED_RECEIPT: CommandReceipt = {
+  kind: 'rejected',
+  call_id: 'call-2',
+  error: 'remote service rejected the request',
+};
 
 class RecordingDriver implements ExecutionDriver {
   readonly admissions: string[] = [];
@@ -116,6 +150,54 @@ describe('ExecutionPort generation boundary', () => {
     });
   });
 
+  it('marks text mixed with calls as a non-authoritative protocol violation', async () => {
+    const runtime = wire(
+      new MockProvider([{
+        tool_calls: [{ id: 'call-1', name: 'work.first', args: {} }],
+        text: 'must not become a final candidate',
+      }]),
+      () => undefined,
+    );
+
+    const turn = await runtime.generate_turn({
+      turn_id: 'turn-mixed',
+      admission_id: 'admission-1',
+    });
+
+    expect(turn).toMatchObject({
+      kind: 'calls',
+      calls: [{ id: 'call-1', name: 'work.first', args: {} }],
+      protocol_violation: {
+        kind: 'legacy_disallowed_text',
+        text: 'must not become a final candidate',
+      },
+    });
+    expect(turn).not.toHaveProperty('final_candidate');
+  });
+
+  it('keeps mixed-output commands-only correction in the legacy adapter', async () => {
+    let executions = 0;
+    const runtime = wire(
+      new MockProvider([
+        {
+          tool_calls: [{ id: 'call-1', name: 'work.first', args: {} }],
+          text: 'legacy disallowed text',
+        },
+        {},
+      ]),
+      () => {
+        executions += 1;
+      },
+    );
+    const endedBy: string[] = [];
+    runtime.onTurn((turn) => endedBy.push(turn.ended_by));
+
+    await runtime.on_wake({ kind: 'app_event', source: 'legacy' });
+
+    expect(executions).toBe(1);
+    expect(endedBy).toEqual(['disallowed_text', 'idle']);
+  });
+
   it('returns send_failed instead of executing or throwing on provider failure', async () => {
     let executions = 0;
     const runtime = wire(new MockProvider([]), () => {
@@ -133,6 +215,51 @@ describe('ExecutionPort generation boundary', () => {
   });
 });
 
+describe('managed execution outcome contracts', () => {
+  it('expresses definitive receipts, uncertain dispatch, and fail-closed reconciliation', () => {
+    const invocationOutcomes: InvocationOutcome[] = [
+      { kind: 'receipt', receipt: SUCCEEDED_RECEIPT },
+      { kind: 'receipt', receipt: REJECTED_RECEIPT },
+      { kind: 'uncertain', reason: 'transport outcome unavailable', safe_to_retry: false },
+    ];
+    const reconciliationOutcomes: ReconciliationOutcome[] = [
+      { kind: 'receipt', receipt: SUCCEEDED_RECEIPT },
+      { kind: 'pending', safe_to_retry: false },
+      { kind: 'unknown', reason: 'status endpoint unavailable', safe_to_retry: false },
+      { kind: 'not_found', safe_to_retry: false },
+    ];
+
+    expect(invocationOutcomes.map((outcome) => outcome.kind)).toEqual([
+      'receipt',
+      'receipt',
+      'uncertain',
+    ]);
+    expect(reconciliationOutcomes[3]).toEqual({ kind: 'not_found', safe_to_retry: false });
+  });
+
+  it('rejects every managed command placeholder instead of running a legacy adapter', async () => {
+    const runtime = wire(new MockProvider([{}]), () => undefined);
+    const calls = [
+      runtime.authorize_command(MANAGED_CALL, MANAGED_ENVELOPE),
+      runtime.execute_command(MANAGED_CALL, MANAGED_ENVELOPE, MANAGED_GRANT),
+      runtime.reconcile_command(MANAGED_CALL, MANAGED_ENVELOPE),
+      runtime.commit_observation(SUCCEEDED_RECEIPT),
+    ];
+
+    const outcomes = await Promise.allSettled(calls);
+
+    expect(outcomes).toHaveLength(4);
+    for (const outcome of outcomes) {
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.reason).toMatchObject({
+          message: 'managed command execution adapters are not available in Core',
+        });
+      }
+    }
+  });
+});
+
 describe('ExecutionDriver delegation', () => {
   it('gives Kernel mode the proposal without entering the legacy command loop', async () => {
     let executions = 0;
@@ -145,7 +272,7 @@ describe('ExecutionDriver delegation', () => {
       executions += 1;
     }, driver);
 
-    await expect(runtime.on_wake(WAKE)).resolves.toEqual({
+    await expect(runtime.on_wake(ADMISSION)).resolves.toEqual({
       wake_seq: 1,
       stop_reason: 'completed',
       turns: 1,
@@ -170,13 +297,13 @@ describe('ExecutionDriver delegation', () => {
     const originalExecute = driver.execute_admission.bind(driver);
     driver.execute_admission = async (admission_id, port) => {
       if (driver.admissions.length === 0) {
-        pending.push(runtime.on_wake({ ...WAKE, ref: 'admission-2' }));
-        pending.push(runtime.on_wake({ ...WAKE, ref: 'admission-3' }));
+        pending.push(runtime.on_wake({ ...ADMISSION, admission_id: 'admission-2' }));
+        pending.push(runtime.on_wake({ ...ADMISSION, admission_id: 'admission-3' }));
       }
       return originalExecute(admission_id, port);
     };
 
-    const outer = await runtime.on_wake(WAKE);
+    const outer = await runtime.on_wake(ADMISSION);
     const waiterResults = await Promise.all(pending);
 
     expect(driver.admissions).toEqual(['admission-1', 'admission-3']);
@@ -185,6 +312,32 @@ describe('ExecutionDriver delegation', () => {
       { wake_seq: 2, stop_reason: 'completed', turns: 1 },
       { wake_seq: 2, stop_reason: 'completed', turns: 1 },
     ]);
+  });
+
+  it('fails closed for an ordinary wake instead of reinterpreting its opaque ref', async () => {
+    const driver = new RecordingDriver();
+    const provider = new MockProvider([{}]);
+    const runtime = wire(provider, () => undefined, driver);
+
+    await expect(runtime.on_wake(ORDINARY_WAKE)).rejects.toThrow(
+      'managed execution requires an explicit execution_admission event',
+    );
+
+    expect(driver.admissions).toEqual([]);
+    expect(provider.turns_consumed).toBe(0);
+    expect(runtime.state).toEqual({ kind: 'idle' });
+  });
+
+  it('fails closed when an execution admission has no durable ID', async () => {
+    const driver = new RecordingDriver();
+    const runtime = wire(new MockProvider([{}]), () => undefined, driver);
+
+    await expect(
+      runtime.on_wake({ kind: 'execution_admission', admission_id: '' }),
+    ).rejects.toThrow('execution_admission.admission_id must be a non-empty string');
+
+    expect(driver.admissions).toEqual([]);
+    expect(runtime.state).toEqual({ kind: 'idle' });
   });
 
   it('restores idle and rejects without emitting a terminal when the driver fails', async () => {
@@ -198,9 +351,29 @@ describe('ExecutionDriver delegation', () => {
     const turns: TurnRecord[] = [];
     runtime.onTurn((turn) => turns.push(turn));
 
-    await expect(runtime.on_wake(WAKE)).rejects.toBe(failure);
+    await expect(runtime.on_wake(ADMISSION)).rejects.toBe(failure);
 
     expect(runtime.state).toEqual({ kind: 'idle' });
     expect(turns).toEqual([]);
+  });
+
+  it('restores idle and emits no terminal when managed rendering fails', async () => {
+    const renderFailure = new Error('managed render failed');
+    const renderer: Renderer = {
+      render: async () => {
+        throw renderFailure;
+      },
+    };
+    const driver = new RecordingDriver();
+    const provider = new MockProvider([{}]);
+    const runtime = wire(provider, () => undefined, driver, renderer);
+    const turns: TurnRecord[] = [];
+    runtime.onTurn((turn) => turns.push(turn));
+
+    await expect(runtime.on_wake(ADMISSION)).rejects.toBe(renderFailure);
+
+    expect(runtime.state).toEqual({ kind: 'idle' });
+    expect(turns).toEqual([]);
+    expect(provider.turns_consumed).toBe(0);
   });
 });

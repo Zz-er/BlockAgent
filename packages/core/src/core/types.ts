@@ -305,11 +305,14 @@ export type AgentState =
  * This keeps core app-agnostic: adding a new App (or a new wake reason within one)
  * needs no change here.
  *
- * The remaining variants are core/infrastructure wakes, not App domain events:
- * `scheduled_tick` (scheduler), `builder_completed` (a completed off-tree builder —
- * the runtime itself owns this transition, §8.1), and `sub_agent_returned`.
+ * `execution_admission` is the explicit managed-runtime entry and carries only its
+ * durable admission ID. The remaining variants are core/infrastructure wakes, not
+ * App domain events: `scheduled_tick` (scheduler), `builder_completed` (a completed
+ * off-tree builder — the runtime itself owns this transition, §8.1), and
+ * `sub_agent_returned`.
  */
 export type WakeEvent =
+  | { kind: 'execution_admission'; admission_id: string }
   | { kind: 'app_event'; source: string; reason?: string; ref?: string }
   | { kind: 'scheduled_tick'; cron_id: string }
   | { kind: 'builder_completed'; builder_id: string; output_block_id: string }

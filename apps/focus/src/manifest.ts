@@ -260,6 +260,8 @@ const STATE_SCHEMA: JsonSchema = {
  */
 export function focusIdOf(wake: WakeEvent): string {
   switch (wake.kind) {
+    case 'execution_admission':
+      return `execution:${wake.admission_id}`;
     case 'app_event':
       return `${wake.source}`;
     case 'scheduled_tick':
@@ -278,6 +280,8 @@ export function focusIdOf(wake: WakeEvent): string {
  */
 export function wakeReasonOf(wake: WakeEvent): string {
   switch (wake.kind) {
+    case 'execution_admission':
+      return `execution admission (${wake.admission_id})`;
     case 'app_event': {
       const reason = wake.reason !== undefined && wake.reason.length > 0 ? wake.reason : 'event';
       const ref = wake.ref !== undefined && wake.ref.length > 0 ? ` (${wake.ref})` : '';
@@ -315,7 +319,11 @@ function readTurnRecord(args: unknown): DistillerTurnRecord | null {
 /** Minimal structural guard for a WakeEvent (the fold only branches on `kind`). */
 function isWakeEvent(v: unknown): v is WakeEvent {
   if (typeof v !== 'object' || v === null) return false;
-  const kind = (v as { kind?: unknown }).kind;
+  const event = v as { kind?: unknown; admission_id?: unknown };
+  const kind = event.kind;
+  if (kind === 'execution_admission') {
+    return typeof event.admission_id === 'string' && event.admission_id.trim().length > 0;
+  }
   return (
     kind === 'app_event' ||
     kind === 'scheduled_tick' ||

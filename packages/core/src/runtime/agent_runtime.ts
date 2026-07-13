@@ -485,6 +485,16 @@ export class AgentRuntime implements ExecutionPort {
    * turn (e.g. a tool_result block, or the commands-only feedback block).
    */
   async on_wake(event: WakeEvent): Promise<WakeResult> {
+    if (event.kind === 'execution_admission' && event.admission_id.trim().length === 0) {
+      throw new Error('execution_admission.admission_id must be a non-empty string');
+    }
+    if (this.execution_driver !== undefined && event.kind !== 'execution_admission') {
+      throw new Error('managed execution requires an explicit execution_admission event');
+    }
+    if (this.execution_driver === undefined && event.kind === 'execution_admission') {
+      throw new Error('execution_admission requires an execution driver');
+    }
+
     // idle is the only state from which a fresh wake starts a turn loop. If we are
     // parked (waiting_external / paused_for_approval) a wake is the resumption
     // signal for that park; we fall through into the loop either way, but never
@@ -514,10 +524,13 @@ export class AgentRuntime implements ExecutionPort {
     this.stall_turns = 0;
 
     if (this.execution_driver !== undefined) {
+      if (event.kind !== 'execution_admission') {
+        throw new Error('managed execution requires an explicit execution_admission event');
+      }
       let result: WakeResult | undefined;
       let failure: { error: unknown } | null = null;
       try {
-        result = await this.execution_driver.execute_admission(admissionIdOf(event), this);
+        result = await this.execution_driver.execute_admission(event.admission_id, this);
       } catch (error) {
         failure = { error };
       } finally {
@@ -626,8 +639,6 @@ export class AgentRuntime implements ExecutionPort {
    * Generate one provider turn without authorizing or executing proposed commands.
    */
   async generate_turn(input: GenerateTurnInput): Promise<ProposedTurn> {
-    await this.consumeRefresh();
-
     const snapshot = this.ops.snapshot();
     const prompt = await this.renderer.render(snapshot);
     this.pending_feedback = null;
@@ -676,7 +687,9 @@ export class AgentRuntime implements ExecutionPort {
         turn_id: input.turn_id,
         calls: tool_calls,
         telemetry,
-        ...(this.hasDisallowedText(raw_text) ? { final_candidate: raw_text } : {}),
+        ...(this.hasDisallowedText(raw_text)
+          ? { protocol_violation: { kind: 'legacy_disallowed_text' as const, text: raw_text } }
+          : {}),
       };
     }
     if (this.hasDisallowedText(raw_text)) {
@@ -718,6 +731,7 @@ export class AgentRuntime implements ExecutionPort {
    * terminates the wake.
    */
   private async runTurn(): Promise<LegacyTurnResult> {
+    await this.consumeRefresh();
     const proposal = await this.generate_turn({
       admission_id: `legacy:${this._wake_seq}`,
       turn_id: `${this._wake_seq}.${this._turn_index}`,
@@ -731,7 +745,7 @@ export class AgentRuntime implements ExecutionPort {
     const raw_text = proposal.kind === 'final_candidate'
       ? proposal.text
       : proposal.kind === 'calls'
-        ? proposal.final_candidate ?? ''
+        ? proposal.protocol_violation?.text ?? ''
         : '';
 
     // Stall-guard signature tracking (§8.1): count how many of this turn's tool_calls
@@ -1525,20 +1539,6 @@ function segmentBytes(rendered: string | ContentPart[]): number {
  * this is unreachable in practice; it keeps the record's wake_event non-null).
  */
 const UNKNOWN_WAKE: WakeEvent = { kind: 'app_event', source: 'unknown' };
-
-function admissionIdOf(event: WakeEvent): string {
-  switch (event.kind) {
-    case 'app_event':
-      if (event.ref) return event.ref;
-      throw new Error('managed execution requires app_event.ref to contain a durable admission ID');
-    case 'scheduled_tick':
-      return event.cron_id;
-    case 'builder_completed':
-      return event.output_block_id;
-    case 'sub_agent_returned':
-      return event.sub_id;
-  }
-}
 
 function managedExecutionUnavailable(): Error {
   return new Error('managed command execution adapters are not available in Core');

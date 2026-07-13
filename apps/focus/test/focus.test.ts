@@ -361,6 +361,35 @@ describe('per-focus keying (§7)', () => {
     expect(focusIdOf({ kind: 'app_event', source: 'messages', ref: 'm1' })).toBe('messages');
     expect(focusIdOf({ kind: 'app_event', source: 'messages', ref: 'm2' })).toBe('messages');
   });
+
+  it('projects and records an explicit execution admission without treating it as an app wake', async () => {
+    const wake = { kind: 'execution_admission', admission_id: 'admission-1' } as const;
+
+    expect(focusIdOf(wake)).toBe('execution:admission-1');
+    expect(wakeReasonOf(wake)).toBe('execution admission (admission-1)');
+
+    const { reg, ops } = wire();
+    const result = await ops.invoke_command(
+      'focus.record',
+      turnRecordArg('1.0', 'tool_calls', wake),
+      APP,
+    );
+    expect(result.ok).toBe(true);
+    expect(liveState(reg).active_focus).toBe('execution:admission-1');
+
+    const malformed = await ops.invoke_command(
+      'focus.record',
+      {
+        turn_record: {
+          turn_id: '2.0',
+          ended_by: 'tool_calls',
+          wake_event: { kind: 'execution_admission' },
+        },
+      },
+      APP,
+    );
+    expect(malformed.ok).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

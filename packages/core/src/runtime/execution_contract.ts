@@ -58,6 +58,11 @@ export interface TurnTelemetry {
   usage?: { input_tokens?: number; output_tokens?: number };
 }
 
+export interface LegacyDisallowedTextViolation {
+  kind: 'legacy_disallowed_text';
+  text: string;
+}
+
 export type ProposedTurn =
   | { kind: 'idle'; turn_id: string; telemetry: TurnTelemetry }
   | {
@@ -65,8 +70,7 @@ export type ProposedTurn =
       turn_id: string;
       calls: readonly ProposedCall[];
       telemetry: TurnTelemetry;
-      /** Preserves legacy commands-only handling for mixed call/text responses. */
-      final_candidate?: string;
+      protocol_violation?: LegacyDisallowedTextViolation;
     }
   | { kind: 'final_candidate'; turn_id: string; text: string; telemetry: TurnTelemetry }
   | { kind: 'send_failed'; turn_id: string; error: string; telemetry: TurnTelemetry };
@@ -95,19 +99,19 @@ export type AuthorizationOutcome =
   | { kind: 'approval_required'; approval_id: string }
   | { kind: 'denied'; reason: string };
 
-export interface CommandReceipt {
-  call_id: string;
-  outcome: unknown;
-}
+export type CommandReceipt =
+  | { kind: 'succeeded'; call_id: string; result: unknown }
+  | { kind: 'rejected'; call_id: string; error: string };
 
 export type InvocationOutcome =
-  | { kind: 'succeeded'; receipt: CommandReceipt }
-  | { kind: 'failed'; error: string };
+  | { kind: 'receipt'; receipt: CommandReceipt }
+  | { kind: 'uncertain'; reason: string; safe_to_retry: false };
 
 export type ReconciliationOutcome =
-  | { kind: 'succeeded'; receipt: CommandReceipt }
-  | { kind: 'not_found' }
-  | { kind: 'uncertain'; reason: string };
+  | { kind: 'receipt'; receipt: CommandReceipt }
+  | { kind: 'pending'; safe_to_retry: false }
+  | { kind: 'unknown'; reason: string; safe_to_retry: false }
+  | { kind: 'not_found'; safe_to_retry: false };
 
 export interface ObservationCommitReceipt {
   call_id: string;
