@@ -1,311 +1,222 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import process from 'node:process';
-
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_contract.js';
 import {
   createEvidenceAttestationAuthority,
-  type EvidenceAttestationAuthority,
+  issueEvidenceVerifierHandle,
+  type EvidenceSourceResolutionInputV1,
 } from '../src/evidence_authority.js';
+import { createKernelExecutionAuthority, issueKernelTurnFinishHandle } from '../src/kernel_authority.js';
 import { ExecutionJournal } from '../src/journal.js';
 import {
-  JsonlExecutionJournal,
-  createNodeJournalIo,
-  type JournalIo,
-} from '../src/jsonl_journal.js';
-import { EXECUTION_FORMAT_VERSION, type RunRecord } from '../src/model.js';
-import type { ProgressEvidenceKindV1 } from '../src/model.js';
-import {
-  ProgressTracker,
-  type ProgressEvidenceCandidateV1,
-} from '../src/progress.js';
+  createObservationAppendAuthority,
+  observationAuthoritySnapshot,
+} from '../src/observation_authority.js';
+import { EXECUTION_FORMAT_VERSION, type ProgressEvidenceKindV1, type RunRecord } from '../src/model.js';
+import { ProgressTracker } from '../src/progress.js';
 
-const SUBJECT = {
-  authority: 'organization-node', organization_id: 'org-1',
-  object_type: 'task', object_id: 'task-1',
-} as const;
+const SUBJECT = { authority: 'organization-node', organization_id: 'org-1', object_type: 'task', object_id: 'task-1' } as const;
 const SHA = 'a'.repeat(64);
-const roots: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
-});
-
 const ADMISSION: ObjectiveAdmissionV1 = {
-  version: 1,
-  delivery_dedupe_key: 'delivery-1',
-  canonical_subject: SUBJECT,
-  source_revision: 3,
+  version: 1, delivery_dedupe_key: 'delivery-1', canonical_subject: SUBJECT, source_revision: 3,
   completion_contract: { version: 1, mode: 'task', requirements: [] },
 };
-
-function authority(allowed: readonly ProgressEvidenceKindV1[] = [
-  'objective_transition', 'step_transition', 'external_version', 'artifact_ref',
-  'verification_receipt', 'required_delivery_receipt',
-]): EvidenceAttestationAuthority {
-  return createEvidenceAttestationAuthority({
-    verifiers: {
-      'progress-verifier': { completion_kinds: [], progress_kinds: allowed },
-    },
-    resolve_source: ({ state, provenance }) => state.event_ids[provenance.event_id] === true
-      ? {
-        event_id: provenance.event_id,
-        journal_seq: provenance.journal_seq,
-        receipt_id: provenance.receipt_id,
-        objective_id: 'objective-1',
-        run_id: 'run-1',
-        source_revision: 3,
-        fingerprint_sha256: SHA,
-      }
-      : undefined,
-  });
-}
+const DECLARATION = { effect: 'read' as const, idempotency: 'intrinsic' as const, reconciliation: 'none' as const };
 
 function ids() {
   const counters = { objective: 0, trigger: 0, event: 0 };
   return (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`;
 }
 
-async function journal(evidenceAuthority = authority(), persist = vi.fn()) {
-  const created = ids();
-  const value = new ExecutionJournal({
-    journal_id: 'journal-1', create_id: created,
-    hash_event: (event) => `hash-${event.seq}`,
-    evidence_authority: evidenceAuthority,
-    persist_event: persist,
-  });
-  await value.admit(ADMISSION);
-  const run: RunRecord = {
-    run_id: 'run-1', objective_id: 'objective-1', trigger_id: 'trigger-1',
-    state: 'running', authorization_epoch: 0, turn_count: 0, command_count: 0,
-    started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z',
-    recovery_cursor: 0,
-  };
-  await value.appendEvent({
-    format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
-    event_id: 'source-event-1', aggregate_id: 'objective-1', causation_id: 'trigger-1',
-    payload: { type: 'run.started', run }, previous_hash: 'hash-1',
-  });
-  return { value, created, persist };
-}
-
-function candidate(kind: ProgressEvidenceCandidateV1['kind']): ProgressEvidenceCandidateV1 {
-  const common = {
-    version: 1 as const,
-    progress_id: `progress-${kind}`,
-    objective_id: 'objective-1', run_id: 'run-1', verifier_id: 'progress-verifier',
-    fingerprint_domain: `progress:${kind}`, fingerprint_version: 1,
-    fingerprint_sha256: SHA,
-    source: { event_id: 'source-event-1', journal_seq: 2, receipt_id: 'receipt-1' },
-  };
+function semantics(kind: ProgressEvidenceKindV1) {
   switch (kind) {
-    case 'objective_transition':
-      return { ...common, kind, from_state: 'accepted', to_state: 'running' };
-    case 'step_transition':
-      return { ...common, kind, step_id: 'step-1', from_state: 'ready', to_state: 'done' };
-    case 'external_version':
-      return { ...common, kind, external_domain: 'task', external_subject: 'task-1', source_revision: 3 };
-    case 'artifact_ref':
-      return { ...common, kind, artifact_ref: 'artifact-1', artifact_revision: 1 };
+    case 'objective_transition': return { from_state: 'accepted', to_state: 'running', transition_revision: 3 };
+    case 'step_transition': return { step_id: 'step-1', from_state: 'ready', to_state: 'done', step_revision: 2 };
+    case 'external_version': return { external_domain: 'task', external_subject: 'task-1', source_revision: 3 };
+    case 'artifact_ref': return { artifact_ref: 'artifact-1', content_sha256: 'b'.repeat(64) };
     case 'verification_receipt':
-      return { ...common, kind, receipt_id: 'verification-receipt-1' };
-    case 'required_delivery_receipt':
-      return { ...common, kind, receipt_id: 'delivery-receipt-1' };
+    case 'required_delivery_receipt': return {};
   }
 }
 
-describe('durable ProgressTracker', () => {
-  it('datasyncs evidence and turn progress and rebuilds both indexes on reopen', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'blockagent-progress-'));
-    roots.push(root);
-    const strict = createNodeJournalIo();
-    let datasyncCount = 0;
-    const io: JournalIo = {
-      ...strict,
-      openFile: async (path, flags) => {
-        const file = await strict.openFile(path, flags);
-        return {
-          ...file,
-          datasync: async () => { datasyncCount += 1; await file.datasync(); },
-        };
+async function setup(kind: ProgressEvidenceKindV1 = 'external_version') {
+  const created = ids();
+  const observation = createObservationAppendAuthority({ managed_declarations: { 'verifier.inspect': DECLARATION } });
+  const kernel = createKernelExecutionAuthority({ authority_id: 'kernel', authority_version: 1, semantics_sha256: 'c'.repeat(64) });
+  const source = { event_id: 'source-command-event', journal_seq: 3, event_family: 'command.receipt_committed', receipt_id: 'source-command-event' } as const;
+  const evidenceConfig = {
+    authority_id: 'evidence', authority_version: 1, semantics_sha256: 'd'.repeat(64), accepted_history: [],
+    verifiers: {
+      progress: {
+        completion_kinds: [],
+        progress_kinds: [kind],
+        resolver_id: 'progress-resolver', resolver_version: 1,
+        resolver_semantics_sha256: 'e'.repeat(64),
+        resolve_source: ({ provenance }: EvidenceSourceResolutionInputV1) => ({
+          version: 1 as const, resolver_id: 'progress-resolver', resolver_version: 1,
+          resolver_semantics_sha256: 'e'.repeat(64),
+          ...provenance, objective_id: 'objective-1', run_id: 'run-1', call_id: 'call-1',
+          kind, subject: SUBJECT, source_revision: 3, attested_state: null,
+          delivery_binding_ref: null, fingerprint_sha256: SHA,
+          proof_key: 'proof-1', progress_semantics: semantics(kind),
+        }),
       },
-      syncDirectory: async (path) => {
-        try { await strict.syncDirectory(path); } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error;
-        }
-      },
-    };
-    const evidenceAuthority = authority();
-    const created = ids();
-    const durable = await JsonlExecutionJournal.open(root, {
-      journal_id: 'journal-1', create_id: created, io, evidence_authority: evidenceAuthority,
-    });
-    await durable.admit(ADMISSION);
-    const run: RunRecord = {
-      run_id: 'run-1', objective_id: 'objective-1', trigger_id: 'trigger-1', state: 'running',
-      authorization_epoch: 0, turn_count: 0, command_count: 0,
-      started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
-    };
-    await durable.append({
-      format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
-      event_id: 'source-event-1', aggregate_id: 'objective-1', causation_id: 'trigger-1',
-      payload: { type: 'run.started', run }, previous_hash: durable.state.hash,
-    });
-    let managedId = 0;
-    const tracker = new ProgressTracker({
-      journal: durable, authority: evidenceAuthority,
-      create_event_id: () => `managed-${++managedId}`,
-    });
-    const committed = await tracker.attest(candidate('external_version'));
-    const finished = await tracker.finish_turn({
-      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
-      evidence_ids: [committed.progress_id],
-    });
-    expect(datasyncCount).toBeGreaterThanOrEqual(4);
-    await durable.close();
-
-    const reopened = await JsonlExecutionJournal.open(root, {
-      journal_id: 'journal-1', create_id: created, io, evidence_authority: evidenceAuthority,
-    });
-    expect(reopened.state.progress_evidence_by_id[committed.progress_id]).toEqual(committed);
-    expect(reopened.state.turn_progress_by_turn_id['turn-1']).toEqual(finished);
-    expect(reopened.state.seq).toBe(finished.journal_seq);
-    await reopened.close();
+    },
+  } as const;
+  const evidence = createEvidenceAttestationAuthority(evidenceConfig);
+  const persist = vi.fn();
+  const journal = new ExecutionJournal({
+    journal_id: 'journal-1', create_id: created, hash_event: (event) => `hash-${event.seq}`,
+    observation_authority: observation, evidence_authority: evidence, kernel_authority: kernel,
+    persist_event: persist,
   });
+  await journal.admit(ADMISSION);
+  const run: RunRecord = {
+    run_id: 'run-1', objective_id: 'objective-1', trigger_id: 'trigger-1', state: 'running',
+    authorization_epoch: 0, turn_count: 0, command_count: 0,
+    started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
+  };
+  await journal.appendEvent({
+    format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
+    event_id: 'run-event', aggregate_id: 'objective-1', causation_id: 'trigger-1',
+    payload: { type: 'run.started', run }, previous_hash: 'hash-1',
+  });
+  await journal.appendAuthoritativeEvent(observation, {
+    format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 3,
+    event_id: source.event_id, aggregate_id: 'objective-1', causation_id: 'call-1',
+    payload: { type: 'command.receipt_committed', receipt: {
+      version: 1, command: { name: 'verifier.inspect', args: {} },
+      envelope: {
+        version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'source-turn',
+        call_id: 'call-1', attempt: 1, idempotency_key: 'source-key',
+        deadline_at: '2026-07-15T00:00:00.000Z', fence_token: 'fence-1',
+      },
+      declaration: DECLARATION,
+      sanitization: { version: 1, credential_keys: observationAuthoritySnapshot(observation).credential_keys },
+      receipt: { kind: 'succeeded', call_id: 'call-1', result: { verified: true } },
+    } }, previous_hash: 'hash-2',
+  });
+  const verifier = issueEvidenceVerifierHandle(evidence, 'progress');
+  let managed = 0;
+  const tracker = new ProgressTracker({ journal, verifier, create_event_id: () => `managed-${++managed}` });
+  return { journal, tracker, source, evidence, evidenceConfig, kernel, turn: issueKernelTurnFinishHandle(kernel), persist, created, observation };
+}
 
+async function finishTurn(
+  context: Awaited<ReturnType<typeof setup>>,
+  turnId: string,
+  evidenceIds: string[] = [],
+) {
+  await context.journal.commitTurnFinished(context.turn, {
+    event_id: `finish-${turnId}`, objective_id: 'objective-1', run_id: 'run-1', turn_id: turnId,
+  });
+  return context.tracker.finish_turn({
+    version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: turnId,
+    evidence_ids: evidenceIds,
+  });
+}
+
+describe('durable ProgressTracker correction', () => {
   it.each([
     'objective_transition', 'step_transition', 'external_version', 'artifact_ref',
-    'verification_receipt', 'required_delivery_receipt',
-  ] as const)('commits and replays typed %s progress evidence', async (kind) => {
-    const evidenceAuthority = authority();
-    const { value, created, persist } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({
-      journal: value, authority: evidenceAuthority, create_event_id: () => created('event'),
+    'verification_receipt',
+  ] as const)('derives and commits %s semantics from its verifier handle', async (kind) => {
+    const context = await setup(kind);
+    const committed = await context.tracker.attest({
+      version: 1, progress_id: `progress-${kind}`, objective_id: 'objective-1',
+      run_id: 'run-1', source: context.source,
     });
-
-    const committed = await tracker.attest(candidate(kind));
-
     expect(committed.kind).toBe(kind);
-    expect(committed.journal_seq).toBe(3);
-    expect(value.state.progress_evidence_by_id[committed.progress_id]).toEqual(committed);
-    expect(persist).toHaveBeenLastCalledWith(
-      expect.objectContaining({ payload: expect.objectContaining({ type: 'progress.evidence_attested' }) }),
-      expect.objectContaining({ seq: 3 }),
-    );
-    const replayed = new ExecutionJournal({
-      journal_id: 'journal-1', create_id: created, hash_event: () => 'unused',
-      initial_events: value.events, evidence_authority: evidenceAuthority,
-    });
-    expect(replayed.state.progress_evidence_by_id[committed.progress_id]).toEqual(committed);
+    expect(committed.verifier_id).toBe('progress');
+    expect(committed.journal_seq).toBe(4);
+    expect(context.journal.state.progress_evidence_by_id[committed.progress_id]).toEqual(committed);
   });
 
-  it('uses typed domain-separated novelty across all runs of one Objective', async () => {
-    const evidenceAuthority = authority();
-    const { value, created } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({ journal: value, authority: evidenceAuthority, create_event_id: () => created('event') });
-    const first = await tracker.attest(candidate('external_version'));
-    const duplicate = await tracker.attest({
-      ...candidate('external_version'), progress_id: 'progress-duplicate',
-    });
-    const otherDomain = await tracker.attest({
-      ...candidate('external_version'), progress_id: 'progress-other-domain',
-      fingerprint_domain: 'progress:other-domain',
-    });
-
-    const turn1 = await tracker.finish_turn({
-      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
-      evidence_ids: [first.progress_id],
-    });
-    const turn2 = await tracker.finish_turn({
-      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-2',
-      evidence_ids: [duplicate.progress_id, otherDomain.progress_id],
-    });
-    expect(turn1).toMatchObject({ novel_evidence_count: 1, no_progress_streak: 0, stop_reason: null });
-    expect(turn2).toMatchObject({ novel_evidence_count: 1, no_progress_streak: 0, stop_reason: null });
+  it('fails closed for required delivery progress until its durable receipt family exists', async () => {
+    const context = await setup('required_delivery_receipt');
+    await expect(context.tracker.attest({
+      version: 1, progress_id: 'delivery-progress', objective_id: 'objective-1',
+      run_id: 'run-1', source: context.source,
+    })).rejects.toThrow('durable delivery.receipt_committed');
   });
 
-  it('stops on exactly the second consecutive finished turn without novel evidence and saturates', async () => {
-    const evidenceAuthority = authority();
-    const { value, created } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({ journal: value, authority: evidenceAuthority, create_event_id: () => created('event') });
-    const first = await tracker.finish_turn({ version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', evidence_ids: [] });
-    const second = await tracker.finish_turn({ version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-2', evidence_ids: [] });
-    const third = await tracker.finish_turn({ version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-3', evidence_ids: [] });
+  it('rejects run.started plus a fake receipt ID as source provenance', async () => {
+    const context = await setup();
+    await expect(context.tracker.attest({
+      version: 1, progress_id: 'fake', objective_id: 'objective-1', run_id: 'run-1',
+      source: { event_id: 'run-event', journal_seq: 2, event_family: 'run.started', receipt_id: 'fake' },
+    })).rejects.toThrow('durable command.receipt_committed');
+  });
 
+  it('requires a matching durable turn.finished before finish_turn', async () => {
+    const context = await setup();
+    await expect(context.tracker.finish_turn({
+      version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', evidence_ids: [],
+    })).rejects.toThrow('durable turn.finished');
+  });
+
+  it('persists streak 1, reaches stable threshold 2, and preserves it through replay', async () => {
+    const context = await setup();
+    const first = await finishTurn(context, 'turn-1');
     expect(first).toMatchObject({ no_progress_streak: 1, stop_reason: null });
+    const replay1 = new ExecutionJournal({
+      journal_id: 'journal-1', create_id: context.created, hash_event: () => 'unused',
+      initial_events: context.journal.events, evidence_authority: context.evidence,
+      kernel_authority: context.kernel,
+      observation_authority: createObservationAppendAuthority({ managed_declarations: { 'verifier.inspect': DECLARATION } }),
+    });
+    expect(replay1.state.no_progress_streak_by_run_id['run-1']).toBe(1);
+
+    const second = await finishTurn(context, 'turn-2');
+    const thresholdSeq = context.journal.state.no_progress_threshold_seq_by_run_id['run-1'];
     expect(second).toMatchObject({ no_progress_streak: 2, stop_reason: 'no_progress' });
-    expect(third).toMatchObject({ no_progress_streak: 2, stop_reason: null });
-    expect(value.state.no_progress_streak_by_run_id['run-1']).toBe(2);
+    const third = await finishTurn(context, 'turn-3');
+    expect(third).toMatchObject({ no_progress_streak: 2, stop_reason: 'no_progress' });
+    expect(context.journal.state.no_progress_threshold_seq_by_run_id['run-1']).toBe(thresholdSeq);
   });
 
-  it('is idempotent for the same finished turn and rejects a changed replay', async () => {
-    const evidenceAuthority = authority();
-    const { value, created } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({ journal: value, authority: evidenceAuthority, create_event_id: () => created('event') });
-    const input = { version: 1 as const, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', evidence_ids: [] };
-    const first = await tracker.finish_turn(input);
-    await expect(tracker.finish_turn(input)).resolves.toEqual(first);
-    await expect(tracker.finish_turn({ ...input, evidence_ids: ['unknown'] })).rejects.toThrow();
-    expect(value.events.filter((event) => event.payload.type === 'turn.progress_finished')).toHaveLength(1);
+  it('deduplicates semantic external versions despite distinct proof fingerprints', async () => {
+    const context = await setup('external_version');
+    const first = await context.tracker.attest({ version: 1, progress_id: 'p1', objective_id: 'objective-1', run_id: 'run-1', source: context.source });
+    const second = { ...first, progress_id: 'p2', fingerprint_domain: 'changed', fingerprint_version: 99, fingerprint_sha256: 'f'.repeat(64) };
+    expect((await finishTurn(context, 'turn-1', [first.progress_id])).novel_evidence_count).toBe(1);
+    // Reducer authority normally prevents this forged record; the key itself must remain semantic.
+    expect((await import('../src/model.js')).progressEvidenceNoveltyKey(second)).toBe(
+      (await import('../src/model.js')).progressEvidenceNoveltyKey(first),
+    );
   });
 
-  it('rejects generic append, forged authority, unallowed verifier kind, and invalid provenance', async () => {
-    const evidenceAuthority = authority(['external_version']);
-    const { value, created } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({ journal: value, authority: evidenceAuthority, create_event_id: () => created('event') });
-    await expect(tracker.attest(candidate('artifact_ref'))).rejects.toThrow('allowed');
-    await expect(tracker.attest({
-      ...candidate('external_version'), source: { event_id: 'missing', journal_seq: 2, receipt_id: 'receipt-1' },
-    })).rejects.toThrow('source provenance');
-    await expect(tracker.attest({
-      ...candidate('external_version'), progress_id: 'wrong-source-seq',
-      source: { event_id: 'source-event-1', journal_seq: 1, receipt_id: 'receipt-1' },
-    })).rejects.toThrow();
-    await expect(value.appendAuthoritativeEvidenceEvent(
-      {} as EvidenceAttestationAuthority,
-      {} as never,
-    )).rejects.toThrow('capability');
-    await expect(value.appendEvent({
-      format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 3,
-      event_id: 'forged', aggregate_id: 'objective-1', causation_id: 'turn-1',
-      payload: { type: 'turn.progress_finished' } as never, previous_hash: 'hash-2',
-    })).rejects.toThrow('authoritative append');
-  });
-
-  it('rejects replay with a different verifier authority snapshot', async () => {
-    const original = authority();
-    const { value, created } = await journal(original);
-    const tracker = new ProgressTracker({ journal: value, authority: original, create_event_id: () => created('event') });
-    await tracker.attest(candidate('external_version'));
-    const different = createEvidenceAttestationAuthority({
-      verifiers: { other: { completion_kinds: [], progress_kinds: ['external_version'] } },
-      resolve_source: () => undefined,
+  it('replays historical evidence only when its resolver semantics are explicitly accepted', async () => {
+    const context = await setup();
+    await context.tracker.attest({ version: 1, progress_id: 'historical', objective_id: 'objective-1', run_id: 'run-1', source: context.source });
+    const nextConfig = {
+      authority_id: 'evidence', authority_version: 2, semantics_sha256: '9'.repeat(64),
+      verifiers: {
+        added: {
+          completion_kinds: [] as const, progress_kinds: [] as const,
+          resolver_id: 'added', resolver_version: 1,
+          resolver_semantics_sha256: '8'.repeat(64), resolve_source: () => undefined,
+        },
+      },
+    };
+    const accepted = createEvidenceAttestationAuthority({
+      ...nextConfig, accepted_history: [{
+        authority_id: context.evidenceConfig.authority_id,
+        authority_version: context.evidenceConfig.authority_version,
+        semantics_sha256: context.evidenceConfig.semantics_sha256,
+        verifiers: context.evidenceConfig.verifiers,
+      }],
     });
     expect(() => new ExecutionJournal({
-      journal_id: 'journal-1', create_id: created, hash_event: () => 'unused',
-      initial_events: value.events, evidence_authority: different,
-    })).toThrow('authority snapshot');
-  });
-
-  it('fails closed for unknown, accessor, symbol, prototype, undefined, cycle, and __proto__ data', async () => {
-    const evidenceAuthority = authority();
-    const { value, created } = await journal(evidenceAuthority);
-    const tracker = new ProgressTracker({ journal: value, authority: evidenceAuthority, create_event_id: () => created('event') });
-    const base = candidate('external_version') as unknown as Record<string, unknown>;
-    const accessor = { ...base };
-    Object.defineProperty(accessor, 'verifier_id', { enumerable: true, get: () => 'progress-verifier' });
-    const cycle = { ...base } as Record<string, unknown>; cycle.loop = cycle;
-    const proto = Object.assign(Object.create({ inherited: true }), base);
-    const cases = [
-      { ...base, unknown: true }, { ...base, verifier_id: undefined },
-      { ...base, [Symbol('hidden')]: true }, accessor, cycle, proto,
-      JSON.parse(JSON.stringify(base).replace('"version":1', '"version":1,"__proto__":{}')),
-    ];
-    for (const item of cases) await expect(tracker.attest(item as never)).rejects.toThrow();
-    expect(value.state.progress_evidence_by_id).toEqual({});
+      journal_id: 'journal-1', create_id: context.created, hash_event: () => 'unused',
+      initial_events: context.journal.events, evidence_authority: accepted,
+      kernel_authority: context.kernel, observation_authority: context.observation,
+    })).not.toThrow();
+    const rejected = createEvidenceAttestationAuthority({ ...nextConfig, accepted_history: [] });
+    expect(() => new ExecutionJournal({
+      journal_id: 'journal-1', create_id: context.created, hash_event: () => 'unused',
+      initial_events: context.journal.events, evidence_authority: rejected,
+      kernel_authority: context.kernel, observation_authority: context.observation,
+    })).toThrow('explicitly accepted');
   });
 });

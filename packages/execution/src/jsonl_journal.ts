@@ -32,6 +32,13 @@ import {
   createEvidenceAttestationAuthority,
   type EvidenceAttestationAuthority,
 } from './evidence_authority.js';
+import {
+  createKernelExecutionAuthority,
+  kernelHandleAuthority,
+  type KernelBlockerProjectionHandle,
+  type KernelExecutionAuthority,
+  type KernelTurnFinishHandle,
+} from './kernel_authority.js';
 import type {
   ExecutionEventEnvelopeV1,
   ExecutionState,
@@ -86,6 +93,7 @@ export interface JsonlExecutionJournalOptions {
   io?: JournalIo;
   observation_authority?: ObservationAppendAuthority;
   evidence_authority?: EvidenceAttestationAuthority;
+  kernel_authority?: KernelExecutionAuthority;
 }
 
 interface SnapshotRecord {
@@ -152,6 +160,7 @@ export class JsonlExecutionJournal {
   readonly #journal: ExecutionJournal;
   readonly #observationAuthority: ObservationAppendAuthority;
   readonly #evidenceAuthority: EvidenceAttestationAuthority;
+  readonly #kernelAuthority: KernelExecutionAuthority;
   #poisoned: Error | null = null;
   #operationQueue: Promise<void> = Promise.resolve();
   #closePromise: Promise<void> | undefined;
@@ -167,6 +176,7 @@ export class JsonlExecutionJournal {
     snapshotCursor: number;
     observationAuthority: ObservationAppendAuthority;
     evidenceAuthority: EvidenceAttestationAuthority;
+    kernelAuthority: KernelExecutionAuthority;
   }) {
     this.#directory = options.directory;
     this.#journalPath = join(options.directory, 'journal.jsonl');
@@ -179,6 +189,7 @@ export class JsonlExecutionJournal {
     this.#snapshotCursor = options.snapshotCursor;
     this.#observationAuthority = options.observationAuthority;
     this.#evidenceAuthority = options.evidenceAuthority;
+    this.#kernelAuthority = options.kernelAuthority;
   }
 
   static async open(
@@ -211,7 +222,13 @@ export class JsonlExecutionJournal {
       const observationAuthority = options.observation_authority
         ?? createObservationAppendAuthority({ managed_declarations: {} });
       const evidenceAuthority = options.evidence_authority
-        ?? createEvidenceAttestationAuthority({ verifiers: {}, resolve_source: () => undefined });
+        ?? createEvidenceAttestationAuthority({
+          authority_id: 'empty', authority_version: 1,
+          semantics_sha256: '0'.repeat(64), verifiers: {}, accepted_history: [],
+        });
+      const kernelAuthority = options.kernel_authority ?? createKernelExecutionAuthority({
+        authority_id: 'empty-kernel', authority_version: 1, semantics_sha256: '0'.repeat(64),
+      });
       const snapshotCursor = await validatedSnapshotCursor(
         io,
         join(canonicalDirectory, 'snapshot.json'),
@@ -228,6 +245,7 @@ export class JsonlExecutionJournal {
         initial_events: events,
         observation_authority: observationAuthority,
         evidence_authority: evidenceAuthority,
+        kernel_authority: kernelAuthority,
         persist_event: async (event) => {
           if (owner === undefined) throw new Error('journal persistence owner is unavailable');
           if (owner.#poisoned !== null) {
@@ -253,6 +271,7 @@ export class JsonlExecutionJournal {
         snapshotCursor,
         observationAuthority,
         evidenceAuthority,
+        kernelAuthority,
       });
       return owner;
     } catch (error) {
@@ -366,6 +385,43 @@ export class JsonlExecutionJournal {
     ));
   }
 
+  commitTurnFinished(
+    handle: KernelTurnFinishHandle,
+    input: Parameters<ExecutionJournal['commitTurnFinished']>[1],
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let snapshot: typeof input;
+    try {
+      this.assertAuthoritative();
+      if (kernelHandleAuthority(handle, 'turn') !== this.#kernelAuthority) {
+        throw new Error('turn handle does not belong to this Journal Kernel authority');
+      }
+      assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn finish input');
+      snapshot = immutableClone(input);
+    } catch (error) { return Promise.reject(error); }
+    return this.enqueue(() => this.#journal.commitTurnFinished(handle, snapshot));
+  }
+
+  projectCompletionBlockers(
+    handle: KernelBlockerProjectionHandle,
+    input: Parameters<ExecutionJournal['projectCompletionBlockers']>[1],
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let snapshot: typeof input;
+    try {
+      this.assertAuthoritative();
+      if (kernelHandleAuthority(handle, 'blocker') !== this.#kernelAuthority) {
+        throw new Error('blocker handle does not belong to this Journal Kernel authority');
+      }
+      assertExactDataObject(input, [
+        'event_id', 'objective_id', 'pending_ids', 'uncertain_ids', 'approval_required_ids',
+      ], 'blocker projection input');
+      for (const field of ['pending_ids', 'uncertain_ids', 'approval_required_ids'] as const) {
+        assertExactDenseArray(input[field], `blocker projection input.${field}`);
+      }
+      snapshot = immutableClone(input);
+    } catch (error) { return Promise.reject(error); }
+    return this.enqueue(() => this.#journal.projectCompletionBlockers(handle, snapshot));
+  }
+
   writeSnapshot(): Promise<void> {
     try {
       this.assertAuthoritative();
@@ -469,6 +525,44 @@ function sha256(bytes: Uint8Array): string {
 function assertNonEmpty(value: unknown, field: string): asserts value is string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error(`${field} must be non-empty`);
+  }
+}
+
+function assertExactDataObject(
+  value: unknown,
+  keys: readonly string[],
+  field: string,
+): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+      || Object.getPrototypeOf(value) !== Object.prototype || Object.getOwnPropertySymbols(value).length > 0
+      || Object.getOwnPropertyNames(value).length !== Object.keys(value).length
+      || Object.keys(value).length !== keys.length || keys.some((key) => !Object.hasOwn(value, key))) {
+    throw new Error(`${field} must be an exact plain object`);
+  }
+  for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+    if (!descriptor.enumerable || !('value' in descriptor) || descriptor.value === undefined) {
+      throw new Error(`${field}.${key} must be an enumerable data property`);
+    }
+  }
+}
+
+function assertExactDenseArray(value: unknown, field: string): asserts value is readonly unknown[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
+      || Object.getOwnPropertySymbols(value).length > 0 || Object.keys(value).length !== value.length) {
+    throw new Error(`${field} must be an exact dense array`);
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = descriptors[String(index)];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)
+        || descriptor.value === undefined) {
+      throw new Error(`${field}[${index}] must be an enumerable data property`);
+    }
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (key !== 'length' && !/^(0|[1-9]\d*)$/.test(key)) {
+      throw new Error(`${field} has unknown array key ${key}`);
+    }
   }
 }
 
@@ -625,7 +719,16 @@ async function acquireWriterLock(directory: string): Promise<WriterLock> {
   const { DatabaseSync } = nodeRequire('node:sqlite') as typeof import('node:sqlite');
   const database = new DatabaseSync(join(directory, '.writer-lock.sqlite'), { timeout: 0 });
   try {
-    database.exec('PRAGMA journal_mode=DELETE; PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;');
+    database.exec(`
+      PRAGMA journal_mode=DELETE;
+      PRAGMA busy_timeout=0;
+      BEGIN EXCLUSIVE;
+      CREATE TABLE IF NOT EXISTS writer_lock_sentinel (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        owner_pid INTEGER NOT NULL
+      );
+      INSERT OR REPLACE INTO writer_lock_sentinel (singleton, owner_pid) VALUES (1, ${process.pid});
+    `);
   } catch (error) {
     database.close();
     if ((error as Error).message.includes('database is locked')) {

@@ -23,6 +23,15 @@ import {
   isManagedEvidenceEvent,
   type EvidenceAttestationAuthority,
 } from './evidence_authority.js';
+import {
+  assertKernelEventMatchesAuthority,
+  isManagedKernelEvent,
+  kernelAuthoritySnapshot,
+  kernelHandleAuthority,
+  type KernelBlockerProjectionHandle,
+  type KernelExecutionAuthority,
+  type KernelTurnFinishHandle,
+} from './kernel_authority.js';
 import type {
   AttestedEvidenceV1,
   ExecutionEventEnvelopeV1,
@@ -57,6 +66,7 @@ export interface ExecutionJournalOptions {
   ) => Promise<void>;
   observation_authority?: ObservationAppendAuthority;
   evidence_authority?: EvidenceAttestationAuthority;
+  kernel_authority?: KernelExecutionAuthority;
 }
 
 export class ExecutionJournal {
@@ -73,6 +83,7 @@ export class ExecutionJournal {
       const immutableEvent = immutableClone(event);
       assertObservationEventMatchesAuthority(immutableEvent, options.observation_authority);
       assertEvidenceEventMatchesAuthority(immutableEvent, options.evidence_authority, this.#state);
+      assertKernelEventMatchesAuthority(immutableEvent, options.kernel_authority);
       this.#state = reduceExecutionEvent(this.#state, immutableEvent);
       this.#events = Object.freeze([...this.#events, immutableEvent]);
     }
@@ -107,7 +118,8 @@ export class ExecutionJournal {
     } catch (error) {
       return Promise.reject(error);
     }
-    if (isManagedObservationEvent(eventSnapshot) || isManagedEvidenceEvent(eventSnapshot)) {
+    if (isManagedObservationEvent(eventSnapshot) || isManagedEvidenceEvent(eventSnapshot)
+        || isManagedKernelEvent(eventSnapshot)) {
       return Promise.reject(new Error('managed events require an authoritative append capability'));
     }
     return this.enqueueSnapshot(eventSnapshot);
@@ -190,6 +202,96 @@ export class ExecutionJournal {
         previous_hash: this.state.hash,
       });
       assertEvidenceEventMatchesAuthority(event, authority, this.state);
+      return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  commitTurnFinished(
+    handle: KernelTurnFinishHandle,
+    input: {
+      readonly event_id: string;
+      readonly objective_id: string;
+      readonly run_id: string;
+      readonly turn_id: string;
+    },
+  ): Promise<ExecutionEventEnvelopeV1> {
+    const authority = kernelHandleAuthority(handle, 'turn');
+    if (authority !== this.#options.kernel_authority) {
+      return Promise.reject(new Error('turn handle does not belong to this Journal Kernel authority'));
+    }
+    try {
+      assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn finish input');
+      for (const field of ['event_id', 'objective_id', 'run_id', 'turn_id'] as const) {
+        assertNonEmpty(input[field], `turn finish input.${field}`);
+      }
+    } catch (error) { return Promise.reject(error); }
+    const snapshot = immutableClone(input);
+    const result = this.#operationQueue.then(() => {
+      const seq = this.state.seq + 1;
+      const event: UnhashedExecutionEventEnvelopeV1 = {
+        format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+        seq, event_id: snapshot.event_id, aggregate_id: snapshot.objective_id,
+        causation_id: snapshot.turn_id,
+        payload: { type: 'turn.finished', turn: {
+          version: 1, objective_id: snapshot.objective_id, run_id: snapshot.run_id,
+          turn_id: snapshot.turn_id, outcome: 'finished',
+          authority_fingerprint_sha256: kernelAuthoritySnapshot(authority).fingerprint_sha256,
+          journal_seq: seq,
+        } },
+        previous_hash: this.state.hash,
+      };
+      assertKernelEventMatchesAuthority(event, authority);
+      return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  projectCompletionBlockers(
+    handle: KernelBlockerProjectionHandle,
+    input: {
+      readonly event_id: string;
+      readonly objective_id: string;
+      readonly pending_ids: readonly string[];
+      readonly uncertain_ids: readonly string[];
+      readonly approval_required_ids: readonly string[];
+    },
+  ): Promise<ExecutionEventEnvelopeV1> {
+    const authority = kernelHandleAuthority(handle, 'blocker');
+    if (authority !== this.#options.kernel_authority) {
+      return Promise.reject(new Error('blocker handle does not belong to this Journal Kernel authority'));
+    }
+    try {
+      assertExactDataObject(input, [
+        'event_id', 'objective_id', 'pending_ids', 'uncertain_ids', 'approval_required_ids',
+      ], 'blocker projection input');
+      assertNonEmpty(input.event_id, 'blocker projection input.event_id');
+      assertNonEmpty(input.objective_id, 'blocker projection input.objective_id');
+      for (const field of ['pending_ids', 'uncertain_ids', 'approval_required_ids'] as const) {
+        assertExactStringArray(input[field], `blocker projection input.${field}`);
+      }
+    } catch (error) { return Promise.reject(error); }
+    const snapshot = immutableClone(input);
+    const result = this.#operationQueue.then(() => {
+      if (this.state.hash === null) throw new Error('cannot project blockers without Journal cursor');
+      const seq = this.state.seq + 1;
+      const event: UnhashedExecutionEventEnvelopeV1 = {
+        format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+        seq, event_id: snapshot.event_id, aggregate_id: snapshot.objective_id,
+        causation_id: snapshot.objective_id,
+        payload: { type: 'completion.blockers_projected', blockers: {
+          version: 1, objective_id: snapshot.objective_id,
+          pending_ids: snapshot.pending_ids, uncertain_ids: snapshot.uncertain_ids,
+          approval_required_ids: snapshot.approval_required_ids,
+          base_journal_seq: this.state.seq, base_journal_hash: this.state.hash,
+          authority_fingerprint_sha256: kernelAuthoritySnapshot(authority).fingerprint_sha256,
+          journal_seq: seq,
+        } },
+        previous_hash: this.state.hash,
+      };
+      assertKernelEventMatchesAuthority(event, authority);
       return this.append(event);
     });
     this.#operationQueue = result.then(() => undefined, () => undefined);
@@ -343,6 +445,40 @@ function assertNonEmpty(value: unknown, field: string): asserts value is string 
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new Error(`${field} must be non-empty`);
   }
+}
+
+function assertExactDataObject(
+  value: unknown,
+  keys: readonly string[],
+  field: string,
+): asserts value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+      || Object.getPrototypeOf(value) !== Object.prototype || Object.getOwnPropertySymbols(value).length > 0
+      || Object.getOwnPropertyNames(value).length !== Object.keys(value).length
+      || Object.keys(value).length !== keys.length || keys.some((key) => !Object.hasOwn(value, key))) {
+    throw new Error(`${field} must be an exact plain object`);
+  }
+  for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+    if (!descriptor.enumerable || !('value' in descriptor) || descriptor.value === undefined) {
+      throw new Error(`${field}.${key} must be an enumerable data property`);
+    }
+  }
+}
+
+function assertExactStringArray(value: unknown, field: string): asserts value is readonly string[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
+      || Object.getOwnPropertySymbols(value).length > 0 || Object.keys(value).length !== value.length) {
+    throw new Error(`${field} must be an exact dense array`);
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  value.forEach((item, index) => {
+    const descriptor = descriptors[String(index)];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)) {
+      throw new Error(`${field}[${index}] must be an enumerable data property`);
+    }
+    assertNonEmpty(item, `${field}[${index}]`);
+  });
+  if (new Set(value).size !== value.length) throw new Error(`${field} must be unique`);
 }
 
 function ownRecordValue<T>(

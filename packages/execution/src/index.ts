@@ -2,6 +2,7 @@ export * from './blob_store.js';
 export * from './completion.js';
 export * from './evidence_authority.js';
 export * from './journal.js';
+export * from './kernel_authority.js';
 export * from './jsonl_journal.js';
 export * from './model.js';
 export * from './observation.js';

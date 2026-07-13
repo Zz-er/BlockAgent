@@ -1,7 +1,10 @@
 import {
-  evidenceAuthoritySnapshot,
-  runEvidenceAuthorityExclusive,
+  evidenceVerifierHandleSnapshot,
+  resolveVerifierSource,
+  runEvidenceVerifierExclusive,
   type EvidenceAttestationAuthority,
+  type EvidenceVerifierHandle,
+  type ResolvedEvidenceSourceV1,
 } from './evidence_authority.js';
 import {
   immutableClone,
@@ -16,26 +19,13 @@ import {
 } from './model.js';
 import type { AuthoritativeEvidenceEventDraftV1 } from './journal.js';
 
-interface ProgressCandidateCommonV1 {
+export interface ProgressEvidenceCandidateV1 {
   readonly version: 1;
   readonly progress_id: string;
   readonly objective_id: string;
   readonly run_id: string;
-  readonly verifier_id: string;
-  readonly fingerprint_domain: string;
-  readonly fingerprint_version: number;
-  readonly fingerprint_sha256: string;
   readonly source: EvidenceSourceProvenanceV1;
 }
-
-export type ProgressEvidenceCandidateV1 = ProgressCandidateCommonV1 & (
-  | { readonly kind: 'objective_transition'; readonly from_state: string; readonly to_state: string }
-  | { readonly kind: 'step_transition'; readonly step_id: string; readonly from_state: string; readonly to_state: string }
-  | { readonly kind: 'external_version'; readonly external_domain: string; readonly external_subject: string; readonly source_revision: number }
-  | { readonly kind: 'artifact_ref'; readonly artifact_ref: string; readonly artifact_revision: number }
-  | { readonly kind: 'verification_receipt'; readonly receipt_id: string }
-  | { readonly kind: 'required_delivery_receipt'; readonly receipt_id: string }
-);
 
 export interface FinishTurnProgressV1 {
   readonly version: 1;
@@ -59,7 +49,7 @@ export interface EvidenceJournalPort {
 
 export interface ProgressTrackerOptions {
   readonly journal: EvidenceJournalPort;
-  readonly authority: EvidenceAttestationAuthority;
+  readonly verifier: EvidenceVerifierHandle;
   readonly create_event_id: () => string;
 }
 
@@ -71,14 +61,16 @@ const KINDS: readonly ProgressEvidenceKindV1[] = [
 export class ProgressTracker {
   readonly #journal: EvidenceJournalPort;
   readonly #authority: EvidenceAttestationAuthority;
+  readonly #verifier: EvidenceVerifierHandle;
   readonly #createEventId: () => string;
 
   constructor(options: ProgressTrackerOptions) {
-    assertExactRecord(options, ['journal', 'authority', 'create_event_id'], 'progress tracker options');
+    assertExactRecord(options, ['journal', 'verifier', 'create_event_id'], 'progress tracker options');
     if (typeof options.create_event_id !== 'function') throw new Error('create_event_id must be a function');
-    evidenceAuthoritySnapshot(options.authority);
+    const verifier = evidenceVerifierHandleSnapshot(options.verifier);
     this.#journal = options.journal;
-    this.#authority = options.authority;
+    this.#authority = verifier.authority;
+    this.#verifier = options.verifier;
     this.#createEventId = options.create_event_id;
   }
 
@@ -89,7 +81,7 @@ export class ProgressTracker {
     } catch (error) {
       return Promise.reject(error);
     }
-    return runEvidenceAuthorityExclusive(this.#authority, async () => {
+    return runEvidenceVerifierExclusive(this.#verifier, async () => {
       const existing = this.#journal.state.progress_evidence_by_id[candidate.progress_id];
       if (existing !== undefined) {
         if (sameCandidate(existing, candidate)) return existing;
@@ -97,10 +89,15 @@ export class ProgressTracker {
       }
       const eventId = this.#createEventId();
       assertNonEmpty(eventId, 'event_id');
-      const evidence = immutableClone<Omit<ProgressEvidenceV1, 'journal_seq'>>({
-        ...candidate,
-        authority_fingerprint_sha256: evidenceAuthoritySnapshot(this.#authority).fingerprint_sha256,
-      } as Omit<ProgressEvidenceV1, 'journal_seq'>);
+      const resolved = resolveVerifierSource(this.#verifier, this.#journal.state, candidate.source);
+      if (resolved.objective_id !== candidate.objective_id || resolved.run_id !== candidate.run_id) {
+        throw new Error('resolved progress source does not match candidate Objective/Run');
+      }
+      const evidence = deriveProgressEvidence(
+        candidate,
+        resolved,
+        evidenceVerifierHandleSnapshot(this.#verifier),
+      );
       const event = await this.#journal.commitAuthoritativeEvidenceEvent(this.#authority, {
         event_id: eventId,
         aggregate_id: candidate.objective_id,
@@ -118,7 +115,7 @@ export class ProgressTracker {
     } catch (error) {
       return Promise.reject(error);
     }
-    return runEvidenceAuthorityExclusive(this.#authority, async () => {
+    return runEvidenceVerifierExclusive(this.#verifier, async () => {
       const existing = this.#journal.state.turn_progress_by_turn_id[input.turn_id];
       if (existing !== undefined) {
         if (existing.objective_id === input.objective_id
@@ -129,6 +126,11 @@ export class ProgressTracker {
       const run = this.#journal.state.runs[input.run_id];
       if (run === undefined || run.objective_id !== input.objective_id) {
         throw new Error('finish_turn references invalid Objective/Run');
+      }
+      const finishedTurn = this.#journal.state.finished_turns_by_turn_id[input.turn_id];
+      if (finishedTurn === undefined || finishedTurn.objective_id !== input.objective_id
+          || finishedTurn.run_id !== input.run_id) {
+        throw new Error('finish_turn requires matching durable turn.finished outcome');
       }
       const evidence = input.evidence_ids.map((id) => {
         const item = this.#journal.state.progress_evidence_by_id[id];
@@ -151,9 +153,9 @@ export class ProgressTracker {
         novel_evidence_keys: novel,
         novel_evidence_count: novel.length,
         no_progress_streak: streak,
-        stop_reason: streak === 2 && prior < 2 ? 'no_progress' : null,
+        stop_reason: streak >= 2 ? 'no_progress' : null,
         authority_fingerprint_sha256:
-          evidenceAuthoritySnapshot(this.#authority).fingerprint_sha256,
+          evidenceVerifierHandleSnapshot(this.#verifier).authority_fingerprint_sha256,
       });
       const eventId = this.#createEventId();
       assertNonEmpty(eventId, 'event_id');
@@ -170,32 +172,10 @@ export class ProgressTracker {
 
 function normalizeCandidate(value: unknown): ProgressEvidenceCandidateV1 {
   assertPlainJson(value, 'progress candidate');
-  assertRecord(value, 'progress candidate');
-  const common = [
-    'version', 'progress_id', 'objective_id', 'run_id', 'verifier_id', 'kind',
-    'fingerprint_domain', 'fingerprint_version', 'fingerprint_sha256', 'source',
-  ];
-  const variants: Record<ProgressEvidenceKindV1, readonly string[]> = {
-    objective_transition: ['from_state', 'to_state'],
-    step_transition: ['step_id', 'from_state', 'to_state'],
-    external_version: ['external_domain', 'external_subject', 'source_revision'],
-    artifact_ref: ['artifact_ref', 'artifact_revision'],
-    verification_receipt: ['receipt_id'],
-    required_delivery_receipt: ['receipt_id'],
-  };
-  if (!KINDS.includes(value.kind as ProgressEvidenceKindV1)) throw new Error('progress kind is unsupported');
-  assertExactRecord(value, [...common, ...variants[value.kind as ProgressEvidenceKindV1]], 'progress candidate');
+  assertExactRecord(value, ['version', 'progress_id', 'objective_id', 'run_id', 'source'], 'progress candidate');
   if (value.version !== 1) throw new Error('progress candidate.version must be 1');
-  for (const key of common.filter((key) => !['version', 'fingerprint_version', 'source'].includes(key))) {
-    assertNonEmpty(value[key], `progress candidate.${key}`);
-  }
-  assertPositiveInteger(value.fingerprint_version, 'fingerprint_version');
-  assertSha(value.fingerprint_sha256, 'fingerprint_sha256');
+  for (const key of ['progress_id', 'objective_id', 'run_id']) assertNonEmpty(value[key], `progress candidate.${key}`);
   normalizeSource(value.source);
-  for (const key of variants[value.kind as ProgressEvidenceKindV1]) {
-    if (key === 'source_revision' || key === 'artifact_revision') assertNonnegativeInteger(value[key], key);
-    else assertNonEmpty(value[key], key);
-  }
   return immutableClone(value as unknown as ProgressEvidenceCandidateV1);
 }
 
@@ -204,7 +184,7 @@ function normalizeFinishTurn(value: unknown): FinishTurnProgressV1 {
   assertExactRecord(value, ['version', 'objective_id', 'run_id', 'turn_id', 'evidence_ids'], 'finish_turn');
   if (value.version !== 1) throw new Error('finish_turn.version must be 1');
   for (const key of ['objective_id', 'run_id', 'turn_id']) assertNonEmpty(value[key], `finish_turn.${key}`);
-  if (!Array.isArray(value.evidence_ids)) throw new Error('finish_turn.evidence_ids must be an array');
+  assertExactArray(value.evidence_ids, 'finish_turn.evidence_ids');
   value.evidence_ids.forEach((id, index) => assertNonEmpty(id, `evidence_ids[${index}]`));
   if (new Set(value.evidence_ids).size !== value.evidence_ids.length) {
     throw new Error('finish_turn.evidence_ids must be unique');
@@ -213,16 +193,67 @@ function normalizeFinishTurn(value: unknown): FinishTurnProgressV1 {
 }
 
 function normalizeSource(value: unknown): EvidenceSourceProvenanceV1 {
-  assertExactRecord(value, ['event_id', 'journal_seq', 'receipt_id'], 'source');
+  assertExactRecord(value, ['event_id', 'journal_seq', 'event_family', 'receipt_id'], 'source');
   assertNonEmpty(value.event_id, 'source.event_id');
   assertNonnegativeInteger(value.journal_seq, 'source.journal_seq');
+  assertNonEmpty(value.event_family, 'source.event_family');
   assertNonEmpty(value.receipt_id, 'source.receipt_id');
   return immutableClone(value as unknown as EvidenceSourceProvenanceV1);
 }
 
 function sameCandidate(evidence: ProgressEvidenceV1, candidate: ProgressEvidenceCandidateV1): boolean {
-  const { authority_fingerprint_sha256: _authority, journal_seq: _seq, ...stored } = evidence;
-  return JSON.stringify(stored) === JSON.stringify(candidate);
+  return evidence.progress_id === candidate.progress_id
+    && evidence.objective_id === candidate.objective_id
+    && evidence.run_id === candidate.run_id
+    && JSON.stringify(evidence.source) === JSON.stringify(candidate.source);
+}
+
+function deriveProgressEvidence(
+  candidate: ProgressEvidenceCandidateV1,
+  resolved: ResolvedEvidenceSourceV1,
+  verifier: ReturnType<typeof evidenceVerifierHandleSnapshot>,
+): Omit<ProgressEvidenceV1, 'journal_seq'> {
+  if (!KINDS.includes(resolved.kind as ProgressEvidenceKindV1) || resolved.progress_semantics === null) {
+    throw new Error('resolver did not produce progress evidence semantics');
+  }
+  const kind = resolved.kind as ProgressEvidenceKindV1;
+  const common = {
+    version: 1 as const, progress_id: candidate.progress_id,
+    objective_id: candidate.objective_id, run_id: candidate.run_id,
+    verifier_id: verifier.verifier_id, kind,
+    fingerprint_domain: resolved.resolver_id,
+    fingerprint_version: resolved.resolver_version,
+    fingerprint_sha256: resolved.fingerprint_sha256,
+    proof_key: resolved.proof_key,
+    source: candidate.source,
+    authority_fingerprint_sha256: verifier.authority_fingerprint_sha256,
+  };
+  const semantics = resolved.progress_semantics;
+  switch (kind) {
+    case 'objective_transition':
+      assertExactRecord(semantics, ['from_state', 'to_state', 'transition_revision'], 'objective transition semantics');
+      assertNonEmpty(semantics.from_state, 'from_state'); assertNonEmpty(semantics.to_state, 'to_state');
+      assertNonnegativeInteger(semantics.transition_revision, 'transition_revision');
+      return immutableClone({ ...common, from_state: semantics.from_state, to_state: semantics.to_state, transition_revision: semantics.transition_revision });
+    case 'step_transition':
+      assertExactRecord(semantics, ['step_id', 'from_state', 'to_state', 'step_revision'], 'step transition semantics');
+      for (const key of ['step_id', 'from_state', 'to_state']) assertNonEmpty(semantics[key], key);
+      assertNonnegativeInteger(semantics.step_revision, 'step_revision');
+      return immutableClone({ ...common, step_id: semantics.step_id, from_state: semantics.from_state, to_state: semantics.to_state, step_revision: semantics.step_revision });
+    case 'external_version':
+      assertExactRecord(semantics, ['external_domain', 'external_subject', 'source_revision'], 'external version semantics');
+      assertNonEmpty(semantics.external_domain, 'external_domain'); assertNonEmpty(semantics.external_subject, 'external_subject');
+      assertNonnegativeInteger(semantics.source_revision, 'source_revision');
+      return immutableClone({ ...common, external_domain: semantics.external_domain, external_subject: semantics.external_subject, source_revision: semantics.source_revision });
+    case 'artifact_ref':
+      assertExactRecord(semantics, ['artifact_ref', 'content_sha256'], 'artifact semantics');
+      assertNonEmpty(semantics.artifact_ref, 'artifact_ref'); assertSha(semantics.content_sha256, 'content_sha256');
+      return immutableClone({ ...common, artifact_ref: semantics.artifact_ref, content_sha256: semantics.content_sha256 });
+    case 'verification_receipt':
+    case 'required_delivery_receipt':
+      assertExactRecord(semantics, [], 'receipt progress semantics');
+      return immutableClone({ ...common, receipt_id: resolved.receipt_id });
+  }
 }
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
@@ -254,6 +285,7 @@ function assertPlainJson(value: unknown, field: string, seen = new Set<object>()
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
   if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return;
   if (Array.isArray(value)) {
+    assertExactArray(value, field);
     if (seen.has(value)) throw new Error(`${field} contains a cycle`);
     seen.add(value);
     if (Object.keys(value).length !== value.length || Object.getOwnPropertySymbols(value).length > 0) {
@@ -270,6 +302,22 @@ function assertPlainJson(value: unknown, field: string, seen = new Set<object>()
   if (Object.hasOwn(value, '__proto__')) throw new Error(`${field} contains __proto__`);
   for (const [key, nested] of Object.entries(value)) assertPlainJson(nested, `${field}.${key}`, seen);
   seen.delete(value);
+}
+
+function assertExactArray(value: unknown, field: string): asserts value is any[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype
+      || Object.getOwnPropertySymbols(value).length > 0 || Object.keys(value).length !== value.length) {
+    throw new Error(`${field} must be an exact dense array`);
+  }
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = descriptors[String(index)];
+    if (descriptor === undefined || !descriptor.enumerable || !('value' in descriptor)
+        || descriptor.value === undefined) throw new Error(`${field}[${index}] must be an enumerable data property`);
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (key !== 'length' && !/^(0|[1-9]\d*)$/.test(key)) throw new Error(`${field} has unknown array key ${key}`);
+  }
 }
 
 function assertNonEmpty(value: unknown, field: string): asserts value is string {
