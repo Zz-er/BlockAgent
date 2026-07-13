@@ -67,7 +67,7 @@ Kernel 不把文本解析成动作，不伪造 agent command，不允许模型�
 
 - Organization Node：业务任务、负责人、截止时间、依赖和业务状态的权威。
 - Execution Kernel：Objective、Run、Step、预算、恢复和执行终态的权威。
-- 映射键：`authority + organization_id + object_type + object_id + source_version`。
+- Objective canonical key：`authority + organization_id + object_type + object_id`；`source_version` 只用于陈旧输入拒绝与 evidence 绑定，不能制造第二个 Objective。
 - 旧 Task Service/task_proxy：迁移期只读兼容，不能继续作为新任务写权威。
 
 ## 4. Kernel 封闭边界
@@ -75,9 +75,11 @@ Kernel 不把文本解析成动作，不伪造 agent command，不允许模型�
 ### 必须进入 Kernel
 
 - Trigger 去重、Run/Objective ID、状态转换和恢复游标。
+- 接收领域适配器提交的版本化 Objective Admission；Kernel 不解析领域 Trigger，admission 与 Objective 创建是一个原子 Journal 事件。
 - 多维预算、deadline、stop reason 和失败 finalization。
 - call ID、attempt、idempotency、lease/fencing 和 uncertain reconciliation。
 - command -> Observation Receipt -> next turn 提交屏障。
+- Provider 完整输出先持久化，Kernel 再逐条授权 managed command；外部命令必须支持稳定幂等键和结果协调。
 - Completion Contract 的机械门禁。
 - checkpoint、stale-run 回收和 Journal。
 - 领域无关的 progress evidence 判重。
@@ -121,3 +123,9 @@ Kernel 不把文本解析成动作，不伪造 agent command，不允许模型�
 ## 7. 最终判断
 
 **架构已收敛，初稿实现范围已按本裁决缩小。** 下一步应先写版本化 Kernel、Journal 和 Command Invocation 契约及逐阶段开发计划，再开始代码实现；不得从完整 Web Debugger、多 Agent 或智能 Context Compiler 开始。
+
+## 8. 实施前架构评审
+
+2026-07-13 对 `08-execution-kernel-architecture.md` 与 `09-implementation-plan.md` 进行了三轮互相独立的架构、可靠性和测试可执行性评审。首轮发现副作用边界、协调、admission、delivery 和 evidence 绑定等阻断问题；修订后又收紧 managed command、取消竞态、幂等保留和 Journal fail-stop 语义。
+
+最终三方均返回：无未解决 Critical/Important，`APPROVE`。实施必须继续遵守逐任务 TDD、独立代码评审和最终 crash matrix 门禁。
