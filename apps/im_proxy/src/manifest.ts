@@ -947,6 +947,7 @@ function kernelReplyPolicyCommand(): CommandManifest<ImProxyState> {
   return {
     name: 'reply_current_trigger',
     description: 'Authorize the Execution Kernel composition-bound current-trigger reply.',
+    readonly: true,
     capabilities: [CAP_REPLY_CURRENT_TRIGGER],
     allowed_invokers: ['kernel'],
     invoke: async () => ({

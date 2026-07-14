@@ -99,19 +99,33 @@ export interface DeliveryReceiptV1 {
   readonly seq: number;
 }
 
+export type DeliveryFailureCodeV1 =
+  | 'authentication_failed' | 'permission_denied' | 'invalid_request' | 'remote_rejected'
+  | 'binding_mismatch' | 'digest_mismatch' | 'key_mismatch' | 'idempotency_conflict'
+  | 'not_found' | 'network' | 'deadline_exceeded';
+
+export interface DeliveryEchoV1 {
+  readonly binding_ref: string;
+  readonly request_sha256: string;
+  readonly idempotency_key: string;
+}
+
 export type DeliveryInvocationOutcomeV1 =
-  | { readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 }
-  | { readonly kind: 'failed'; readonly error: string }
-  | { readonly kind: 'uncertain'; readonly reason: string };
+  | ({ readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 } & DeliveryEchoV1)
+  | ({ readonly kind: 'pending' } & DeliveryEchoV1)
+  | { readonly kind: 'failed'; readonly code: DeliveryFailureCodeV1 }
+  | { readonly kind: 'uncertain'; readonly code: DeliveryFailureCodeV1 };
 
 export type DeliveryReconciliationOutcomeV1 =
-  | { readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 }
+  | ({ readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 } & DeliveryEchoV1)
   | { readonly kind: 'pending' }
-  | { readonly kind: 'unknown'; readonly reason: string }
-  | { readonly kind: 'conflict'; readonly reason: string };
+  | { readonly kind: 'unknown'; readonly code: DeliveryFailureCodeV1 }
+  | { readonly kind: 'conflict'; readonly code: DeliveryFailureCodeV1 };
 
 /** Opaque, composition-bound delivery. Callers cannot supply or redirect its target. */
 export interface BoundDeliveryHandle {
+  readonly binding_ref: string;
+  request_digest(text: string): string;
   deliver(text: string, envelope: InvocationEnvelopeV1): Promise<DeliveryInvocationOutcomeV1>;
   reconcile(envelope: InvocationEnvelopeV1): Promise<DeliveryReconciliationOutcomeV1>;
 }

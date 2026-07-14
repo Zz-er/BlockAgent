@@ -454,6 +454,7 @@ export type RuntimeStopReason =
   | 'no_progress'
   | 'approval_required'
   | 'command_uncertain'
+  | 'awaiting_delivery'
   | 'delivery_failed'
   | 'permission_denied'
   | 'authorization_revoked'

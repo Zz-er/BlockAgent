@@ -13,7 +13,7 @@ import type {
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 6 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 7 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -392,8 +392,10 @@ export interface KernelDeliveryRecordV1 {
   readonly binding_ref: string;
   readonly request_sha256: string;
   readonly envelope: InvocationEnvelopeV1;
-  readonly state: 'prepared' | 'dispatched' | 'uncertain' | 'receipt_committed';
+  readonly state: 'prepared' | 'authorized' | 'dispatched' | 'uncertain' | 'receipt_committed';
   readonly authorization_epoch: number;
+  readonly declaration?: ManagedCommandDeclaration;
+  readonly grant_proof?: KernelCallRecordV1['grant_proof'];
   readonly receipt?: DeliveryReceiptV1;
   readonly reason?: string;
   readonly authority_fingerprint_sha256: string;
@@ -417,7 +419,7 @@ export interface KernelApprovalEvent {
 }
 export interface KernelControlEvent { readonly type: 'kernel.control_committed'; readonly control: KernelControlRecordV1 }
 export interface KernelDeliveryEvent {
-  readonly type: 'delivery.prepared' | 'delivery.dispatched' | 'delivery.reconcile_started'
+  readonly type: 'delivery.prepared' | 'delivery.authorized' | 'delivery.dispatched' | 'delivery.reconcile_started'
     | 'delivery.uncertain' | 'delivery.receipt_committed';
   readonly delivery: KernelDeliveryRecordV1;
 }
@@ -1708,7 +1710,7 @@ function reduceKernelDelivery(state: ExecutionState, event: ExecutionEventEnvelo
     'version', 'objective_id', 'run_id', 'turn_id', 'delivery_id', 'binding_ref',
     'request_sha256', 'envelope', 'state', 'authorization_epoch',
     'authority_fingerprint_sha256', 'journal_seq',
-  ], ['receipt', 'reason'], 'Kernel delivery');
+  ], ['declaration', 'grant_proof', 'receipt', 'reason'], 'Kernel delivery');
   if (value.version !== 1) throw new Error('Kernel delivery.version must be 1');
   for (const field of ['objective_id', 'run_id', 'turn_id', 'delivery_id', 'binding_ref'] as const) {
     assertNonEmpty(value[field], `Kernel delivery.${field}`);
@@ -1730,9 +1732,14 @@ function reduceKernelDelivery(state: ExecutionState, event: ExecutionEventEnvelo
       || run.delivery_binding_ref !== value.binding_ref || TERMINAL_RUN_STATES.includes(run.state)) {
     throw new Error('Kernel delivery binding is not active');
   }
-  if (value.authorization_epoch !== run.authorization_epoch) throw new Error('Kernel delivery authorization epoch is stale');
   const prior = ownRecordValue(state.kernel_deliveries_by_run_id, value.run_id);
+  if (value.authorization_epoch !== run.authorization_epoch
+      && !(prior !== undefined && ['dispatched', 'uncertain'].includes(prior.state)
+        && value.authorization_epoch === prior.authorization_epoch)) {
+    throw new Error('Kernel delivery authorization epoch is stale');
+  }
   const expectedState = payload.type === 'delivery.prepared' ? 'prepared'
+    : payload.type === 'delivery.authorized' ? 'authorized'
     : payload.type === 'delivery.uncertain' ? 'uncertain'
       : payload.type === 'delivery.receipt_committed' ? 'receipt_committed' : 'dispatched';
   if (value.state !== expectedState) throw new Error('Kernel delivery event/state mismatch');
@@ -1745,7 +1752,8 @@ function reduceKernelDelivery(state: ExecutionState, event: ExecutionEventEnvelo
       request_sha256: record.request_sha256, envelope: record.envelope,
     });
     if (!sameValue(identity(prior), identity(value))) throw new Error('Kernel delivery immutable binding changed');
-    if (payload.type === 'delivery.dispatched' && prior.state !== 'prepared') throw new Error('delivery dispatch requires prepared');
+    if (payload.type === 'delivery.authorized' && prior.state !== 'prepared') throw new Error('delivery authorization requires prepared');
+    if (payload.type === 'delivery.dispatched' && prior.state !== 'authorized') throw new Error('delivery dispatch requires authorization');
     if (payload.type === 'delivery.reconcile_started' && !['dispatched', 'uncertain'].includes(prior.state)) {
       throw new Error('delivery reconciliation requires dispatched or uncertain');
     }
@@ -1757,6 +1765,19 @@ function reduceKernelDelivery(state: ExecutionState, event: ExecutionEventEnvelo
     assertNonEmpty(value.receipt.message_id, 'delivery receipt.message_id');
     assertRevision(value.receipt.seq, 'delivery receipt.seq');
   } else if (value.receipt !== undefined) throw new Error('non-terminal delivery cannot contain receipt');
+  if (['authorized', 'dispatched', 'uncertain', 'receipt_committed'].includes(value.state)) {
+    assertStrictKeys(value.declaration, ['effect', 'idempotency', 'reconciliation'], ['sensitive_paths'], 'delivery declaration');
+    if (value.declaration.effect !== 'read' || value.declaration.idempotency !== 'intrinsic'
+        || value.declaration.reconciliation !== 'none' || value.declaration.sensitive_paths !== undefined) {
+      throw new Error('delivery declaration does not match the locked policy carrier');
+    }
+    assertStrictKeys(value.grant_proof, ['call_id', 'policy_epoch', 'deadline_at', 'token_sha256'], [], 'delivery grant proof');
+    if (value.grant_proof.call_id !== value.delivery_id) throw new Error('delivery grant proof call mismatch');
+    assertNonEmpty(value.grant_proof.policy_epoch, 'delivery grant policy epoch');
+    canonicalIsoMillis(value.grant_proof.deadline_at, 'delivery grant deadline');
+    if (value.grant_proof.deadline_at !== value.envelope.deadline_at) throw new Error('delivery grant deadline mismatch');
+    assertSha256(value.grant_proof.token_sha256, 'delivery grant token hash');
+  }
   if (value.state === 'uncertain') assertNonEmpty(value.reason, 'delivery uncertain reason');
   const runState: RunState = value.state === 'uncertain' ? 'uncertain' : 'awaiting_delivery';
   return {
@@ -2607,6 +2628,7 @@ export function reduceExecutionEvent(
       nextState = reduceKernelControl(state, event);
       break;
     case 'delivery.prepared':
+    case 'delivery.authorized':
     case 'delivery.dispatched':
     case 'delivery.reconcile_started':
     case 'delivery.uncertain':

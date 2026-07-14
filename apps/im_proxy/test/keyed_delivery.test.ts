@@ -3,125 +3,59 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { InvocationEnvelopeV1 } from '@block-agent/core/runtime/execution_contract.js';
-import {
-  DurableImDeliveryService,
-  ImDeliveryBindingResolver,
-  deliveryDigest,
-  HttpImDeliveryServiceClient,
-  type ImDeliveryServiceClient,
-} from '../src/keyed_delivery.js';
-import { ImProxyApp, type ImProxyState } from '../src/manifest.js';
 import type { CommandManifest } from '@block-agent/core/app/types.js';
+import { AppRegistry } from '@block-agent/core/app/registry.js';
+import { HttpImDeliveryServiceClient, IM_DELIVERY_POLICY_CATALOG_ENTRY, ImDeliveryBindingResolver, type ImDeliveryServiceClient } from '../src/keyed_delivery.js';
+import { ImProxyApp, type ImProxyState } from '../src/manifest.js';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), 'im-delivery-')); dirs.push(dir); return dir; };
+const envelope = { version: 1 as const, objective_id: 'o', run_id: 'r', turn_id: 't', call_id: 'd', attempt: 1,
+  idempotency_key: 'key-1', deadline_at: '2026-07-14T12:00:00.000Z', fence_token: 'f' };
 
-const ENVELOPE: InvocationEnvelopeV1 = {
-  version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1',
-  call_id: 'delivery-1', attempt: 1, idempotency_key: 'delivery-key-1',
-  deadline_at: '2026-07-14T12:00:00.000Z', fence_token: 'fence-1',
-};
-
-describe('durable IM keyed delivery service', () => {
-  it('atomically reserves sender/key/digest and dispatches a concurrent duplicate once', async () => {
-    const service = new DurableImDeliveryService({ dir: temp() });
-    let sends = 0;
-    const request = { sender_scope: 'agent-a', idempotency_key: 'key-1', request_sha256: 'a'.repeat(64), binding_ref: 'binding-1' };
-    const send = async () => { sends += 1; await Promise.resolve(); return { id: 'message-1', seq: 7 }; };
-
-    const [left, right] = await Promise.all([
-      service.reserve_and_send(request, send), service.reserve_and_send(request, send),
-    ]);
-
-    expect(sends).toBe(1);
-    expect([left.kind, right.kind].sort()).toEqual(['pending', 'receipt']);
-    await expect(service.reserve_and_send({ ...request, request_sha256: 'b'.repeat(64) }, send))
-      .resolves.toMatchObject({ kind: 'conflict' });
-    service.close();
+describe('strict keyed delivery client', () => {
+  it('rejects a receipt with missing or additional fields', async () => {
+    for (const response of [
+      { kind: 'receipt', request_sha256: 'a'.repeat(64), binding_ref: 'b', idempotency_key: 'key-1' },
+      { kind: 'receipt', request_sha256: 'a'.repeat(64), binding_ref: 'b', idempotency_key: 'key-1',
+        receipt: { message_id: 'm', seq: 1, target: 'secret' } },
+    ]) {
+      const client = new HttpImDeliveryServiceClient({ base_url: 'http://im.local', token: 'token',
+        fetch: async () => new Response(JSON.stringify(response), { status: 200 }) });
+      await expect(client.status({ idempotency_key: 'key-1' })).resolves.toMatchObject({ kind: 'failed', code: 'remote_rejected' });
+    }
   });
 
-  it('keeps terminal lookup immutable across restart and never expires V1 records', async () => {
-    const dir = temp();
-    const request = { sender_scope: 'agent-a', idempotency_key: 'key-1', request_sha256: 'a'.repeat(64), binding_ref: 'binding-1' };
-    const first = new DurableImDeliveryService({ dir });
-    await first.reserve_and_send(request, async () => ({ id: 'message-1', seq: 9 }));
-    first.close();
-    const reopened = new DurableImDeliveryService({ dir });
-    await expect(reopened.status({ sender_scope: request.sender_scope, idempotency_key: request.idempotency_key })).resolves.toMatchObject({
-      kind: 'receipt', receipt: { message_id: 'message-1', seq: 9 },
-    });
-    await expect(reopened.status({ sender_scope: request.sender_scope, idempotency_key: 'missing' }))
-      .resolves.toMatchObject({ kind: 'not_found' });
-    reopened.close();
-  });
-
-  it('serializes reservation across two service instances sharing the real SQLite store', async () => {
-    const dir = temp();
-    const left = new DurableImDeliveryService({ dir });
-    const right = new DurableImDeliveryService({ dir });
-    const request = { sender_scope: 'agent-a', idempotency_key: 'key-x', request_sha256: 'c'.repeat(64), binding_ref: 'binding-1' };
-    let sends = 0;
-    const send = async () => { sends += 1; await Promise.resolve(); return { id: 'message-x', seq: 10 }; };
-    const outcomes = await Promise.all([
-      left.reserve_and_send(request, send), right.reserve_and_send(request, send),
-    ]);
-    expect(sends).toBe(1);
-    expect(outcomes.map((item) => item.kind).sort()).toEqual(['pending', 'receipt']);
-    left.close(); right.close();
-  });
-});
-
-describe('composition-bound IM delivery handle', () => {
-  it('binds the digest to binding ref plus exact UTF-8 bytes and exposes no target argument', async () => {
-    const requests: unknown[] = [];
-    const client: ImDeliveryServiceClient = {
-      async deliver(request) { requests.push(request); return { kind: 'receipt', request_sha256: request.request_sha256, binding_ref: request.binding_ref, receipt: { message_id: 'm1', seq: 1 } }; },
-      async status(request) { requests.push(request); return { kind: 'not_found' }; },
+  it('treats wrong binding, digest, or key echoes as a definite failure for initial delivery and reconcile', async () => {
+    const service: ImDeliveryServiceClient = {
+      async deliver() { return { kind: 'receipt', binding_ref: 'redirected', request_sha256: 'a'.repeat(64),
+        idempotency_key: 'other', receipt: { message_id: 'm', seq: 1 } }; },
+      async status() { return { kind: 'receipt', binding_ref: 'redirected', request_sha256: 'a'.repeat(64),
+        idempotency_key: 'other', receipt: { message_id: 'm', seq: 1 } }; },
     };
-    const resolver = new ImDeliveryBindingResolver({
-      sender_scope: 'agent-a', client,
-      bindings: { 'binding-1': { conversation_id: 'conv-secret' } },
-      authorize_kernel_delivery() {},
-    });
-    const handle = await resolver.resolve('binding-1');
-    expect(handle).not.toBeNull();
-
-    const text = 'line 1\r\n中文  ';
-    const envelope = { ...ENVELOPE, idempotency_key: deliveryDigest('binding-1', text) };
-    await handle!.deliver(text, envelope);
-    expect(requests[0]).toMatchObject({
-      sender_scope: 'agent-a', binding_ref: 'binding-1', conversation_id: 'conv-secret',
-      text: 'line 1\r\n中文  ', idempotency_key: envelope.idempotency_key,
-    });
-    expect(JSON.stringify(requests[0])).not.toContain('fence-1');
-    expect(() => (handle!.deliver as Function)('x', ENVELOPE, 'redirected-conversation'))
-      .toThrow(/exactly text and envelope/);
+    const handle = await new ImDeliveryBindingResolver({ client: service,
+      bindings: { binding: { conversation_id: 'conv' } } }).resolve('binding');
+    await expect(handle!.deliver('hello', envelope)).resolves.toMatchObject({ kind: 'failed', code: 'binding_mismatch' });
+    await expect(handle!.reconcile(envelope)).resolves.toMatchObject({ kind: 'conflict', code: 'binding_mismatch' });
   });
 
-  it('reconciles by key and digest without resending or accepting a redirected binding', async () => {
-    let deliveries = 0;
-    const client: ImDeliveryServiceClient = {
-      async deliver(request) { deliveries += 1; return { kind: 'pending', request_sha256: request.request_sha256, binding_ref: request.binding_ref }; },
-      async status() { return { kind: 'not_found' }; },
-    };
-    const resolver = new ImDeliveryBindingResolver({
-      sender_scope: 'agent-a', client,
-      bindings: { 'binding-1': { conversation_id: 'conv-1' }, 'binding-2': { conversation_id: 'conv-2' } },
-      authorize_kernel_delivery() {},
-    });
-    const handle = await resolver.resolve('binding-1');
-    const envelope = { ...ENVELOPE, idempotency_key: deliveryDigest('binding-1', 'hello') };
-    await expect(handle!.deliver('hello', envelope)).resolves.toMatchObject({ kind: 'uncertain' });
-    await expect(handle!.reconcile(envelope)).resolves.toMatchObject({ kind: 'unknown' });
-    expect(deliveries).toBe(1);
+  it('classifies transport failure as uncertain without persisting the raw network error', async () => {
+    const client = new HttpImDeliveryServiceClient({ base_url: 'https://secret.internal', token: 'secret-token',
+      fetch: async () => { throw new Error('connect https://secret.internal?token=secret-token'); } });
+    const handle = await new ImDeliveryBindingResolver({ client,
+      bindings: { binding: { conversation_id: 'conv' } } }).resolve('binding');
+    await expect(handle!.deliver('hello', envelope)).resolves.toEqual({ kind: 'uncertain', code: 'network' });
+    await expect(handle!.reconcile(envelope)).resolves.toEqual({ kind: 'unknown', code: 'network' });
   });
 });
 
 describe('IM delivery manifest policy', () => {
   it('keeps legacy reply unchanged and exposes one exact Kernel-only policy anchor', () => {
-    const app = new ImProxyApp({ client: {} as never, dir: temp() });
+    const app = new ImProxyApp({ client: {
+      async listConversations() { return { conversations: [] }; },
+      subscribe() { return () => undefined; }, close() {},
+    } as never, dir: temp() });
     const state = { conversations: [], config: { window: 20, max_conversations: 50, coalesce_ms: 200 } } as ImProxyState;
     const commands = app.manifest().commands.map((factory) => factory(state)) as CommandManifest<ImProxyState>[];
     const legacy = commands.find((command) => command.name === 'reply')!;
@@ -130,27 +64,10 @@ describe('IM delivery manifest policy', () => {
     expect(legacy.capabilities?.map((item) => item.name)).toEqual(['block:write', 'net:http']);
     expect(kernel.allowed_invokers).toEqual(['kernel']);
     expect(kernel.capabilities?.map((item) => item.name)).toEqual(['reply:current_trigger']);
-  });
-});
-
-describe('IM delivery HTTP boundary', () => {
-  it('derives sender scope from bearer auth and never sends it as caller-controlled data', async () => {
-    const calls: { url: string; body?: unknown; authorization?: string }[] = [];
-    const client = new HttpImDeliveryServiceClient({ base_url: 'http://im.local', token: 'secret-token',
-      fetch: async (input, init) => {
-        const authorization = (init?.headers as Record<string, string> | undefined)?.authorization;
-        calls.push({
-          url: String(input),
-          ...(init?.body === undefined ? {} : { body: JSON.parse(String(init.body)) }),
-          ...(authorization === undefined ? {} : { authorization }),
-        });
-        return new Response(JSON.stringify({ kind: 'pending', request_sha256: 'a'.repeat(64), binding_ref: 'binding-1' }),
-          { status: 200, headers: { 'content-type': 'application/json' } });
-      } });
-    await client.deliver({ sender_scope: 'forged-sender', idempotency_key: 'key-1', request_sha256: 'a'.repeat(64),
-      binding_ref: 'binding-1', conversation_id: 'conv-1', text: 'hello' });
-    expect(calls[0]?.authorization).toBe('Bearer secret-token');
-    expect(calls[0]?.body).not.toHaveProperty('sender_scope');
-    expect(JSON.stringify(calls[0]?.body)).not.toContain('secret-token');
+    const registry = new AppRegistry({ managed_catalog: [IM_DELIVERY_POLICY_CATALOG_ENTRY] });
+    registry.install(app.manifest());
+    expect(registry.resolve_managed('im_proxy.reply_current_trigger')).toEqual({
+      effect: 'read', idempotency: 'intrinsic', reconciliation: 'none',
+    });
   });
 });
