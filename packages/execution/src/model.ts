@@ -7,7 +7,6 @@ import type {
   InvocationEnvelopeV1,
   ProposedCall,
   ProposedTurn,
-  AuthorizationGrant,
   GenerationContextCommitV1,
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
@@ -83,6 +82,11 @@ export interface RunRecord {
   deadline_at: string;
   stop_reason?: StopReason;
   objective_disposition?: 'terminal' | 'retryable';
+  termination_intent?: {
+    readonly action: 'cancel' | 'revoke' | 'deadline';
+    readonly request_id: string;
+    readonly reason: string;
+  };
   /** V1 run.started begins at cursor 0; recovery may only advance it in later recovery events. */
   recovery_cursor: number;
 }
@@ -341,7 +345,12 @@ export interface KernelCallRecordV1 {
   readonly state: 'prepared' | 'authorized' | 'approval_required' | 'dispatched' | 'uncertain' | 'skipped';
   readonly attempt: number;
   readonly authorization_epoch: number;
-  readonly grant?: AuthorizationGrant;
+  readonly grant_proof?: {
+    readonly call_id: string;
+    readonly policy_epoch: string;
+    readonly deadline_at: string;
+    readonly token_sha256: string;
+  };
   readonly approval_id?: string;
   readonly reason?: string;
   readonly authority_fingerprint_sha256: string;
@@ -356,6 +365,7 @@ export interface KernelApprovalRecordV1 {
   readonly approval_id: string;
   readonly state: 'requested' | 'approved' | 'denied';
   readonly reason?: string;
+  readonly resolution_request_id?: string;
   readonly authority_fingerprint_sha256: string;
   readonly journal_seq: number;
 }
@@ -1185,6 +1195,7 @@ function reduceRunStarted(
       'deadline_at',
       'stop_reason',
       'objective_disposition',
+      'termination_intent',
       'recovery_cursor',
     ],
     'Run record',
@@ -1206,7 +1217,8 @@ function reduceRunStarted(
   if (deadlineAt <= startedAt) throw new Error('run.deadline_at must be after run.started_at');
   if (run.state !== 'running'
       || run.stop_reason !== undefined
-      || run.objective_disposition !== undefined) {
+      || run.objective_disposition !== undefined
+      || run.termination_intent !== undefined) {
     throw new Error('run.started must create a nonterminal running Run');
   }
   const objective = ownRecordValue(state.objectives, run.objective_id);
@@ -1483,13 +1495,20 @@ function reduceKernelCall(state: ExecutionState, event: ExecutionEventEnvelopeV1
     if (outcomeCall === undefined || !sameValue(outcomeCall, call.call)) throw new Error('Kernel call does not match ordered outcome');
   } else {
     if (prior === undefined) throw new Error('Kernel call transition requires prepared state');
-    if (call.state === 'skipped' && !['prepared', 'authorized', 'approval_required'].includes(prior.state)) {
+    if (call.state === 'skipped' && !['prepared', 'authorized', 'approval_required', 'dispatched'].includes(prior.state)) {
       throw new Error('invalid skipped transition');
     }
     if (!sameKernelCallIdentity(prior, call)) throw new Error('Kernel call immutable binding changed');
-    if (call.state === 'authorized' && !['prepared', 'approval_required', 'uncertain'].includes(prior.state)) throw new Error('invalid authorized transition');
-    if (call.state === 'authorized' && prior.state === 'uncertain'
-        && (call.declaration.effect !== 'read' || call.attempt !== prior.attempt + 1)) throw new Error('only readonly recovery may increment attempt');
+    if (call.state === 'authorized'
+        && !['prepared', 'approval_required', 'authorized', 'dispatched', 'uncertain'].includes(prior.state)) {
+      throw new Error('invalid authorized transition');
+    }
+    if (call.state === 'authorized' && ['authorized', 'prepared', 'approval_required'].includes(prior.state)
+        && call.attempt !== prior.attempt) throw new Error('reauthorization must retain attempt');
+    if (call.state === 'authorized' && ['dispatched', 'uncertain'].includes(prior.state)
+        && (call.declaration.effect !== 'read' || call.attempt !== prior.attempt + 1)) {
+      throw new Error('only readonly recovery may increment attempt');
+    }
     if (call.state === 'dispatched' && payload.type === 'command.dispatched' && prior.state !== 'authorized') throw new Error('dispatch requires durable authorization');
     if (payload.type === 'command.recovery_dispatched'
         && (prior.state !== 'authorized' || call.declaration.effect !== 'read')) throw new Error('readonly recovery requires reauthorization');
@@ -1516,7 +1535,7 @@ function validateKernelCall(value: KernelCallRecordV1, seq: number): KernelCallR
     'version', 'objective_id', 'run_id', 'turn_id', 'call_id', 'ordinal', 'call',
     'declaration', 'envelope', 'state', 'attempt', 'authorization_epoch',
     'authority_fingerprint_sha256', 'journal_seq',
-  ], ['grant', 'approval_id', 'reason'], 'Kernel call');
+  ], ['grant_proof', 'approval_id', 'reason'], 'Kernel call');
   if (value.version !== 1) throw new Error('Kernel call.version must be 1');
   for (const field of ['objective_id', 'run_id', 'turn_id', 'call_id'] as const) assertNonEmpty(value[field], `Kernel call.${field}`);
   if (!Number.isSafeInteger(value.ordinal) || value.ordinal < 0) throw new Error('Kernel call ordinal is invalid');
@@ -1533,9 +1552,14 @@ function validateKernelCall(value: KernelCallRecordV1, seq: number): KernelCallR
       || envelope.attempt !== value.attempt) throw new Error('Kernel call envelope binding mismatch');
   assertSha256(value.authority_fingerprint_sha256, 'Kernel call authority fingerprint');
   if (value.journal_seq !== seq) throw new Error('Kernel call journal_seq mismatch');
-  if (value.grant !== undefined) {
-    assertStrictKeys(value.grant, ['call_id', 'policy_epoch', 'deadline_at', 'token'], [], 'authorization grant');
-    if (value.grant.call_id !== value.call_id) throw new Error('authorization grant call mismatch');
+  if (value.grant_proof !== undefined) {
+    assertStrictKeys(value.grant_proof, [
+      'call_id', 'policy_epoch', 'deadline_at', 'token_sha256',
+    ], [], 'authorization grant proof');
+    if (value.grant_proof.call_id !== value.call_id) throw new Error('authorization grant proof call mismatch');
+    assertNonEmpty(value.grant_proof.policy_epoch, 'authorization grant proof.policy_epoch');
+    canonicalIsoMillis(value.grant_proof.deadline_at, 'authorization grant proof.deadline_at');
+    assertSha256(value.grant_proof.token_sha256, 'authorization grant proof.token_sha256');
   }
   if (value.approval_id !== undefined) assertNonEmpty(value.approval_id, 'Kernel call.approval_id');
   if (value.reason !== undefined) assertNonEmpty(value.reason, 'Kernel call.reason');
@@ -1566,7 +1590,7 @@ function reduceKernelApproval(state: ExecutionState, event: ExecutionEventEnvelo
   assertStrictKeys(approval, [
     'version', 'objective_id', 'run_id', 'call_id', 'approval_id', 'state',
     'authority_fingerprint_sha256', 'journal_seq',
-  ], ['reason'], 'Kernel approval');
+  ], ['reason', 'resolution_request_id'], 'Kernel approval');
   if (approval.version !== 1) throw new Error('Kernel approval.version must be 1');
   for (const field of ['objective_id', 'run_id', 'call_id', 'approval_id'] as const) assertNonEmpty(approval[field], `Kernel approval.${field}`);
   assertSha256(approval.authority_fingerprint_sha256, 'Kernel approval authority fingerprint');
@@ -1575,8 +1599,16 @@ function reduceKernelApproval(state: ExecutionState, event: ExecutionEventEnvelo
   if (call === undefined || call.run_id !== approval.run_id || call.objective_id !== approval.objective_id) throw new Error('approval call binding mismatch');
   const prior = ownRecordValue(state.kernel_approvals_by_id, approval.approval_id);
   if (payload.type === 'approval.requested') {
-    if (approval.state !== 'requested' || prior !== undefined || call.state !== 'prepared') throw new Error('invalid approval request');
-  } else if (approval.state === 'requested' || prior?.state !== 'requested') throw new Error('invalid approval resolution');
+    if (approval.state !== 'requested' || approval.resolution_request_id !== undefined
+        || prior !== undefined || call.state !== 'prepared') throw new Error('invalid approval request');
+  } else {
+    if (approval.state === 'requested' || prior?.state !== 'requested') throw new Error('invalid approval resolution');
+    assertNonEmpty(approval.resolution_request_id, 'approval.resolution_request_id');
+    const conflict = Object.values(state.kernel_approvals_by_id).some((candidate) =>
+      candidate.resolution_request_id === approval.resolution_request_id
+      && candidate.approval_id !== approval.approval_id);
+    if (conflict) throw new Error('approval resolution request ID already exists');
+  }
   const updatedCall: KernelCallRecordV1 = payload.type === 'approval.requested'
     ? { ...call, state: 'approval_required', approval_id: approval.approval_id }
     : call;
@@ -1622,9 +1654,20 @@ function reduceKernelControl(state: ExecutionState, event: ExecutionEventEnvelop
       && (call.state === 'dispatched' || call.state === 'uncertain'));
     runState = unresolvedExternal ? 'uncertain' : run.state;
   }
+  const terminationIntent = ['cancel', 'revoke', 'deadline'].includes(control.action)
+    ? {
+        action: control.action as 'cancel' | 'revoke' | 'deadline',
+        request_id: control.request_id,
+        reason: control.reason ?? control.action,
+      }
+    : run.termination_intent;
   return {
     ...state, ...applyCursor(state, event),
-    runs: { ...state.runs, [run.run_id]: { ...run, state: runState, authorization_epoch: control.authorization_epoch, recovery_cursor: event.seq } },
+    runs: { ...state.runs, [run.run_id]: {
+      ...run, state: runState, authorization_epoch: control.authorization_epoch,
+      recovery_cursor: event.seq,
+      ...(terminationIntent === undefined ? {} : { termination_intent: terminationIntent }),
+    } },
     kernel_controls_by_request_id: { ...state.kernel_controls_by_request_id, [control.request_id]: control },
   };
 }

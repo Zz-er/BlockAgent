@@ -16,7 +16,7 @@ import type {
   ReconciliationOutcome,
 } from '@block-agent/core/runtime/execution_contract.js';
 import { CompletionGate } from '../src/completion.js';
-import { ExecutionJournal } from '../src/journal.js';
+import { ExecutionJournal, type ExecutionJournalOptions } from '../src/journal.js';
 import {
   createKernelExecutionAuthority,
   issueKernelBlockerProjectionHandle,
@@ -56,7 +56,10 @@ export function ids(prefix = ''): (kind?: string) => string {
   return (kind = 'id') => `${prefix}${kind}-${++next}`;
 }
 
-export async function fixture(declaration: ManagedCommandDeclaration = READ) {
+export async function fixture(
+  declaration: ManagedCommandDeclaration = READ,
+  options: Pick<ExecutionJournalOptions, 'persist_event'> = {},
+) {
   const next = ids();
   const observation = createObservationAppendAuthority({
     managed_declarations: { 'effects.work': declaration },
@@ -68,6 +71,7 @@ export async function fixture(declaration: ManagedCommandDeclaration = READ) {
     journal_id: 'journal-1', create_id: (kind) => next(kind),
     hash_event: (event) => `hash-${event.seq}`,
     observation_authority: observation, kernel_authority: kernel,
+    ...options,
   });
   const admitted = await journal.admit(ADMISSION);
   const committer = new DurableObservationCommitter({
@@ -100,7 +104,7 @@ export class ScriptedPort implements ExecutionPort {
   readonly committer: DurableObservationCommitter;
   authorization: AuthorizationOutcome = {
     kind: 'allowed',
-    grant: { call_id: 'call-1', policy_epoch: 'policy-1', deadline_at: '2026-07-15T00:00:00.000Z', token: 'grant-1' },
+    grant: { call_id: 'call-1', policy_epoch: 'policy-1', deadline_at: '2026-07-14T00:01:00.000Z', token: 'grant-1' },
   };
   invocation: InvocationOutcome = {
     kind: 'receipt', receipt: { kind: 'succeeded', call_id: 'call-1', result: { ok: true } },

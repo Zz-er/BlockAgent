@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import type {
   AuthorizationGrant,
@@ -27,6 +29,7 @@ import type {
 } from './kernel_authority.js';
 import type {
   KernelCallRecordV1,
+  KernelTurnRecordV1,
   RunRecord,
   StopReason,
 } from './model.js';
@@ -44,7 +47,17 @@ export type KernelFaultPoint =
   | 'before_external_commit'
   | 'after_external_commit'
   | 'before_epoch_check'
-  | 'after_epoch_check';
+  | 'after_epoch_check'
+  | 'before_provider_generation'
+  | 'after_provider_outcome_before_sync';
+
+export type KernelTimedOperation = 'authorize' | 'execute' | 'reconcile';
+
+export type KernelTimeoutRunner = <T>(
+  operation: KernelTimedOperation,
+  timeout_ms: number,
+  task: () => Promise<T>,
+) => Promise<T>;
 
 export interface ExecutionKernelOptions {
   readonly journal: KernelJournal;
@@ -65,6 +78,7 @@ export interface ExecutionKernelOptions {
     readonly deadline_ms: number;
   };
   readonly fault_hook?: (point: KernelFaultPoint) => void | Promise<void>;
+  readonly run_with_timeout?: KernelTimeoutRunner;
 }
 
 export interface KernelReconcileRequestV1 {
@@ -104,8 +118,10 @@ export class ExecutionKernel implements ExecutionDriver {
   readonly #now: () => string;
   readonly #limits: ExecutionKernelOptions['limits'];
   readonly #faultHook: ExecutionKernelOptions['fault_hook'];
+  readonly #runWithTimeout: KernelTimeoutRunner;
   #poisoned: unknown;
   #active = false;
+  #authorityQueue: Promise<void> = Promise.resolve();
 
   constructor(options: ExecutionKernelOptions) {
     this.#journal = options.journal;
@@ -122,6 +138,7 @@ export class ExecutionKernel implements ExecutionDriver {
     this.#now = options.now;
     this.#limits = immutableClone(options.limits);
     this.#faultHook = options.fault_hook;
+    this.#runWithTimeout = options.run_with_timeout ?? defaultTimeoutRunner;
     for (const [name, value] of Object.entries(this.#limits)) {
       if (!Number.isSafeInteger(value) || value <= 0) throw new Error(`limits.${name} must be a positive safe integer`);
     }
@@ -136,86 +153,65 @@ export class ExecutionKernel implements ExecutionDriver {
       if (trigger === undefined) throw new Error(`unknown execution admission ${admission_id}`);
       const objective = this.#journal.state.objectives[trigger.objective_id];
       if (objective === undefined) throw new Error('admission references unknown Objective');
+      if (['completed', 'failed', 'blocked', 'cancelled'].includes(objective.state)) {
+        throw new Error('terminal Objective cannot execute an admission');
+      }
+      if (objective.terminal_run_id !== undefined) {
+        const terminalRun = this.#journal.state.runs[objective.terminal_run_id];
+        if (terminalRun === undefined) throw new Error('Objective terminal Run is missing');
+        return this.#recoverObjectiveTerminal(terminalRun);
+      }
       let run = objective.active_run_id === undefined
         ? await this.#startRun(objective.objective_id, admission_id, trigger.delivery_binding_ref)
         : this.#journal.state.runs[objective.active_run_id]!;
+      if (run.trigger_id !== admission_id) {
+        throw new Error('active Run is bound to a different admission');
+      }
 
       for (;;) {
         run = this.#journal.state.runs[run.run_id]!;
-        if (run.turn_count >= this.#limits.max_turns) {
-          return this.#terminalResult(run, 'max_turns', run.turn_count);
+        if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+          await this.#serializeAuthority(() => this.#commitDeadlineNow(run));
+          run = this.#journal.state.runs[run.run_id]!;
         }
-        if (this.#deadlineReached(run)) {
-          return this.#terminalResult(run, 'deadline_exceeded', run.turn_count);
+        if (run.termination_intent !== undefined && !this.#hasUnresolvedExternal(run.run_id)) {
+          return this.#terminalResult(run, this.#terminationReason(run), run.turn_count);
         }
-
-        const turnId = `turn-${run.turn_count + 1}`;
-        await this.#append(this.#outcome, 'outcome', {
-          event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
-          payload: { type: 'turn.started', turn: {
-            version: 1, objective_id: run.objective_id, run_id: run.run_id,
-            turn_id: turnId, turn_index: run.turn_count + 1, state: 'started',
-          } },
-        });
-        const epochBeforeGeneration = run.authorization_epoch;
-        let contextCommitted = false;
-        const proposal = await port.generate_turn({
-          admission_id, run_id: run.run_id, turn_id: turnId,
-          commit_context: async (context) => {
-            if (contextCommitted) throw new Error('generation context may be committed only once');
-            await this.#commitContext(run, turnId, context);
-            contextCommitted = true;
-          },
-        });
-        if (!contextCommitted) throw new Error('provider generation began without durable context commit');
-        await this.#append(this.#outcome, 'outcome', {
-          event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: turnId,
-          payload: { type: 'turn.outcome_committed', turn: {
-            version: 1, objective_id: run.objective_id, run_id: run.run_id,
-            turn_id: turnId, turn_index: run.turn_count + 1,
-            state: 'outcome_committed', outcome: proposal,
-          } },
-        });
-        await this.#fault('before_epoch_check');
-        run = this.#journal.state.runs[run.run_id]!;
-        await this.#fault('after_epoch_check');
-        if (run.authorization_epoch !== epochBeforeGeneration || run.state !== 'running') {
-          await this.#skipOutcomeCalls(run, turnId, proposal.kind === 'calls' ? proposal.calls : [], port, 'authorization epoch changed');
-          await this.#finishTurn(run, turnId);
-          const control = this.#latestControl(run.run_id);
-          if (control?.action === 'cancel') {
-            return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'cancelled', this.#journal.state.runs[run.run_id]!.turn_count);
-          }
-          if (control?.action === 'revoke') {
-            return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'authorization_revoked', this.#journal.state.runs[run.run_id]!.turn_count);
-          }
-          if (control?.action === 'deadline') {
-            return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'deadline_exceeded', this.#journal.state.runs[run.run_id]!.turn_count);
-          }
-          return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: this.#journal.state.runs[run.run_id]!.turn_count };
+        if (run.state === 'uncertain') {
+          return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+        }
+        if (run.state === 'paused') {
+          const approvalPending = Object.values(this.#journal.state.kernel_approvals_by_id)
+            .some((approval) => approval.run_id === run.run_id && approval.state === 'requested');
+          return {
+            wake_seq: this.#journal.state.seq,
+            stop_reason: approvalPending ? 'approval_required' : 'yielded',
+            turns: run.turn_count,
+          };
         }
 
-        let stop: StopReason | undefined;
-        if (proposal.kind === 'calls') {
-          stop = await this.#executeCalls(run, turnId, proposal.calls, port);
-        } else if (proposal.kind === 'send_failed') {
-          stop = 'provider_failed';
-        } else if (proposal.kind === 'final_candidate') {
-          await this.#finishTurn(run, turnId);
-          await this.#pauseRun(run, `await-delivery:${turnId}`, 'final candidate awaiting Task 9 delivery');
-          return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: this.#journal.state.runs[run.run_id]!.turn_count };
-        }
-
-        const progress = await this.#finishTurn(run, turnId);
-        if (stop !== undefined) {
-          if (stop === 'approval_required' || stop === 'command_uncertain') {
-            return { wake_seq: this.#journal.state.seq, stop_reason: stop, turns: this.#journal.state.runs[run.run_id]!.turn_count };
+        const activeTurn = this.#unfinishedTurn(run.run_id);
+        if (activeTurn === undefined) {
+          if (run.turn_count >= this.#limits.max_turns) {
+            return this.#terminalResult(run, 'max_turns', run.turn_count);
           }
-          return this.#terminalResult(this.#journal.state.runs[run.run_id]!, stop, this.#journal.state.runs[run.run_id]!.turn_count);
+          if (this.#deadlineReached(run)) {
+            await this.#serializeAuthority(() => this.#commitDeadlineNow(run));
+            run = this.#journal.state.runs[run.run_id]!;
+            return this.#terminalResult(run, 'deadline_exceeded', run.turn_count);
+          }
+          const turnId = `${run.run_id}:turn-${run.turn_count + 1}`;
+          await this.#append(this.#outcome, 'outcome', {
+            event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
+            payload: { type: 'turn.started', turn: {
+              version: 1, objective_id: run.objective_id, run_id: run.run_id,
+              turn_id: turnId, turn_index: run.turn_count + 1, state: 'started',
+            } },
+          });
+          continue;
         }
-        if (progress.stop_reason === 'no_progress') {
-          return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'no_progress', this.#journal.state.runs[run.run_id]!.turn_count);
-        }
+        const result = await this.#driveTurn(run, activeTurn, admission_id, port);
+        if (result !== undefined) return result;
       }
     } catch (error) {
       if (this.#poisoned !== undefined) throw this.#poisoned;
@@ -225,6 +221,95 @@ export class ExecutionKernel implements ExecutionDriver {
     }
   }
 
+  async #driveTurn(
+    initialRun: RunRecord,
+    initialTurn: KernelTurnRecordV1,
+    admissionId: string,
+    port: ExecutionPort,
+  ): Promise<ExecutionResult | undefined> {
+    let run = this.#journal.state.runs[initialRun.run_id]!;
+    let turn = this.#journal.state.kernel_turns_by_turn_id[initialTurn.turn_id]!;
+    let proposal = turn.outcome;
+    if (turn.state === 'started') {
+      const epochBeforeGeneration = run.authorization_epoch;
+      const priorContext = this.#journal.state.kernel_context_by_turn_id[turn.turn_id];
+      let contextCommitted = priorContext !== undefined;
+      await this.#fault('before_provider_generation');
+      proposal = await port.generate_turn({
+        admission_id: admissionId, run_id: run.run_id, turn_id: turn.turn_id,
+        commit_context: async (context) => {
+          if (priorContext !== undefined) {
+            const expected = {
+              version: priorContext.version, run_id: priorContext.run_id, turn_id: priorContext.turn_id,
+              content_sha256: priorContext.content_sha256, content_bytes: priorContext.content_bytes,
+              projection_sha256: priorContext.projection_sha256, storage: priorContext.storage,
+            };
+            if (JSON.stringify(context) !== JSON.stringify(expected)) {
+              throw new Error('recovered generation context does not match durable context');
+            }
+            contextCommitted = true;
+            return;
+          }
+          if (contextCommitted) throw new Error('generation context may be committed only once');
+          await this.#commitContext(run, turn.turn_id, context);
+          contextCommitted = true;
+        },
+      });
+      if (!contextCommitted) throw new Error('provider generation began without durable context commit');
+      await this.#fault('after_provider_outcome_before_sync');
+      await this.#append(this.#outcome, 'outcome', {
+        event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: turn.turn_id,
+        payload: { type: 'turn.outcome_committed', turn: {
+          version: 1, objective_id: run.objective_id, run_id: run.run_id,
+          turn_id: turn.turn_id, turn_index: turn.turn_index,
+          state: 'outcome_committed', outcome: proposal,
+        } },
+      });
+      await this.#fault('before_epoch_check');
+      run = this.#journal.state.runs[run.run_id]!;
+      await this.#fault('after_epoch_check');
+      if (run.authorization_epoch !== epochBeforeGeneration || run.state !== 'running') {
+        if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+          await this.#serializeAuthority(() => this.#commitDeadlineNow(run));
+          run = this.#journal.state.runs[run.run_id]!;
+        }
+        await this.#skipOutcomeCalls(run, turn.turn_id, proposal.kind === 'calls' ? proposal.calls : [], port, 'authorization epoch changed');
+        await this.#finishTurn(run, turn.turn_id);
+        const control = this.#latestControl(run.run_id);
+        if (control?.action === 'cancel') return this.#terminalResult(run, 'cancelled', run.turn_count);
+        if (control?.action === 'revoke') return this.#terminalResult(run, 'authorization_revoked', run.turn_count);
+        if (control?.action === 'deadline') return this.#terminalResult(run, 'deadline_exceeded', run.turn_count);
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: run.turn_count };
+      }
+      turn = this.#journal.state.kernel_turns_by_turn_id[turn.turn_id]!;
+    }
+    if (proposal === undefined) throw new Error('durable outcome projection is missing');
+
+    let stop: StopReason | undefined;
+    if (proposal.kind === 'calls') stop = await this.#executeCalls(run, turn.turn_id, proposal.calls, port);
+    else if (proposal.kind === 'send_failed') stop = 'provider_failed';
+
+    if (stop === 'approval_required' || stop === 'command_uncertain') {
+      return { wake_seq: this.#journal.state.seq, stop_reason: stop, turns: run.turn_count };
+    }
+    const progress = await this.#finishTurn(run, turn.turn_id);
+    await this.#projectBlockers(run.objective_id, run.run_id);
+    const completion = this.#gate.evaluate(run.objective_id);
+    if (completion.satisfied && completion.mode === 'task') {
+      return this.#terminalResult(run, 'completed', run.turn_count);
+    }
+    if (stop === 'yielded') {
+      return { wake_seq: this.#journal.state.seq, stop_reason: stop, turns: run.turn_count };
+    }
+    if (proposal.kind === 'final_candidate') {
+      await this.#pauseRun(run, `await-delivery:${turn.turn_id}`, 'final candidate awaiting Task 9 delivery');
+      return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: run.turn_count };
+    }
+    if (stop !== undefined) return this.#terminalResult(run, stop, run.turn_count);
+    if (progress.stop_reason === 'no_progress') return this.#terminalResult(run, 'no_progress', run.turn_count);
+    return undefined;
+  }
+
   async reconcile(request: KernelReconcileRequestV1, port: ExecutionPort): Promise<void> {
     this.#assertUsable();
     assertExactRequest(request, ['version', 'run_id', 'request_id'], 'reconcile');
@@ -232,22 +317,26 @@ export class ExecutionKernel implements ExecutionDriver {
     assertNonEmpty(request.run_id, 'reconcile.run_id');
     assertNonEmpty(request.request_id, 'reconcile.request_id');
     const existingControl = this.#journal.state.kernel_controls_by_request_id[request.request_id];
+    const reconcileAlreadyCommitted = existingControl !== undefined;
     if (existingControl !== undefined) {
       if (existingControl.run_id !== request.run_id || existingControl.action !== 'reconcile') {
         throw new Error('request_id already identifies a different control operation');
       }
-      return;
     }
-    const run = this.#journal.state.runs[request.run_id];
+    let run = this.#journal.state.runs[request.run_id];
     if (run === undefined) throw new Error(`unknown run ${request.run_id}`);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) return;
+    if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+      await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
+      run = this.#journal.state.runs[request.run_id]!;
+    }
     const calls = Object.values(this.#journal.state.kernel_calls_by_call_id)
       .filter((call) => call.run_id === run.run_id)
       .sort((left, right) => left.journal_seq - right.journal_seq);
     for (const current of calls) {
       if (this.#journal.state.observation_receipts_by_call_id[current.call_id] !== undefined) continue;
       if (this.#journal.state.command_receipts_by_call_id[current.call_id] !== undefined) {
-        await port.commit_observation({ version: 1, call_id: current.call_id });
+        await this.#commitObservation(port, current.call_id);
         continue;
       }
       if (current.state === 'skipped') continue;
@@ -255,26 +344,56 @@ export class ExecutionKernel implements ExecutionDriver {
         const approval = current.approval_id === undefined
           ? undefined : this.#journal.state.kernel_approvals_by_id[current.approval_id];
         if (approval?.state !== 'approved') continue;
-        const authorization = await port.authorize_command(current.call, current.envelope);
+        const authorization = await this.#timeOperation(
+          'authorize', this.#journal.state.runs[run.run_id]!,
+          () => port.authorize_command(current.call, current.envelope),
+        );
         if (authorization.kind !== 'allowed') throw new Error('approved command did not receive authorization');
         let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> = {
-          ...this.#withoutAuthority(current), state: 'authorized', grant: immutableClone(authorization.grant),
+          ...this.#withoutAuthority(current), state: 'authorized',
+          grant_proof: this.#validateGrant(authorization.grant, current.call, current.envelope),
         };
         await this.#appendCall('command.authorized', record, this.#command, 'command');
-        record = { ...record, state: 'dispatched' };
-        await this.#appendCall('command.dispatched', record, this.#command, 'command');
+        let fenceStop = await this.#serializeAuthority(async () => {
+          const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch);
+          if (stop !== undefined) return stop;
+          record = { ...record, state: 'dispatched' };
+          await this.#appendCall('command.dispatched', record, this.#command, 'command');
+          return undefined;
+        });
+        if (fenceStop !== undefined) continue;
+        await this.#fault('before_command_send');
+        let send: Promise<Awaited<ReturnType<ExecutionPort['execute_command']>>> | undefined;
+        fenceStop = await this.#serializeAuthority(async () => {
+          const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch);
+          if (stop !== undefined) {
+            const currentRun = this.#journal.state.runs[run.run_id]!;
+            record = {
+              ...record, state: 'skipped', authorization_epoch: currentRun.authorization_epoch,
+              reason: 'approved command send fenced by control',
+            };
+            await this.#appendCall('command.skipped', record, this.#command, 'command');
+            return stop;
+          }
+          send = this.#timeOperation(
+            'execute', this.#journal.state.runs[run.run_id]!,
+            () => port.execute_command(current.call, current.envelope, authorization.grant),
+          );
+          return undefined;
+        });
+        if (fenceStop !== undefined) continue;
         let invocation;
         try {
-          invocation = await port.execute_command(current.call, current.envelope, authorization.grant);
+          invocation = await send!;
         } catch (error) {
           invocation = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (invocation.kind === 'receipt') {
-          await port.commit_command_receipt({
+          await this.#commitReceipt(port, {
             version: 1, command: { name: current.call.name, args: current.call.args },
             envelope: current.envelope, receipt: invocation.receipt,
           });
-          await port.commit_observation({ version: 1, call_id: current.call_id });
+          await this.#commitObservation(port, current.call_id);
         } else {
           await this.#appendCall('command.uncertain', {
             ...record, state: 'uncertain', reason: invocation.reason,
@@ -286,20 +405,28 @@ export class ExecutionKernel implements ExecutionDriver {
           && ['dispatched', 'uncertain'].includes(current.state)) {
         let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> = {
           ...this.#withoutAuthority(current), state: 'dispatched',
+          authorization_epoch: this.#journal.state.runs[run.run_id]!.authorization_epoch,
         };
         await this.#appendCall('command.reconcile_started', record, this.#recovery, 'recovery');
+        let reconciliation: Promise<Awaited<ReturnType<ExecutionPort['reconcile_command']>>> | undefined;
+        await this.#serializeAuthority(async () => {
+          reconciliation = this.#timeOperation(
+            'reconcile', this.#journal.state.runs[run.run_id]!,
+            () => port.reconcile_command(current.call, current.envelope),
+          );
+        });
         let outcome;
         try {
-          outcome = await port.reconcile_command(current.call, current.envelope);
+          outcome = await reconciliation!;
         } catch (error) {
           outcome = { kind: 'unknown' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (outcome.kind === 'receipt') {
-          await port.commit_command_receipt({
+          await this.#commitReceipt(port, {
             version: 1, command: { name: current.call.name, args: current.call.args },
             envelope: current.envelope, receipt: outcome.receipt,
           });
-          await port.commit_observation({ version: 1, call_id: current.call_id });
+          await this.#commitObservation(port, current.call_id);
         } else {
           record = { ...record, state: 'uncertain', reason: outcome.kind === 'unknown' ? outcome.reason : 'external reconciliation pending' };
           await this.#appendCall('command.recovery_uncertain', record, this.#recovery, 'recovery');
@@ -310,28 +437,58 @@ export class ExecutionKernel implements ExecutionDriver {
           && ['dispatched', 'uncertain'].includes(current.state)) {
         const attempt = current.attempt + 1;
         const envelope = { ...current.envelope, attempt };
-        const authorization = await port.authorize_command(current.call, envelope);
+        const authorization = await this.#timeOperation(
+          'authorize', this.#journal.state.runs[run.run_id]!,
+          () => port.authorize_command(current.call, envelope),
+        );
         if (authorization.kind !== 'allowed') throw new Error('readonly recovery authorization is not allowed');
         let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> = {
           ...this.#withoutAuthority(current), envelope, attempt,
-          state: 'authorized', grant: immutableClone(authorization.grant),
+          state: 'authorized',
+          grant_proof: this.#validateGrant(authorization.grant, current.call, envelope),
           authorization_epoch: this.#journal.state.runs[run.run_id]!.authorization_epoch,
         };
         await this.#appendCall('command.authorized', record, this.#command, 'command');
-        record = { ...record, state: 'dispatched' };
-        await this.#appendCall('command.recovery_dispatched', record, this.#recovery, 'recovery');
+        let fenceStop = await this.#serializeAuthority(async () => {
+          const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch, true);
+          if (stop !== undefined) return stop;
+          record = { ...record, state: 'dispatched' };
+          await this.#appendCall('command.recovery_dispatched', record, this.#recovery, 'recovery');
+          return undefined;
+        });
+        if (fenceStop !== undefined) continue;
+        await this.#fault('before_command_send');
+        let send: Promise<Awaited<ReturnType<ExecutionPort['execute_command']>>> | undefined;
+        fenceStop = await this.#serializeAuthority(async () => {
+          const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch, true);
+          if (stop !== undefined) {
+            const currentRun = this.#journal.state.runs[run.run_id]!;
+            record = {
+              ...record, state: 'skipped', authorization_epoch: currentRun.authorization_epoch,
+              reason: 'readonly recovery send fenced by control',
+            };
+            await this.#appendCall('command.skipped', record, this.#command, 'command');
+            return stop;
+          }
+          send = this.#timeOperation(
+            'execute', this.#journal.state.runs[run.run_id]!,
+            () => port.execute_command(current.call, envelope, authorization.grant),
+          );
+          return undefined;
+        });
+        if (fenceStop !== undefined) continue;
         let invocation;
         try {
-          invocation = await port.execute_command(current.call, envelope, authorization.grant);
+          invocation = await send!;
         } catch (error) {
           invocation = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (invocation.kind === 'receipt') {
-          await port.commit_command_receipt({
+          await this.#commitReceipt(port, {
             version: 1, command: { name: current.call.name, args: current.call.args },
             envelope, receipt: invocation.receipt,
           });
-          await port.commit_observation({ version: 1, call_id: current.call_id });
+          await this.#commitObservation(port, current.call_id);
         } else {
           await this.#appendCall('command.recovery_uncertain', {
             ...record, state: 'uncertain', reason: invocation.reason,
@@ -340,15 +497,29 @@ export class ExecutionKernel implements ExecutionDriver {
       }
     }
     const currentRun = this.#journal.state.runs[run.run_id]!;
-    await this.#append(this.#control, 'control', {
-      event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
-      payload: { type: 'kernel.control_committed', control: {
-        version: 1, objective_id: run.objective_id, run_id: run.run_id,
-        request_id: request.request_id, action: 'reconcile',
-        authorization_epoch: currentRun.authorization_epoch,
-      } },
-    });
+    if (!reconcileAlreadyCommitted) {
+      await this.#append(this.#control, 'control', {
+        event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
+        payload: { type: 'kernel.control_committed', control: {
+          version: 1, objective_id: run.objective_id, run_id: run.run_id,
+          request_id: request.request_id, action: 'reconcile',
+          authorization_epoch: currentRun.authorization_epoch,
+        } },
+      });
+    }
     await this.#projectBlockers(run.objective_id);
+    const reconciledRun = this.#journal.state.runs[run.run_id]!;
+    if (reconciledRun.termination_intent !== undefined
+        && !this.#hasUnresolvedExternal(reconciledRun.run_id)) {
+      const unfinished = this.#unfinishedTurn(reconciledRun.run_id);
+      if (unfinished !== undefined) await this.#finishTurn(reconciledRun, unfinished.turn_id);
+      const reason = reconciledRun.termination_intent.action === 'cancel'
+        ? 'cancelled' as const
+        : reconciledRun.termination_intent.action === 'revoke'
+          ? 'authorization_revoked' as const
+          : 'deadline_exceeded' as const;
+      await this.#terminalResult(this.#journal.state.runs[run.run_id]!, reason, reconciledRun.turn_count);
+    }
   }
 
   pause(request: KernelControlRequestV1): Promise<void> {
@@ -382,15 +553,22 @@ export class ExecutionKernel implements ExecutionDriver {
     const existing = this.#journal.state.kernel_approvals_by_id[request.approval_id];
     if (existing === undefined || existing.run_id !== request.run_id) throw new Error('unknown approval');
     if (existing.state !== 'requested') {
-      if (existing.state === request.resolution) return;
-      throw new Error('approval resolution is immutable');
+      if (existing.state === request.resolution
+          && existing.resolution_request_id === request.request_id
+          && existing.reason === request.reason) return;
+      throw new Error('approval resolution request conflicts with durable resolution');
     }
+    const requestConflict = Object.values(this.#journal.state.kernel_approvals_by_id).some((approval) =>
+      approval.resolution_request_id === request.request_id
+      && approval.approval_id !== request.approval_id);
+    if (requestConflict) throw new Error('approval resolution request_id already identifies another approval');
     await this.#append(this.#command, 'command', {
       event_id: this.#id('event'), aggregate_id: existing.objective_id, causation_id: existing.call_id,
       payload: { type: 'approval.resolved', approval: {
         version: 1, objective_id: existing.objective_id, run_id: existing.run_id,
         call_id: existing.call_id, approval_id: existing.approval_id,
         state: request.resolution, reason: request.reason,
+        resolution_request_id: request.request_id,
       } },
     });
     if (request.resolution === 'denied') {
@@ -399,12 +577,26 @@ export class ExecutionKernel implements ExecutionDriver {
         ...this.#withoutAuthority(call), state: 'skipped', reason: request.reason,
       }, this.#command, 'command');
       await this.#projectBlockers(existing.objective_id);
+      const run = this.#journal.state.runs[existing.run_id]!;
+      const turn = this.#journal.state.kernel_turns_by_turn_id[call.turn_id];
+      if (turn !== undefined) await this.#finishTurn(run, turn.turn_id);
+      await this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'permission_denied', run.turn_count);
     }
   }
 
   async #commitControlRequest(
     request: KernelControlRequestV1,
     action: 'pause' | 'resume' | 'cancel' | 'revoke',
+    advanceEpoch: boolean,
+  ): Promise<void> {
+    return this.#serializeAuthority(() => this.#commitControlRequestNow(
+      request, action, advanceEpoch,
+    ));
+  }
+
+  async #commitControlRequestNow(
+    request: KernelControlRequestV1,
+    action: 'pause' | 'resume' | 'cancel' | 'revoke' | 'deadline',
     advanceEpoch: boolean,
   ): Promise<void> {
     this.#assertUsable();
@@ -421,6 +613,12 @@ export class ExecutionKernel implements ExecutionDriver {
     const run = this.#journal.state.runs[request.run_id];
     if (run === undefined) throw new Error(`unknown run ${request.run_id}`);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) return;
+    if (action !== 'pause' && action !== 'resume' && run.termination_intent !== undefined) {
+      throw new Error('Run termination intent is immutable');
+    }
+    if (action === 'resume' && (run.state === 'uncertain' || run.termination_intent !== undefined)) {
+      throw new Error('uncertain Run requires reconciliation');
+    }
     await this.#append(this.#control, 'control', {
       event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
       payload: { type: 'kernel.control_committed', control: {
@@ -467,20 +665,79 @@ export class ExecutionKernel implements ExecutionDriver {
     for (let ordinal = 0; ordinal < calls.length; ordinal += 1) {
       const call = calls[ordinal]!;
       run = this.#journal.state.runs[run.run_id]!;
-      if (run.command_count >= this.#limits.max_commands) {
+      let existing = this.#journal.state.kernel_calls_by_call_id[call.id];
+      if (existing === undefined && run.command_count >= this.#limits.max_commands) {
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal), port, 'max commands reached', ordinal);
         return 'max_commands';
       }
       if (this.#deadlineReached(run)) {
+        await this.#serializeAuthority(() => this.#commitDeadlineNow(run));
+        run = this.#journal.state.runs[run.run_id]!;
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal), port, 'deadline reached', ordinal);
         return 'deadline_exceeded';
       }
-      const declaration = immutableClone(await port.describe_command(call));
-      const envelope = this.#envelope(run, turnId, call.id, 1);
-      let record = this.#callRecord(run, turnId, call, declaration, envelope, ordinal, 'prepared');
-      await this.#appendCall('command.prepared', record, this.#command, 'command');
+      if (this.#journal.state.observation_receipts_by_call_id[call.id] !== undefined) continue;
+      if (this.#journal.state.command_receipts_by_call_id[call.id] !== undefined) {
+        await this.#commitObservation(port, call.id);
+        continue;
+      }
+      if (existing?.state === 'skipped') continue;
 
-      const authorization = await port.authorize_command(call, envelope);
+      let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'>;
+      if (existing === undefined) {
+        const declaration = immutableClone(await port.describe_command(call));
+        const envelope = this.#envelope(run, turnId, call.id, 1);
+        record = this.#callRecord(run, turnId, call, declaration, envelope, ordinal, 'prepared');
+        await this.#appendCall('command.prepared', record, this.#command, 'command');
+        existing = this.#journal.state.kernel_calls_by_call_id[call.id]!;
+      } else {
+        if (existing.run_id !== run.run_id || existing.turn_id !== turnId
+            || existing.ordinal !== ordinal || JSON.stringify(existing.call) !== JSON.stringify(call)) {
+          throw new Error('durable call cursor does not match proposed outcome');
+        }
+        record = this.#withoutAuthority(existing);
+      }
+
+      if (existing.state === 'approval_required') {
+        const approval = existing.approval_id === undefined
+          ? undefined : this.#journal.state.kernel_approvals_by_id[existing.approval_id];
+        if (approval?.state === 'requested') {
+          await this.#pauseRun(run, `approval:${approval.approval_id}`, 'approval required');
+          return 'approval_required';
+        }
+        if (approval?.state === 'denied') return 'permission_denied';
+        if (approval?.state !== 'approved') throw new Error('approval cursor is corrupt');
+      }
+
+      if (existing.state === 'dispatched' || existing.state === 'uncertain') {
+        if (existing.declaration.effect === 'external') {
+          if (existing.state !== 'uncertain') {
+            await this.#appendCall('command.uncertain', {
+              ...record, state: 'uncertain', reason: 'external dispatch has no durable receipt',
+            }, this.#command, 'command');
+          }
+          await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'prior command uncertain', ordinal + 1);
+          await this.#projectBlockers(run.objective_id, run.run_id);
+          return 'command_uncertain';
+        }
+        const attempt = existing.attempt + 1;
+        record = {
+          ...record, envelope: this.#envelope(run, turnId, call.id, attempt),
+          attempt, authorization_epoch: run.authorization_epoch, state: 'prepared',
+        };
+      }
+
+      let authorization;
+      try {
+        authorization = await this.#timeOperation(
+          'authorize', run, () => port.authorize_command(call, record.envelope),
+        );
+      } catch (error) {
+        record = { ...record, state: 'skipped', reason: errorMessage(error) };
+        await this.#appendCall('command.skipped', record, this.#command, 'command');
+        await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'authorization failed', ordinal + 1);
+        return 'provider_failed';
+      }
       if (authorization.kind === 'approval_required') {
         await this.#append(this.#command, 'command', {
           event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: call.id,
@@ -500,39 +757,73 @@ export class ExecutionKernel implements ExecutionDriver {
         return 'permission_denied';
       }
       await this.#fault('after_authorization_before_sync');
-      record = { ...record, state: 'authorized', grant: immutableClone(authorization.grant) };
+      record = {
+        ...record, state: 'authorized',
+        grant_proof: this.#validateGrant(authorization.grant, call, record.envelope),
+      };
       await this.#appendCall('command.authorized', record, this.#command, 'command');
-      run = this.#journal.state.runs[run.run_id]!;
-      if (run.authorization_epoch !== record.authorization_epoch || this.#deadlineReached(run)) {
-        record = { ...record, state: 'skipped', reason: 'authorization fence changed before dispatch' };
+      let fenceStop = await this.#serializeAuthority(async () => {
+        const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch);
+        if (stop !== undefined) return stop;
+        record = { ...record, state: 'dispatched' };
+        await this.#appendCall('command.dispatched', record, this.#command, 'command');
+        return undefined;
+      });
+      if (fenceStop !== undefined) {
+        run = this.#journal.state.runs[run.run_id]!;
+        record = {
+          ...record, state: 'skipped', authorization_epoch: run.authorization_epoch,
+          reason: 'authorization fence changed before dispatch',
+        };
         await this.#appendCall('command.skipped', record, this.#command, 'command');
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'authorization fence changed', ordinal + 1);
-        return this.#deadlineReached(run) ? 'deadline_exceeded' : 'authorization_revoked';
+        return fenceStop;
       }
-      record = { ...record, state: 'dispatched' };
-      await this.#appendCall('command.dispatched', record, this.#command, 'command');
       await this.#fault('before_command_send');
-      if (declaration.effect === 'external') await this.#fault('before_external_commit');
+      let send: Promise<Awaited<ReturnType<ExecutionPort['execute_command']>>> | undefined;
+      fenceStop = await this.#serializeAuthority(async () => {
+        const stop = await this.#dispatchFenceStop(run.run_id, record.authorization_epoch);
+        if (stop !== undefined) {
+          const currentRun = this.#journal.state.runs[run.run_id]!;
+          record = {
+            ...record, state: 'skipped', authorization_epoch: currentRun.authorization_epoch,
+            reason: 'authorization fence changed before command send',
+          };
+          await this.#appendCall('command.skipped', record, this.#command, 'command');
+          return stop;
+        }
+        send = this.#timeOperation(
+          'execute', this.#journal.state.runs[run.run_id]!,
+          () => port.execute_command(call, record.envelope, authorization.grant),
+        );
+        return undefined;
+      });
+      if (fenceStop !== undefined) {
+        run = this.#journal.state.runs[run.run_id]!;
+        await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'command send fenced', ordinal + 1);
+        return fenceStop;
+      }
+      if (record.declaration.effect === 'external') await this.#fault('before_external_commit');
       let outcome;
       try {
-        outcome = await port.execute_command(call, envelope, authorization.grant);
+        outcome = await send!;
       } catch (error) {
         outcome = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
       }
-      if (declaration.effect === 'external') await this.#fault('after_external_commit');
+      if (record.declaration.effect === 'external') await this.#fault('after_external_commit');
       await this.#fault('after_command_send');
       if (outcome.kind === 'uncertain') {
         record = { ...record, state: 'uncertain', reason: outcome.reason };
         await this.#appendCall('command.uncertain', record, this.#command, 'command');
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'prior command uncertain', ordinal + 1);
-        await this.#projectBlockers(run.objective_id);
+        await this.#projectBlockers(run.objective_id, run.run_id);
         return 'command_uncertain';
       }
-      await port.commit_command_receipt({
-        version: 1, command: { name: call.name, args: call.args }, envelope,
+      await this.#commitReceipt(port, {
+        version: 1, command: { name: call.name, args: call.args }, envelope: record.envelope,
         receipt: outcome.receipt,
       });
-      await port.commit_observation({ version: 1, call_id: call.id });
+      await this.#commitObservation(port, call.id);
     }
     return undefined;
   }
@@ -556,41 +847,60 @@ export class ExecutionKernel implements ExecutionDriver {
   }
 
   async #finishTurn(run: RunRecord, turnId: string) {
-    await this.#fault(`before_journal_write:turn.finished`);
-    await this.#journal.commitTurnFinished(this.#turn, {
-      event_id: this.#id('event'), objective_id: run.objective_id,
-      run_id: run.run_id, turn_id: turnId,
-    });
-    await this.#fault(`after_journal_sync:turn.finished`);
-    return this.#progress.finish_turn({
+    if (this.#journal.state.finished_turns_by_turn_id[turnId] === undefined) {
+      await this.#commitDurable('turn.finished', () => this.#journal.commitTurnFinished(this.#turn, {
+        event_id: this.#id('event'), objective_id: run.objective_id,
+        run_id: run.run_id, turn_id: turnId,
+      }));
+    }
+    const existing = this.#journal.state.turn_progress_by_turn_id[turnId];
+    if (existing !== undefined) return existing;
+    return this.#commitDurable('turn.progress_finished', () => this.#progress.finish_turn({
       version: 1, objective_id: run.objective_id, run_id: run.run_id, turn_id: turnId,
-    });
+    }));
   }
 
   async #terminalResult(run: RunRecord, reason: StopReason, turns: number): Promise<ExecutionResult> {
+    return this.#serializeAuthority(() => this.#terminalResultNow(run, reason, turns));
+  }
+
+  async #terminalResultNow(run: RunRecord, reason: StopReason, turns: number): Promise<ExecutionResult> {
     await this.#projectBlockers(run.objective_id);
     const decision = this.#gate.evaluate(run.objective_id);
-    const state = reason === 'permission_denied' || reason === 'authorization_revoked'
+    const state = reason === 'completed'
+      ? 'completed' as const
+      : reason === 'permission_denied' || reason === 'authorization_revoked'
       ? 'blocked' as const
       : reason === 'cancelled' ? 'cancelled' as const : 'failed' as const;
     const input: KernelTerminalCommitV1 = {
       event_id: this.#id('event'), objective_event_id: this.#id('event'),
       objective_id: run.objective_id, run_id: run.run_id,
       run_state: state, objective_state: state, stop_reason: reason,
-      objective_disposition: reason === 'cancelled' || reason === 'authorization_revoked'
+      objective_disposition: reason === 'completed' || reason === 'cancelled' || reason === 'authorization_revoked'
         || reason === 'permission_denied' ? 'terminal' : 'retryable',
       expected_journal_seq: decision.evaluated_journal_seq,
       expected_journal_hash: decision.evaluated_journal_hash,
     };
-    await this.#fault('before_journal_write:run.terminal');
-    await this.#journal.commitKernelTerminal(this.#terminal, input);
-    await this.#fault('after_journal_sync:run.terminal');
+    await this.#commitDurable('run.terminal', () => this.#journal.commitKernelTerminal(this.#terminal, input));
     return { wake_seq: this.#journal.state.seq, stop_reason: reason, turns };
   }
 
-  async #finishPaused(run: RunRecord, turnId: string, reason: StopReason): Promise<ExecutionResult> {
-    await this.#finishTurn(run, turnId);
-    return { wake_seq: this.#journal.state.seq, stop_reason: reason, turns: this.#journal.state.runs[run.run_id]!.turn_count };
+  async #recoverObjectiveTerminal(run: RunRecord): Promise<ExecutionResult> {
+    if (run.stop_reason === undefined || run.objective_disposition !== 'terminal'
+        || !['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) {
+      throw new Error('sealed terminal Run is not recoverable');
+    }
+    const stopReason = run.stop_reason;
+    await this.#serializeAuthority(() => this.#commitDurable('run.terminal', () => this.#journal.commitKernelTerminal(this.#terminal, {
+      event_id: this.#id('event'), objective_event_id: this.#id('event'),
+      objective_id: run.objective_id, run_id: run.run_id,
+      run_state: run.state as 'completed' | 'failed' | 'blocked' | 'cancelled',
+      objective_state: run.state as 'completed' | 'failed' | 'blocked' | 'cancelled',
+      stop_reason: stopReason, objective_disposition: 'terminal',
+      expected_journal_seq: this.#journal.state.seq,
+      expected_journal_hash: this.#journal.state.hash!,
+    })));
+    return { wake_seq: this.#journal.state.seq, stop_reason: stopReason, turns: run.turn_count };
   }
 
   async #pauseRun(run: RunRecord, requestId: string, reason: string): Promise<void> {
@@ -604,19 +914,22 @@ export class ExecutionKernel implements ExecutionDriver {
     });
   }
 
-  async #projectBlockers(objectiveId: string): Promise<void> {
-    const calls = Object.values(this.#journal.state.kernel_calls_by_call_id);
+  async #projectBlockers(objectiveId: string, runId?: string): Promise<void> {
+    const activeRunId = runId ?? this.#journal.state.objectives[objectiveId]?.active_run_id;
+    const calls = Object.values(this.#journal.state.kernel_calls_by_call_id)
+      .filter((call) => call.objective_id === objectiveId && call.run_id === activeRunId);
     const hasReceipt = (callId: string) => this.#journal.state.command_receipts_by_call_id[callId] !== undefined;
     const pending = calls.filter((call) => !hasReceipt(call.call_id)
       && ['prepared', 'authorized'].includes(call.state)).map((call) => call.call_id).sort();
     const uncertain = calls.filter((call) => !hasReceipt(call.call_id)
       && ['dispatched', 'uncertain'].includes(call.state)).map((call) => call.call_id).sort();
     const approvals = Object.values(this.#journal.state.kernel_approvals_by_id)
-      .filter((approval) => approval.state === 'requested').map((approval) => approval.approval_id).sort();
-    await this.#journal.projectCompletionBlockers(this.#blocker, {
+      .filter((approval) => approval.objective_id === objectiveId && approval.run_id === activeRunId
+        && approval.state === 'requested').map((approval) => approval.approval_id).sort();
+    await this.#commitDurable('completion.blockers_projected', () => this.#journal.projectCompletionBlockers(this.#blocker, {
       event_id: this.#id('event'), objective_id: objectiveId,
       pending_ids: pending, uncertain_ids: uncertain, approval_required_ids: approvals,
-    });
+    }));
   }
 
   #callRecord(
@@ -661,6 +974,27 @@ export class ExecutionKernel implements ExecutionDriver {
       .sort((left, right) => right.journal_seq - left.journal_seq)[0];
   }
 
+  #unfinishedTurn(runId: string): KernelTurnRecordV1 | undefined {
+    return Object.values(this.#journal.state.kernel_turns_by_turn_id)
+      .filter((turn) => turn.run_id === runId
+        && this.#journal.state.turn_progress_by_turn_id[turn.turn_id] === undefined)
+      .sort((left, right) => right.turn_index - left.turn_index)[0];
+  }
+
+  #hasUnresolvedExternal(runId: string): boolean {
+    return Object.values(this.#journal.state.kernel_calls_by_call_id).some((call) =>
+      call.run_id === runId && call.declaration.effect === 'external'
+      && this.#journal.state.command_receipts_by_call_id[call.call_id] === undefined
+      && ['dispatched', 'uncertain'].includes(call.state));
+  }
+
+  #terminationReason(run: RunRecord): 'cancelled' | 'authorization_revoked' | 'deadline_exceeded' {
+    if (run.termination_intent?.action === 'cancel') return 'cancelled';
+    if (run.termination_intent?.action === 'revoke') return 'authorization_revoked';
+    if (run.termination_intent?.action === 'deadline') return 'deadline_exceeded';
+    throw new Error('Run has no termination intent');
+  }
+
   async #appendCall(
     type: string,
     call: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'>,
@@ -678,18 +1012,105 @@ export class ExecutionKernel implements ExecutionDriver {
     scope: 'outcome' | 'command' | 'control' | 'recovery',
     draft: KernelEventDraftV1,
   ): Promise<void> {
-    await this.#fault(`before_journal_write:${String(draft.payload.type)}`);
+    await this.#commitDurable(String(draft.payload.type), () =>
+      this.#journal.commitKernelEvent(handle, scope, draft));
+  }
+
+  async #commitReceipt(
+    port: ExecutionPort,
+    request: Parameters<ExecutionPort['commit_command_receipt']>[0],
+  ): Promise<void> {
+    await this.#commitDurable('command.receipt_committed', () => port.commit_command_receipt(request));
+  }
+
+  async #commitObservation(port: ExecutionPort, callId: string): Promise<void> {
+    await this.#commitDurable('observation.receipt_committed', () =>
+      port.commit_observation({ version: 1, call_id: callId }));
+  }
+
+  async #commitDurable<T>(type: string, write: () => Promise<T>): Promise<T> {
     try {
-      await this.#journal.commitKernelEvent(handle, scope, draft);
+      await this.#fault(`before_journal_write:${type}`);
+      const result = await write();
+      await this.#fault(`after_journal_sync:${type}`);
+      return result;
     } catch (error) {
       this.#poisoned = error;
       throw error;
     }
-    await this.#fault(`after_journal_sync:${String(draft.payload.type)}`);
   }
 
   async #fault(point: KernelFaultPoint): Promise<void> {
     await this.#faultHook?.(point);
+  }
+
+  async #serializeAuthority<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.#authorityQueue.then(task);
+    this.#authorityQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  async #dispatchFenceStop(
+    runId: string,
+    expectedEpoch: number,
+    allowUncertain = false,
+  ): Promise<StopReason | undefined> {
+    let run = this.#journal.state.runs[runId];
+    if (run === undefined) throw new Error(`unknown run ${runId}`);
+    if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+      await this.#commitDeadlineNow(run);
+      run = this.#journal.state.runs[runId]!;
+    }
+    if ((run.state === 'running' || allowUncertain && run.state === 'uncertain')
+        && run.authorization_epoch === expectedEpoch
+        && run.termination_intent === undefined) return undefined;
+    if (run.termination_intent?.action === 'cancel') return 'cancelled';
+    if (run.termination_intent?.action === 'revoke') return 'authorization_revoked';
+    if (run.termination_intent?.action === 'deadline') return 'deadline_exceeded';
+    if (run.state === 'paused') return 'yielded';
+    if (run.state === 'uncertain') return 'command_uncertain';
+    return 'authorization_revoked';
+  }
+
+  async #commitDeadlineNow(run: RunRecord): Promise<void> {
+    await this.#commitControlRequestNow({
+      version: 1, run_id: run.run_id, request_id: `deadline:${run.run_id}`,
+      reason: `run deadline reached at ${run.deadline_at}`,
+    }, 'deadline', true);
+  }
+
+  #timeOperation<T>(
+    operation: KernelTimedOperation,
+    run: RunRecord,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const remaining = Date.parse(run.deadline_at) - Date.parse(this.#canonicalNow());
+    return this.#runWithTimeout(operation, Math.max(1, remaining), task);
+  }
+
+  #validateGrant(
+    grant: AuthorizationGrant,
+    call: ProposedCall,
+    envelope: InvocationEnvelopeV1,
+  ): NonNullable<KernelCallRecordV1['grant_proof']> {
+    if (grant.call_id !== call.id || grant.call_id !== envelope.call_id) {
+      throw new Error('authorization grant call binding mismatch');
+    }
+    if (typeof grant.policy_epoch !== 'string' || grant.policy_epoch.trim() === '') {
+      throw new Error('authorization grant policy_epoch must be non-empty');
+    }
+    if (typeof grant.token !== 'string' || grant.token.trim() === '') {
+      throw new Error('authorization grant token must be non-empty');
+    }
+    const deadline = Date.parse(grant.deadline_at);
+    if (!Number.isFinite(deadline) || new Date(deadline).toISOString() !== grant.deadline_at
+        || grant.deadline_at !== envelope.deadline_at) {
+      throw new Error('authorization grant deadline must match the invocation envelope');
+    }
+    return immutableClone({
+      call_id: grant.call_id, policy_epoch: grant.policy_epoch, deadline_at: grant.deadline_at,
+      token_sha256: createHash('sha256').update(grant.token, 'utf8').digest('hex'),
+    });
   }
 
   #deadlineReached(run: RunRecord): boolean {
@@ -715,6 +1136,20 @@ export class ExecutionKernel implements ExecutionDriver {
     if (this.#poisoned !== undefined) throw this.#poisoned;
   }
 }
+
+const defaultTimeoutRunner: KernelTimeoutRunner = async (operation, timeoutMs, task) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`operation timeout: ${operation}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

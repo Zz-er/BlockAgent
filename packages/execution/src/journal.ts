@@ -286,6 +286,39 @@ export class ExecutionJournal {
         throw new Error('Kernel terminal cursor compare-and-swap failed');
       }
       const fingerprint = kernelHandleScope(handle, 'terminal').authority_fingerprint_sha256;
+      const existingRun = this.state.runs[snapshot.run_id];
+      const existingObjective = this.state.objectives[snapshot.objective_id];
+      if (existingRun !== undefined && ['completed', 'failed', 'blocked', 'cancelled'].includes(existingRun.state)) {
+        if (existingObjective?.terminal_run_id !== existingRun.run_id) {
+          throw new Error('terminal recovery binding does not match the sealed Run');
+        }
+        const objectiveIsTerminal = ['completed', 'failed', 'blocked', 'cancelled']
+          .includes(existingObjective.state);
+        if (objectiveIsTerminal) {
+          if (existingObjective.state !== existingRun.state) {
+            throw new Error('terminal recovery binding does not match the sealed Run');
+          }
+          return Object.freeze([]);
+        }
+        if (existingRun.objective_disposition !== 'terminal'
+            || existingRun.stop_reason !== snapshot.stop_reason
+            || existingRun.state !== snapshot.run_state
+            || snapshot.objective_disposition !== 'terminal'
+            || snapshot.objective_state !== existingRun.state) {
+          throw new Error('terminal recovery input conflicts with durable Run terminal');
+        }
+        const objectiveEvent = await this.append({
+          format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+          seq: this.state.seq + 1, event_id: snapshot.objective_event_id,
+          aggregate_id: snapshot.objective_id, causation_id: snapshot.run_id,
+          payload: {
+            type: 'objective.terminal', objective_id: snapshot.objective_id,
+            state: snapshot.objective_state, authority_fingerprint_sha256: fingerprint,
+          },
+          previous_hash: this.state.hash,
+        });
+        return Object.freeze([objectiveEvent]);
+      }
       const runEvent = await this.append({
         format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
         seq: this.state.seq + 1, event_id: snapshot.event_id,
