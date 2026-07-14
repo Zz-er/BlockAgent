@@ -3,7 +3,12 @@ import { describe, expect, it } from 'vitest';
 import type { CompletionRequirementV1, ObjectiveAdmissionV1 } from '@block-agent/core/runtime/execution_contract.js';
 import { CompletionEvidenceAttestor, CompletionGate } from '../src/completion.js';
 import { createEvidenceAttestationAuthority, issueEvidenceVerifierHandle } from '../src/evidence_authority.js';
-import { createKernelExecutionAuthority, issueKernelBlockerProjectionHandle } from '../src/kernel_authority.js';
+import {
+  createKernelExecutionAuthority,
+  issueKernelBlockerProjectionHandle,
+  issueKernelOutcomeHandle,
+  issueKernelTerminalHandle,
+} from '../src/kernel_authority.js';
 import { ExecutionJournal } from '../src/journal.js';
 import { createObservationAppendAuthority, observationAuthoritySnapshot } from '../src/observation_authority.js';
 import { EXECUTION_FORMAT_VERSION, type RunRecord } from '../src/model.js';
@@ -82,10 +87,11 @@ async function setup(
     started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
     ...(options.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: options.delivery_binding_ref }),
   };
-  await journal.appendEvent({
-    format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
+  const outcome = issueKernelOutcomeHandle(kernel);
+  const terminal = issueKernelTerminalHandle(kernel);
+  await journal.commitKernelEvent(outcome, 'outcome', {
     event_id: 'run-event', aggregate_id: 'objective-1', causation_id: 'trigger-1',
-    payload: { type: 'run.started', run }, previous_hash: 'hash-1',
+    payload: { type: 'run.started', run },
   });
   await journal.appendAuthoritativeEvent(observation, {
     format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 3,
@@ -107,7 +113,7 @@ async function setup(
     create_event_id: () => `attestation-${++event}`,
   });
   const blocker = issueKernelBlockerProjectionHandle(kernel);
-  return { journal, attestor, blocker, evidence, kernel };
+  return { journal, attestor, blocker, evidence, kernel, outcome, terminal };
 }
 
 async function attest(context: Awaited<ReturnType<typeof setup>>, requirementId = 'verification', evidenceId = 'evidence-1') {
@@ -243,11 +249,12 @@ describe('durable CompletionGate correction', () => {
   it('requires evidence from the current active Run', async () => {
     const context = await setup();
     await attest(context);
-    await context.journal.appendEvent({
-      format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 5,
-      event_id: 'terminal-run-1', aggregate_id: 'objective-1', causation_id: 'run-1',
-      payload: { type: 'run.terminal', run_id: 'run-1', state: 'failed', stop_reason: 'provider_failed', objective_disposition: 'retryable' },
-      previous_hash: 'hash-4',
+    await context.journal.commitKernelTerminal(context.terminal, {
+      event_id: 'terminal-run-1', objective_event_id: 'unused-objective-terminal',
+      objective_id: 'objective-1', run_id: 'run-1', run_state: 'failed', objective_state: 'failed',
+      stop_reason: 'provider_failed', objective_disposition: 'retryable',
+      expected_journal_seq: context.journal.state.seq,
+      expected_journal_hash: context.journal.state.hash!,
     });
     await context.journal.admit({
       version: 1, delivery_dedupe_key: 'delivery-2', canonical_subject: SUBJECT, source_revision: 4,
@@ -258,10 +265,9 @@ describe('durable CompletionGate correction', () => {
       authorization_epoch: 0, turn_count: 0, command_count: 0,
       started_at: '2026-07-14T01:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
     };
-    await context.journal.appendEvent({
-      format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 7,
+    await context.journal.commitKernelEvent(context.outcome, 'outcome', {
       event_id: 'run-2-event', aggregate_id: 'objective-1', causation_id: 'trigger-2',
-      payload: { type: 'run.started', run: run2 }, previous_hash: 'hash-6',
+      payload: { type: 'run.started', run: run2 },
     });
     await clearBlockers(context, 'blockers-run-2');
     expect(new CompletionGate(context.journal).evaluate('objective-1')).toMatchObject({

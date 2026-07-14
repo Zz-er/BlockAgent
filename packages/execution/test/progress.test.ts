@@ -11,6 +11,7 @@ import {
 } from '../src/evidence_authority.js';
 import {
   createKernelExecutionAuthority,
+  issueKernelOutcomeHandle,
   issueKernelProgressFinalizerHandle,
   issueKernelTurnFinishHandle,
 } from '../src/kernel_authority.js';
@@ -105,16 +106,12 @@ async function setup(kind: ProgressEvidenceKindV1 = 'external_version', jsonlRoo
     authorization_epoch: 0, turn_count: 0, command_count: 0,
     started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
   };
-  const append = journal instanceof JsonlExecutionJournal
-    ? journal.append.bind(journal)
-    : journal.appendEvent.bind(journal);
   const appendAuthoritative = journal instanceof JsonlExecutionJournal
     ? journal.append_authoritative.bind(journal)
     : journal.appendAuthoritativeEvent.bind(journal);
-  await append({
-    format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
+  await journal.commitKernelEvent(issueKernelOutcomeHandle(kernel), 'outcome', {
     event_id: 'run-event', aggregate_id: 'objective-1', causation_id: 'trigger-1',
-    payload: { type: 'run.started', run }, previous_hash: journal.state.hash,
+    payload: { type: 'run.started', run },
   });
   await appendAuthoritative(observation, {
     format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 3,

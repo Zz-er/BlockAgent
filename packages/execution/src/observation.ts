@@ -10,6 +10,7 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 
 import type { JsonlExecutionJournal } from './jsonl_journal.js';
+import type { ExecutionJournal } from './journal.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import {
   EXECUTION_FORMAT_VERSION,
@@ -146,7 +147,7 @@ function commandCommitReceipt(
 }
 
 export interface DurableObservationCommitterOptions {
-  journal: JsonlExecutionJournal;
+  journal: ExecutionJournal | JsonlExecutionJournal;
   authority: ObservationAppendAuthority;
   create_event_id: () => string;
   max_observation_bytes?: number;
@@ -154,7 +155,7 @@ export interface DurableObservationCommitterOptions {
 }
 
 export class DurableObservationCommitter implements ObservationCommitPort {
-  readonly #journal: JsonlExecutionJournal;
+  readonly #journal: ExecutionJournal | JsonlExecutionJournal;
   readonly #authority: ObservationAppendAuthority;
   readonly #createEventId: () => string;
   readonly #maxBytes: number;

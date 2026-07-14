@@ -685,6 +685,22 @@ export class AgentRuntime implements ExecutionPort {
     const snapshot = this.ops.snapshot();
     const rendered = await this.renderer.render(snapshot);
     const prompt = projection === undefined ? rendered : withGenerationProjection(rendered, projection);
+    if (input.commit_context !== undefined) {
+      const serializedPrompt = JSON.stringify(prompt.segments.map((segment) => ({
+        tier: segment.tier,
+        rendered: segment.rendered,
+        cache_boundary: segment.cache_boundary,
+      })));
+      await input.commit_context({
+        version: 1,
+        run_id: input.run_id,
+        turn_id: input.turn_id,
+        content_sha256: createHash('sha256').update(serializedPrompt, 'utf8').digest('hex'),
+        content_bytes: Buffer.byteLength(serializedPrompt, 'utf8'),
+        projection_sha256: projection?.sha256 ?? createHash('sha256').update('', 'utf8').digest('hex'),
+        storage: 'deferred_blob_v1',
+      });
+    }
     this.pending_feedback = null;
     const renderTelemetry = this.turnTelemetry(prompt);
 
@@ -761,6 +777,12 @@ export class AgentRuntime implements ExecutionPort {
     _envelope: InvocationEnvelopeV1,
   ): Promise<AuthorizationOutcome> {
     throw managedExecutionUnavailable();
+  }
+
+  async describe_command(call: ProposedCall): Promise<import('../app/types.js').ManagedCommandDeclaration> {
+    const declaration = this.ops.describe_managed(call.name);
+    if (declaration === null) throw new Error(`no managed command: ${call.name}`);
+    return structuredClone(declaration);
   }
 
   async execute_command(

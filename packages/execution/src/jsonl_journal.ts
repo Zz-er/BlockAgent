@@ -16,7 +16,12 @@ import type {
 } from '@block-agent/core/runtime/execution_contract.js';
 
 import { ExecutionJournal } from './journal.js';
-import type { AuthoritativeEvidenceEventDraftV1, ExecutionIdKind } from './journal.js';
+import type {
+  AuthoritativeEvidenceEventDraftV1,
+  ExecutionIdKind,
+  KernelEventDraftV1,
+  KernelTerminalCommitV1,
+} from './journal.js';
 import {
   EXECUTION_FORMAT_VERSION,
   createExecutionState,
@@ -41,6 +46,8 @@ import {
   type KernelExecutionAuthority,
   type KernelProgressFinalizerHandle,
   type KernelTurnFinishHandle,
+  type KernelScopedHandle,
+  type KernelHandleKind,
 } from './kernel_authority.js';
 import type {
   ExecutionEventEnvelopeV1,
@@ -359,6 +366,37 @@ export class JsonlExecutionJournal {
       verifier,
       snapshot,
     ));
+  }
+
+  commitKernelEvent(
+    handle: KernelScopedHandle,
+    expectedScope: KernelHandleKind,
+    draft: KernelEventDraftV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let snapshot: KernelEventDraftV1;
+    try {
+      this.assertAuthoritative();
+      if (!kernelHandleMatchesAuthority(handle, this.#kernelAuthority, expectedScope)) {
+        throw new Error(`Kernel ${expectedScope} handle does not belong to this Journal authority`);
+      }
+      snapshot = immutableClone(draft);
+    } catch (error) { return Promise.reject(error); }
+    return this.enqueue(() => this.#journal.commitKernelEvent(handle, expectedScope, snapshot));
+  }
+
+  commitKernelTerminal(
+    handle: KernelScopedHandle,
+    input: KernelTerminalCommitV1,
+  ): Promise<readonly ExecutionEventEnvelopeV1[]> {
+    let snapshot: KernelTerminalCommitV1;
+    try {
+      this.assertAuthoritative();
+      if (!kernelHandleMatchesAuthority(handle, this.#kernelAuthority, 'terminal')) {
+        throw new Error('Kernel terminal handle does not belong to this Journal authority');
+      }
+      snapshot = immutableClone(input);
+    } catch (error) { return Promise.reject(error); }
+    return this.enqueue(() => this.#journal.commitKernelTerminal(handle, snapshot));
   }
 
   commitTurnFinished(

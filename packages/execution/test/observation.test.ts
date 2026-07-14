@@ -27,6 +27,12 @@ import {
   createObservationAppendAuthority,
   type ObservationAppendAuthority,
 } from '../src/observation_authority.js';
+import {
+  createKernelExecutionAuthority,
+  issueKernelOutcomeHandle,
+  type KernelExecutionAuthority,
+  type KernelOutcomeHandle,
+} from '../src/kernel_authority.js';
 import { EXECUTION_FORMAT_VERSION } from '../src/model.js';
 import type {
   CommandReceiptRecordV1,
@@ -38,6 +44,8 @@ import type {
 
 const roots: string[] = [];
 const authorityByJournal = new WeakMap<JsonlExecutionJournal, ObservationAppendAuthority>();
+const outcomeByJournal = new WeakMap<JsonlExecutionJournal, KernelOutcomeHandle>();
+const kernelByJournal = new WeakMap<JsonlExecutionJournal, KernelExecutionAuthority>();
 
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -157,19 +165,32 @@ async function open(
       ? {}
       : { host_credential_denylist: authorityOptions.credentials }),
   });
+  const kernel = createKernelExecutionAuthority({
+    authority_id: 'observation-kernel', authority_version: 1,
+    semantics_sha256: '9'.repeat(64),
+  });
   const journal = await JsonlExecutionJournal.open(root, {
     journal_id: 'journal-1',
     create_id: ids(),
     io,
     observation_authority: authority,
+    kernel_authority: kernel,
   });
   authorityByJournal.set(journal, authority);
+  outcomeByJournal.set(journal, issueKernelOutcomeHandle(kernel));
+  kernelByJournal.set(journal, kernel);
   return journal;
 }
 
 function authorityOf(journal: JsonlExecutionJournal): ObservationAppendAuthority {
   const authority = authorityByJournal.get(journal);
   if (authority === undefined) throw new Error('test journal authority is unavailable');
+  return authority;
+}
+
+function kernelOf(journal: JsonlExecutionJournal): KernelExecutionAuthority {
+  const authority = kernelByJournal.get(journal);
+  if (authority === undefined) throw new Error('test Kernel authority is unavailable');
   return authority;
 }
 
@@ -203,9 +224,12 @@ async function seedRun(journal: JsonlExecutionJournal): Promise<void> {
     source_revision: 1,
     completion_contract: { version: 1, mode: 'task', requirements: [] },
   });
-  await journal.append(event(
-    journal, { type: 'run.started', run: RUN }, 'event-run', 'objective-1', 'trigger-1',
-  ));
+  const outcome = outcomeByJournal.get(journal);
+  if (outcome === undefined) throw new Error('test Kernel outcome handle is unavailable');
+  await journal.commitKernelEvent(outcome, 'outcome', {
+    event_id: 'event-run', aggregate_id: 'objective-1', causation_id: 'trigger-1',
+    payload: { type: 'run.started', run: RUN },
+  });
 }
 
 async function seedCommand(journal: JsonlExecutionJournal, command = COMMAND): Promise<void> {
@@ -703,11 +727,13 @@ describe('observation serialization and replay authority', () => {
     await seedCommand(source);
     await committer(source).commit_observation(request());
     const initialEvents = source.events;
+    const kernel = kernelOf(source);
     await source.close();
 
     expect(() => new ExecutionJournal({
       journal_id: 'journal-1', create_id: ids(), hash_event: () => 'unused',
       initial_events: initialEvents,
+      kernel_authority: kernel,
       ...(authority === undefined ? {} : { observation_authority: authority }),
     })).toThrow(expected);
   });
@@ -754,13 +780,14 @@ describe('observation serialization and replay authority', () => {
     const source = await open(root);
     await seedCommand(source);
     const authority = authorityOf(source);
+    const kernel = kernelOf(source);
     const initialEvents = source.events;
     const stored = source.state.command_receipts_by_call_id['call-1']!;
     const { command_receipt_event_id: _eventId, journal_seq: _seq, ...record } = stored;
     await source.close();
     const direct = new ExecutionJournal({
       journal_id: 'journal-1', create_id: ids(), hash_event: () => 'hash-next',
-      initial_events: initialEvents, observation_authority: authority,
+      initial_events: initialEvents, observation_authority: authority, kernel_authority: kernel,
     });
     let reads = 0;
     const payload = {
@@ -868,6 +895,7 @@ describe('observation serialization and replay authority', () => {
     const root = await tempRoot();
     const journal = await open(root);
     await seedCommand(journal);
+    const kernel = kernelOf(journal);
     await journal.close();
     const mismatched = createObservationAppendAuthority({
       managed_declarations: {
@@ -878,6 +906,7 @@ describe('observation serialization and replay authority', () => {
     await expect(JsonlExecutionJournal.open(root, {
       journal_id: 'journal-1', create_id: ids(), io: testIo(),
       observation_authority: mismatched,
+      kernel_authority: kernel,
     })).rejects.toThrow('does not match observation authority');
   });
 

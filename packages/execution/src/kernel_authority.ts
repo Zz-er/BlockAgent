@@ -8,11 +8,21 @@ declare const kernelBrand: unique symbol;
 declare const turnBrand: unique symbol;
 declare const blockerBrand: unique symbol;
 declare const progressBrand: unique symbol;
+declare const outcomeBrand: unique symbol;
+declare const commandBrand: unique symbol;
+declare const controlBrand: unique symbol;
+declare const recoveryBrand: unique symbol;
+declare const terminalBrand: unique symbol;
 
 export interface KernelExecutionAuthority { readonly [kernelBrand]: true }
 export interface KernelTurnFinishHandle { readonly [turnBrand]: true }
 export interface KernelBlockerProjectionHandle { readonly [blockerBrand]: true }
 export interface KernelProgressFinalizerHandle { readonly [progressBrand]: true }
+export interface KernelOutcomeHandle { readonly [outcomeBrand]: true }
+export interface KernelCommandHandle { readonly [commandBrand]: true }
+export interface KernelControlHandle { readonly [controlBrand]: true }
+export interface KernelRecoveryHandle { readonly [recoveryBrand]: true }
+export interface KernelTerminalHandle { readonly [terminalBrand]: true }
 
 export interface KernelExecutionAuthorityOptions {
   readonly authority_id: string;
@@ -25,8 +35,12 @@ export interface KernelAuthoritySnapshotV1 extends KernelExecutionAuthorityOptio
   readonly fingerprint_sha256: string;
 }
 
-type KernelHandleKind = 'turn' | 'blocker' | 'progress';
-type KernelScopedHandle = KernelTurnFinishHandle | KernelBlockerProjectionHandle | KernelProgressFinalizerHandle;
+export type KernelHandleKind =
+  | 'turn' | 'blocker' | 'progress' | 'outcome' | 'command' | 'control' | 'recovery' | 'terminal';
+export type KernelScopedHandle =
+  | KernelTurnFinishHandle | KernelBlockerProjectionHandle | KernelProgressFinalizerHandle
+  | KernelOutcomeHandle | KernelCommandHandle | KernelControlHandle | KernelRecoveryHandle
+  | KernelTerminalHandle;
 interface HandleRecord { readonly authority: KernelExecutionAuthority; readonly kind: KernelHandleKind }
 const roots = new WeakMap<object, KernelAuthoritySnapshotV1>();
 const handles = new WeakMap<object, HandleRecord>();
@@ -73,6 +87,23 @@ export function issueKernelProgressFinalizerHandle(
   return token as unknown as KernelProgressFinalizerHandle;
 }
 
+function issueScoped<T>(authority: KernelExecutionAuthority, kind: KernelHandleKind): T {
+  rootSnapshot(authority);
+  const token = opaque(); handles.set(token, { authority, kind });
+  return token as unknown as T;
+}
+
+export const issueKernelOutcomeHandle = (authority: KernelExecutionAuthority): KernelOutcomeHandle =>
+  issueScoped<KernelOutcomeHandle>(authority, 'outcome');
+export const issueKernelCommandHandle = (authority: KernelExecutionAuthority): KernelCommandHandle =>
+  issueScoped<KernelCommandHandle>(authority, 'command');
+export const issueKernelControlHandle = (authority: KernelExecutionAuthority): KernelControlHandle =>
+  issueScoped<KernelControlHandle>(authority, 'control');
+export const issueKernelRecoveryHandle = (authority: KernelExecutionAuthority): KernelRecoveryHandle =>
+  issueScoped<KernelRecoveryHandle>(authority, 'recovery');
+export const issueKernelTerminalHandle = (authority: KernelExecutionAuthority): KernelTerminalHandle =>
+  issueScoped<KernelTerminalHandle>(authority, 'terminal');
+
 export function kernelAuthoritySnapshot(
   authority: KernelExecutionAuthority,
 ): KernelAuthoritySnapshotV1 {
@@ -105,7 +136,24 @@ export function isManagedKernelEvent(
 ): boolean {
   return event.payload.type === 'turn.finished'
     || event.payload.type === 'completion.blockers_projected'
-    || event.payload.type === 'turn.progress_finished';
+    || event.payload.type === 'turn.progress_finished'
+    || event.payload.type === 'run.started'
+    || event.payload.type === 'turn.started'
+    || event.payload.type === 'turn.context_committed'
+    || event.payload.type === 'turn.outcome_committed'
+    || event.payload.type === 'command.prepared'
+    || event.payload.type === 'command.authorized'
+    || event.payload.type === 'command.dispatched'
+    || event.payload.type === 'command.uncertain'
+    || event.payload.type === 'command.skipped'
+    || event.payload.type === 'command.recovery_dispatched'
+    || event.payload.type === 'command.reconcile_started'
+    || event.payload.type === 'command.recovery_uncertain'
+    || event.payload.type === 'approval.requested'
+    || event.payload.type === 'approval.resolved'
+    || event.payload.type === 'kernel.control_committed'
+    || event.payload.type === 'run.terminal'
+    || event.payload.type === 'objective.terminal';
 }
 
 export function assertKernelEventMatchesAuthority(
@@ -114,21 +162,42 @@ export function assertKernelEventMatchesAuthority(
 ): void {
   if (!isManagedKernelEvent(event)) return;
   if (authority === undefined) throw new Error('Kernel managed event requires Kernel authority');
-  const payload = event.payload as
-    | { type: 'turn.finished'; turn: { authority_fingerprint_sha256: string } }
-    | { type: 'completion.blockers_projected'; blockers: { authority_fingerprint_sha256: string } }
-    | { type: 'turn.progress_finished'; progress: { authority_fingerprint_sha256: string } };
-  const fingerprint = payload.type === 'turn.finished'
-    ? payload.turn.authority_fingerprint_sha256
-    : payload.type === 'completion.blockers_projected'
-      ? payload.blockers.authority_fingerprint_sha256
-      : payload.progress.authority_fingerprint_sha256;
-  const expectedScope: KernelHandleKind = payload.type === 'turn.finished'
-    ? 'turn'
-    : payload.type === 'completion.blockers_projected' ? 'blocker' : 'progress';
+  const payload = event.payload as any;
+  const expectedScope = scopeForEvent(payload.type);
+  const fingerprint = payload.type === 'turn.finished' ? payload.turn.authority_fingerprint_sha256
+    : payload.type === 'completion.blockers_projected' ? payload.blockers.authority_fingerprint_sha256
+      : payload.type === 'turn.progress_finished' ? payload.progress.authority_fingerprint_sha256
+        : payload.type === 'turn.context_committed' ? payload.context.authority_fingerprint_sha256
+          : payload.type === 'approval.requested' || payload.type === 'approval.resolved'
+            ? payload.approval.authority_fingerprint_sha256
+            : payload.type === 'kernel.control_committed' ? payload.control.authority_fingerprint_sha256
+              : payload.type.startsWith('command.') ? payload.call.authority_fingerprint_sha256
+                : payload.type.startsWith('turn.') ? payload.turn.authority_fingerprint_sha256
+                  : payload.authority_fingerprint_sha256;
   if (fingerprint !== scopeFingerprint(rootSnapshot(authority), expectedScope)) {
     throw new Error('Kernel managed event authority fingerprint mismatch');
   }
+}
+
+export function kernelScopeFingerprint(
+  handle: KernelScopedHandle,
+  expected: KernelHandleKind,
+): string {
+  return kernelHandleScope(handle, expected).authority_fingerprint_sha256;
+}
+
+export function scopeForEvent(type: string): KernelHandleKind {
+  if (type === 'turn.finished') return 'turn';
+  if (type === 'completion.blockers_projected') return 'blocker';
+  if (type === 'turn.progress_finished') return 'progress';
+  if (type === 'run.started' || type === 'turn.started' || type === 'turn.context_committed'
+      || type === 'turn.outcome_committed') return 'outcome';
+  if (type === 'command.recovery_dispatched' || type === 'command.reconcile_started'
+      || type === 'command.recovery_uncertain') return 'recovery';
+  if (type.startsWith('command.') || type.startsWith('approval.')) return 'command';
+  if (type === 'kernel.control_committed') return 'control';
+  if (type === 'run.terminal' || type === 'objective.terminal') return 'terminal';
+  throw new Error(`unsupported Kernel managed event type ${type}`);
 }
 
 function scopeFingerprint(snapshot: KernelAuthoritySnapshotV1, kind: KernelHandleKind): string {

@@ -107,7 +107,7 @@ describe('execution event compatibility and envelope validation', () => {
 
   it.each([
     ['unknown major', { major: 2, minor: 0 }],
-    ['unsupported future minor', { major: 1, minor: 5 }],
+    ['unsupported future minor', { major: 1, minor: 6 }],
     ['malformed minor', { major: 1, minor: null }],
   ])('fails closed for an %s format', async (_name, format_version) => {
     const executionJournal = journal();

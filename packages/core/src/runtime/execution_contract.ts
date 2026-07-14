@@ -1,4 +1,5 @@
 import type { CacheTier, WakeResult } from '../core/types.js';
+import type { ManagedCommandDeclaration } from '../app/types.js';
 
 export interface ObjectiveSubjectV1 {
   authority: string;
@@ -44,6 +45,17 @@ export interface GenerateTurnInput {
   admission_id: string;
   run_id: string;
   turn_id: string;
+  commit_context?: (context: GenerationContextCommitV1) => Promise<void>;
+}
+
+export interface GenerationContextCommitV1 {
+  readonly version: 1;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly content_sha256: string;
+  readonly content_bytes: number;
+  readonly projection_sha256: string;
+  readonly storage: 'deferred_blob_v1';
 }
 
 export interface ProposedCall {
@@ -162,6 +174,7 @@ export interface ObservationCommitPort {
 
 export interface ExecutionPort {
   generate_turn(input: GenerateTurnInput): Promise<ProposedTurn>;
+  describe_command(call: ProposedCall): Promise<ManagedCommandDeclaration>;
   authorize_command(
     call: ProposedCall,
     envelope: InvocationEnvelopeV1,

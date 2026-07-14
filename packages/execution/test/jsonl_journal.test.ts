@@ -146,7 +146,7 @@ describe('JsonlExecutionJournal append and replay', () => {
       event_id: 'event-invalid',
       aggregate_id: 'objective-invalid',
       causation_id: 'cause-invalid',
-      payload: { type: 'objective.terminal', objective_id: 'objective-invalid', state: 'failed' },
+      payload: { type: 'trigger.accepted' } as never,
       previous_hash: null,
     })).rejects.toThrow('does not follow cursor');
 

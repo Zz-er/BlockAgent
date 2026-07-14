@@ -449,8 +449,16 @@ export type RuntimeStopReason =
   | 'completed'
   | 'yielded'
   | 'max_turns'
+  | 'max_commands'
+  | 'deadline_exceeded'
   | 'no_progress'
   | 'approval_required'
+  | 'command_uncertain'
+  | 'delivery_failed'
+  | 'permission_denied'
+  | 'authorization_revoked'
+  | 'cancelled'
+  | 'recovery_failed'
   | 'provider_failed'
   | 'internal_error';
 
@@ -591,6 +599,10 @@ export interface Operations {
     envelope: import('../runtime/execution_contract.js').InvocationEnvelopeV1,
     invoker_ctx: InvokerContext,
   ): Promise<import('../runtime/execution_contract.js').InvocationOutcome>;
+
+  describe_managed(
+    full_name: string,
+  ): import('../app/types.js').ManagedCommandDeclaration | null;
 
   reconcile_managed(
     full_name: string,

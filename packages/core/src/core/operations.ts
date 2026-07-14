@@ -322,6 +322,10 @@ export class Operations implements OperationsContract {
   }
 
   /** Policy-gated entry for explicit managed registrations. Never calls legacy route(). */
+  describe_managed(full_name: string): import('../app/types.js').ManagedCommandDeclaration | null {
+    return this.registry.resolve_managed(full_name);
+  }
+
   async invoke_managed(
     full_name: string,
     args: unknown,

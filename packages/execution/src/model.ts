@@ -5,11 +5,15 @@ import type {
   ObjectiveAdmissionV1,
   ObjectiveSubjectV1,
   InvocationEnvelopeV1,
+  ProposedCall,
+  ProposedTurn,
+  AuthorizationGrant,
+  GenerationContextCommitV1,
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 4 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 5 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -100,6 +104,7 @@ export interface TriggerAcceptedEvent {
 export interface RunStartedEvent {
   type: 'run.started';
   run: RunRecord;
+  authority_fingerprint_sha256?: string;
 }
 
 export interface RunTerminalEvent {
@@ -108,12 +113,14 @@ export interface RunTerminalEvent {
   state: Extract<RunState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
   stop_reason: StopReason;
   objective_disposition: 'terminal' | 'retryable';
+  authority_fingerprint_sha256?: string;
 }
 
 export interface ObjectiveTerminalEvent {
   type: 'objective.terminal';
   objective_id: string;
   state: Extract<ObjectiveState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
+  authority_fingerprint_sha256?: string;
 }
 
 export interface CommandReceiptRecordV1 {
@@ -303,6 +310,85 @@ export interface CompletionBlockersProjectedEvent {
   readonly blockers: CompletionBlockerProjectionEventV1;
 }
 
+export interface KernelTurnRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly turn_index: number;
+  readonly state: 'started' | 'outcome_committed';
+  readonly outcome?: ProposedTurn;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface KernelTurnContextRecordV1 extends GenerationContextCommitV1 {
+  readonly objective_id: string;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface KernelCallRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly call_id: string;
+  readonly ordinal: number;
+  readonly call: ProposedCall;
+  readonly declaration: ManagedCommandDeclaration;
+  readonly envelope: InvocationEnvelopeV1;
+  readonly state: 'prepared' | 'authorized' | 'approval_required' | 'dispatched' | 'uncertain' | 'skipped';
+  readonly attempt: number;
+  readonly authorization_epoch: number;
+  readonly grant?: AuthorizationGrant;
+  readonly approval_id?: string;
+  readonly reason?: string;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface KernelApprovalRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly call_id: string;
+  readonly approval_id: string;
+  readonly state: 'requested' | 'approved' | 'denied';
+  readonly reason?: string;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface KernelControlRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly request_id: string;
+  readonly action: 'pause' | 'resume' | 'cancel' | 'revoke' | 'deadline' | 'reconcile';
+  readonly reason?: string;
+  readonly authorization_epoch: number;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
+export interface KernelTurnStartedEvent { readonly type: 'turn.started'; readonly turn: KernelTurnRecordV1 }
+export interface KernelTurnContextCommittedEvent { readonly type: 'turn.context_committed'; readonly context: KernelTurnContextRecordV1 }
+export interface KernelTurnOutcomeCommittedEvent { readonly type: 'turn.outcome_committed'; readonly turn: KernelTurnRecordV1 }
+export interface KernelCommandEvent {
+  readonly type:
+    | 'command.prepared' | 'command.authorized' | 'command.dispatched'
+    | 'command.uncertain' | 'command.skipped'
+    | 'command.recovery_dispatched' | 'command.reconcile_started'
+    | 'command.recovery_uncertain';
+  readonly call: KernelCallRecordV1;
+}
+export interface KernelApprovalEvent {
+  readonly type: 'approval.requested' | 'approval.resolved';
+  readonly approval: KernelApprovalRecordV1;
+}
+export interface KernelControlEvent { readonly type: 'kernel.control_committed'; readonly control: KernelControlRecordV1 }
+
 export type ExecutionEventV1 =
   | ObjectiveAdmittedEvent
   | TriggerAcceptedEvent
@@ -315,7 +401,13 @@ export type ExecutionEventV1 =
   | ProgressEvidenceAttestedEvent
   | TurnProgressFinishedEvent
   | TurnFinishedEvent
-  | CompletionBlockersProjectedEvent;
+  | CompletionBlockersProjectedEvent
+  | KernelTurnStartedEvent
+  | KernelTurnContextCommittedEvent
+  | KernelTurnOutcomeCommittedEvent
+  | KernelCommandEvent
+  | KernelApprovalEvent
+  | KernelControlEvent;
 
 export interface ExecutionEventEnvelopeV1 {
   format_version: typeof EXECUTION_FORMAT_VERSION;
@@ -357,6 +449,11 @@ export interface ExecutionState {
   finished_turns_by_turn_id: Readonly<Record<string, TurnFinishedRecordV1>>;
   completion_blockers_by_objective_id:
     Readonly<Record<string, CommittedCompletionBlockerProjectionV1>>;
+  kernel_turns_by_turn_id: Readonly<Record<string, KernelTurnRecordV1>>;
+  kernel_context_by_turn_id: Readonly<Record<string, KernelTurnContextRecordV1>>;
+  kernel_calls_by_call_id: Readonly<Record<string, KernelCallRecordV1>>;
+  kernel_approvals_by_id: Readonly<Record<string, KernelApprovalRecordV1>>;
+  kernel_controls_by_request_id: Readonly<Record<string, KernelControlRecordV1>>;
 }
 
 export function createExecutionState(): ExecutionState {
@@ -385,6 +482,11 @@ export function createExecutionState(): ExecutionState {
     no_progress_threshold_seq_by_run_id: {},
     finished_turns_by_turn_id: {},
     completion_blockers_by_objective_id: {},
+    kernel_turns_by_turn_id: {},
+    kernel_context_by_turn_id: {},
+    kernel_calls_by_call_id: {},
+    kernel_approvals_by_id: {},
+    kernel_controls_by_request_id: {},
   });
 }
 
@@ -1062,9 +1164,10 @@ function reduceRunStarted(
   const payload = event.payload as RunStartedEvent;
   assertExactKeys(
     payload as unknown as Record<string, unknown>,
-    ['type', 'run'],
+    ['type', 'run', 'authority_fingerprint_sha256'],
     'run.started payload',
   );
+  if (payload.authority_fingerprint_sha256 !== undefined) assertSha256(payload.authority_fingerprint_sha256, 'run.started authority fingerprint');
   assertRecord(payload.run, 'run');
   const run = payload.run;
   assertExactKeys(
@@ -1146,9 +1249,10 @@ function reduceRunTerminal(
   const payload = event.payload as RunTerminalEvent;
   assertExactKeys(
     payload as unknown as Record<string, unknown>,
-    ['type', 'run_id', 'state', 'stop_reason', 'objective_disposition'],
+    ['type', 'run_id', 'state', 'stop_reason', 'objective_disposition', 'authority_fingerprint_sha256'],
     'run.terminal payload',
   );
+  if (payload.authority_fingerprint_sha256 !== undefined) assertSha256(payload.authority_fingerprint_sha256, 'run.terminal authority fingerprint');
   assertNonEmpty(payload.run_id, 'run_id');
   if (!TERMINAL_RUN_STATES.includes(payload.state)) {
     throw new Error('run.terminal state must be terminal');
@@ -1205,9 +1309,10 @@ function reduceObjectiveTerminal(
   const payload = event.payload as ObjectiveTerminalEvent;
   assertExactKeys(
     payload as unknown as Record<string, unknown>,
-    ['type', 'objective_id', 'state'],
+    ['type', 'objective_id', 'state', 'authority_fingerprint_sha256'],
     'objective.terminal payload',
   );
+  if (payload.authority_fingerprint_sha256 !== undefined) assertSha256(payload.authority_fingerprint_sha256, 'objective.terminal authority fingerprint');
   assertNonEmpty(payload.objective_id, 'objective_id');
   if (!TERMINAL_OBJECTIVE_STATES.includes(payload.state)) {
     throw new Error('objective.terminal state must be terminal');
@@ -1248,6 +1353,279 @@ function reduceObjectiveTerminal(
       ...state.objectives,
       [objective.objective_id]: { ...objective, state: payload.state },
     },
+  };
+}
+
+function reduceKernelTurnStarted(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelTurnStartedEvent;
+  assertStrictKeys(payload, ['type', 'turn'], [], 'turn.started payload');
+  const turn = validateKernelTurn(payload.turn, 'started', event.seq);
+  if (ownRecordValue(state.kernel_turns_by_turn_id, turn.turn_id) !== undefined) {
+    throw new Error('turn.started turn_id already exists');
+  }
+  const run = ownRecordValue(state.runs, turn.run_id);
+  if (run === undefined || run.objective_id !== turn.objective_id || run.state !== 'running') {
+    throw new Error('turn.started requires the active running Run');
+  }
+  if (turn.turn_index !== run.turn_count + 1) throw new Error('turn.started index is not monotonic');
+  if (event.aggregate_id !== turn.objective_id || event.causation_id !== turn.run_id) {
+    throw new Error('turn.started envelope binding mismatch');
+  }
+  return {
+    ...state, ...applyCursor(state, event),
+    runs: { ...state.runs, [run.run_id]: { ...run, turn_count: turn.turn_index } },
+    kernel_turns_by_turn_id: { ...state.kernel_turns_by_turn_id, [turn.turn_id]: turn },
+  };
+}
+
+function reduceKernelContext(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelTurnContextCommittedEvent;
+  assertStrictKeys(payload, ['type', 'context'], [], 'turn.context_committed payload');
+  const context = payload.context;
+  assertStrictKeys(context, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'content_sha256', 'content_bytes',
+    'projection_sha256', 'storage', 'authority_fingerprint_sha256', 'journal_seq',
+  ], [], 'turn context');
+  if (context.version !== 1 || context.storage !== 'deferred_blob_v1') throw new Error('turn context version/storage is unsupported');
+  for (const field of ['objective_id', 'run_id', 'turn_id'] as const) assertNonEmpty(context[field], `turn context.${field}`);
+  assertSha256(context.content_sha256, 'turn context.content_sha256');
+  assertSha256(context.projection_sha256, 'turn context.projection_sha256');
+  assertRevision(context.content_bytes, 'turn context.content_bytes');
+  assertSha256(context.authority_fingerprint_sha256, 'turn context authority fingerprint');
+  if (context.journal_seq !== event.seq) throw new Error('turn context journal_seq mismatch');
+  const turn = ownRecordValue(state.kernel_turns_by_turn_id, context.turn_id);
+  if (turn === undefined || turn.state !== 'started' || turn.run_id !== context.run_id
+      || turn.objective_id !== context.objective_id) throw new Error('turn context requires matching turn.started');
+  if (ownRecordValue(state.kernel_context_by_turn_id, context.turn_id) !== undefined) throw new Error('turn context is immutable');
+  return {
+    ...state, ...applyCursor(state, event),
+    kernel_context_by_turn_id: { ...state.kernel_context_by_turn_id, [context.turn_id]: context },
+  };
+}
+
+function reduceKernelOutcome(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelTurnOutcomeCommittedEvent;
+  assertStrictKeys(payload, ['type', 'turn'], [], 'turn.outcome_committed payload');
+  const turn = validateKernelTurn(payload.turn, 'outcome_committed', event.seq);
+  const prior = ownRecordValue(state.kernel_turns_by_turn_id, turn.turn_id);
+  const context = ownRecordValue(state.kernel_context_by_turn_id, turn.turn_id);
+  if (prior === undefined || prior.state !== 'started' || context === undefined
+      || prior.run_id !== turn.run_id || prior.objective_id !== turn.objective_id
+      || prior.turn_index !== turn.turn_index) throw new Error('turn outcome requires durable start and context');
+  if (turn.outcome?.turn_id !== turn.turn_id) throw new Error('turn outcome turn_id mismatch');
+  return {
+    ...state, ...applyCursor(state, event),
+    kernel_turns_by_turn_id: { ...state.kernel_turns_by_turn_id, [turn.turn_id]: turn },
+  };
+}
+
+function validateKernelTurn(
+  value: KernelTurnRecordV1,
+  expected: KernelTurnRecordV1['state'],
+  seq: number,
+): KernelTurnRecordV1 {
+  assertStrictKeys(value, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'turn_index', 'state',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], ['outcome'], 'Kernel turn');
+  if (value.version !== 1 || value.state !== expected) throw new Error('Kernel turn version/state mismatch');
+  for (const field of ['objective_id', 'run_id', 'turn_id'] as const) assertNonEmpty(value[field], `Kernel turn.${field}`);
+  if (!Number.isSafeInteger(value.turn_index) || value.turn_index <= 0) throw new Error('Kernel turn index must be positive');
+  assertSha256(value.authority_fingerprint_sha256, 'Kernel turn authority fingerprint');
+  if (value.journal_seq !== seq) throw new Error('Kernel turn journal_seq mismatch');
+  if (expected === 'started' && value.outcome !== undefined) throw new Error('started turn cannot contain outcome');
+  if (expected === 'outcome_committed') {
+    if (value.outcome === undefined) throw new Error('committed turn requires outcome');
+    validateProposedTurn(value.outcome);
+  }
+  return value;
+}
+
+function validateProposedTurn(value: ProposedTurn): void {
+  assertPlainJson(value, 'proposed turn');
+  const common = ['kind', 'turn_id', 'telemetry'];
+  if (value.kind === 'calls') {
+    assertStrictKeys(value, [...common, 'calls'], [], 'proposed calls turn');
+    assertExactJsonArray(value.calls, 'proposed calls');
+    const seen = new Set<string>();
+    value.calls.forEach((call, index) => {
+      assertStrictKeys(call, ['id', 'name', 'args'], [], `proposed call ${index}`);
+      assertNonEmpty(call.id, `proposed call ${index}.id`); assertNonEmpty(call.name, `proposed call ${index}.name`);
+      assertPlainJson(call.args, `proposed call ${index}.args`);
+      if (seen.has(call.id)) throw new Error('proposed call IDs must be unique');
+      seen.add(call.id);
+    });
+  } else if (value.kind === 'final_candidate') assertStrictKeys(value, [...common, 'text'], [], 'final candidate turn');
+  else if (value.kind === 'send_failed') assertStrictKeys(value, [...common, 'error'], [], 'failed turn');
+  else if (value.kind === 'idle') assertStrictKeys(value, common, [], 'idle turn');
+  else throw new Error('unsupported proposed turn kind');
+}
+
+function reduceKernelCall(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelCommandEvent;
+  assertStrictKeys(payload, ['type', 'call'], [], `${payload.type} payload`);
+  const call = validateKernelCall(payload.call, event.seq);
+  const prior = ownRecordValue(state.kernel_calls_by_call_id, call.call_id);
+  const run = ownRecordValue(state.runs, call.run_id);
+  const turn = ownRecordValue(state.kernel_turns_by_turn_id, call.turn_id);
+  if (run === undefined || turn?.state !== 'outcome_committed' || turn.run_id !== call.run_id
+      || run.objective_id !== call.objective_id) throw new Error('Kernel call binding is not active');
+  const normalType = `command.${call.state === 'skipped' ? 'skipped' : call.state}`;
+  const recoveryType = ['command.recovery_dispatched', 'command.reconcile_started'].includes(payload.type)
+    ? call.state === 'dispatched'
+    : payload.type === 'command.recovery_uncertain' ? call.state === 'uncertain' : false;
+  if (payload.type !== normalType && !recoveryType) throw new Error('Kernel call state does not match event type');
+  if (call.authorization_epoch !== run.authorization_epoch) throw new Error('Kernel call authorization epoch is stale');
+  if (call.state === 'prepared' || (call.state === 'skipped' && prior === undefined)) {
+    if (prior !== undefined) throw new Error('Kernel call identity is immutable');
+    if (call.attempt !== 1 || call.envelope.attempt !== 1) throw new Error('prepared call must begin at attempt 1');
+    const outcomeCall = turn.outcome?.kind === 'calls' ? turn.outcome.calls[call.ordinal] : undefined;
+    if (outcomeCall === undefined || !sameValue(outcomeCall, call.call)) throw new Error('Kernel call does not match ordered outcome');
+  } else {
+    if (prior === undefined) throw new Error('Kernel call transition requires prepared state');
+    if (call.state === 'skipped' && !['prepared', 'authorized', 'approval_required'].includes(prior.state)) {
+      throw new Error('invalid skipped transition');
+    }
+    if (!sameKernelCallIdentity(prior, call)) throw new Error('Kernel call immutable binding changed');
+    if (call.state === 'authorized' && !['prepared', 'approval_required', 'uncertain'].includes(prior.state)) throw new Error('invalid authorized transition');
+    if (call.state === 'authorized' && prior.state === 'uncertain'
+        && (call.declaration.effect !== 'read' || call.attempt !== prior.attempt + 1)) throw new Error('only readonly recovery may increment attempt');
+    if (call.state === 'dispatched' && payload.type === 'command.dispatched' && prior.state !== 'authorized') throw new Error('dispatch requires durable authorization');
+    if (payload.type === 'command.recovery_dispatched'
+        && (prior.state !== 'authorized' || call.declaration.effect !== 'read')) throw new Error('readonly recovery requires reauthorization');
+    if (payload.type === 'command.reconcile_started'
+        && (!['dispatched', 'uncertain'].includes(prior.state) || call.declaration.effect !== 'external'
+          || call.attempt !== prior.attempt)) throw new Error('external recovery requires status reconciliation');
+    if (call.state === 'uncertain' && !['dispatched'].includes(prior.state)) throw new Error('uncertain requires dispatched call');
+  }
+  const commandDelta = call.state === 'prepared' ? 1 : 0;
+  return {
+    ...state, ...applyCursor(state, event),
+    runs: { ...state.runs, [run.run_id]: {
+      ...run,
+      state: call.state === 'uncertain' ? 'uncertain' : run.state,
+      command_count: run.command_count + commandDelta,
+      recovery_cursor: event.seq,
+    } },
+    kernel_calls_by_call_id: { ...state.kernel_calls_by_call_id, [call.call_id]: call },
+  };
+}
+
+function validateKernelCall(value: KernelCallRecordV1, seq: number): KernelCallRecordV1 {
+  assertStrictKeys(value, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'call_id', 'ordinal', 'call',
+    'declaration', 'envelope', 'state', 'attempt', 'authorization_epoch',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], ['grant', 'approval_id', 'reason'], 'Kernel call');
+  if (value.version !== 1) throw new Error('Kernel call.version must be 1');
+  for (const field of ['objective_id', 'run_id', 'turn_id', 'call_id'] as const) assertNonEmpty(value[field], `Kernel call.${field}`);
+  if (!Number.isSafeInteger(value.ordinal) || value.ordinal < 0) throw new Error('Kernel call ordinal is invalid');
+  if (!Number.isSafeInteger(value.attempt) || value.attempt <= 0) throw new Error('Kernel call attempt is invalid');
+  assertRevision(value.authorization_epoch, 'Kernel call authorization_epoch');
+  assertStrictKeys(value.call, ['id', 'name', 'args'], [], 'Kernel proposed call');
+  assertNonEmpty(value.call.id, 'Kernel proposed call.id'); assertNonEmpty(value.call.name, 'Kernel proposed call.name');
+  assertPlainJson(value.call.args, 'Kernel proposed call.args');
+  if (value.call.id !== value.call_id) throw new Error('Kernel call ID mismatch');
+  validateManagedDeclaration(value.declaration);
+  const envelope = validateInvocationEnvelope(value.envelope);
+  if (envelope.objective_id !== value.objective_id || envelope.run_id !== value.run_id
+      || envelope.turn_id !== value.turn_id || envelope.call_id !== value.call_id
+      || envelope.attempt !== value.attempt) throw new Error('Kernel call envelope binding mismatch');
+  assertSha256(value.authority_fingerprint_sha256, 'Kernel call authority fingerprint');
+  if (value.journal_seq !== seq) throw new Error('Kernel call journal_seq mismatch');
+  if (value.grant !== undefined) {
+    assertStrictKeys(value.grant, ['call_id', 'policy_epoch', 'deadline_at', 'token'], [], 'authorization grant');
+    if (value.grant.call_id !== value.call_id) throw new Error('authorization grant call mismatch');
+  }
+  if (value.approval_id !== undefined) assertNonEmpty(value.approval_id, 'Kernel call.approval_id');
+  if (value.reason !== undefined) assertNonEmpty(value.reason, 'Kernel call.reason');
+  return value;
+}
+
+function validateManagedDeclaration(value: ManagedCommandDeclaration): void {
+  assertStrictKeys(value, ['effect', 'idempotency', 'reconciliation'], ['sensitive_paths'], 'managed declaration');
+  if (value.effect === 'read') {
+    if (value.idempotency !== 'intrinsic' || value.reconciliation !== 'none') throw new Error('invalid readonly declaration');
+  } else if (value.effect === 'external') {
+    if (value.idempotency !== 'keyed' || value.reconciliation !== 'status_lookup') throw new Error('invalid external declaration');
+  } else throw new Error('invalid managed declaration effect');
+  if (value.sensitive_paths !== undefined) assertExactJsonArray(value.sensitive_paths, 'managed declaration.sensitive_paths');
+}
+
+function sameKernelCallIdentity(left: KernelCallRecordV1, right: KernelCallRecordV1): boolean {
+  return left.objective_id === right.objective_id && left.run_id === right.run_id
+    && left.turn_id === right.turn_id && left.call_id === right.call_id && left.ordinal === right.ordinal
+    && sameValue(left.call, right.call) && sameValue(left.declaration, right.declaration)
+    && left.envelope.idempotency_key === right.envelope.idempotency_key;
+}
+
+function reduceKernelApproval(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelApprovalEvent;
+  assertStrictKeys(payload, ['type', 'approval'], [], `${payload.type} payload`);
+  const approval = payload.approval;
+  assertStrictKeys(approval, [
+    'version', 'objective_id', 'run_id', 'call_id', 'approval_id', 'state',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], ['reason'], 'Kernel approval');
+  if (approval.version !== 1) throw new Error('Kernel approval.version must be 1');
+  for (const field of ['objective_id', 'run_id', 'call_id', 'approval_id'] as const) assertNonEmpty(approval[field], `Kernel approval.${field}`);
+  assertSha256(approval.authority_fingerprint_sha256, 'Kernel approval authority fingerprint');
+  if (approval.journal_seq !== event.seq) throw new Error('Kernel approval journal_seq mismatch');
+  const call = ownRecordValue(state.kernel_calls_by_call_id, approval.call_id);
+  if (call === undefined || call.run_id !== approval.run_id || call.objective_id !== approval.objective_id) throw new Error('approval call binding mismatch');
+  const prior = ownRecordValue(state.kernel_approvals_by_id, approval.approval_id);
+  if (payload.type === 'approval.requested') {
+    if (approval.state !== 'requested' || prior !== undefined || call.state !== 'prepared') throw new Error('invalid approval request');
+  } else if (approval.state === 'requested' || prior?.state !== 'requested') throw new Error('invalid approval resolution');
+  const updatedCall: KernelCallRecordV1 = payload.type === 'approval.requested'
+    ? { ...call, state: 'approval_required', approval_id: approval.approval_id }
+    : call;
+  return {
+    ...state, ...applyCursor(state, event),
+    kernel_calls_by_call_id: { ...state.kernel_calls_by_call_id, [call.call_id]: updatedCall },
+    kernel_approvals_by_id: { ...state.kernel_approvals_by_id, [approval.approval_id]: approval },
+  };
+}
+
+function reduceKernelControl(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelControlEvent;
+  assertStrictKeys(payload, ['type', 'control'], [], 'kernel.control_committed payload');
+  const control = payload.control;
+  assertStrictKeys(control, [
+    'version', 'objective_id', 'run_id', 'request_id', 'action', 'authorization_epoch',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], ['reason'], 'Kernel control');
+  if (control.version !== 1) throw new Error('Kernel control.version must be 1');
+  for (const field of ['objective_id', 'run_id', 'request_id'] as const) assertNonEmpty(control[field], `Kernel control.${field}`);
+  assertRevision(control.authorization_epoch, 'Kernel control.authorization_epoch');
+  assertSha256(control.authority_fingerprint_sha256, 'Kernel control authority fingerprint');
+  if (control.journal_seq !== event.seq) throw new Error('Kernel control journal_seq mismatch');
+  const priorControl = ownRecordValue(state.kernel_controls_by_request_id, control.request_id);
+  if (priorControl !== undefined) throw new Error('control request ID already exists');
+  const run = ownRecordValue(state.runs, control.run_id);
+  if (run === undefined || run.objective_id !== control.objective_id || TERMINAL_RUN_STATES.includes(run.state)) throw new Error('control requires active Run');
+  const epochAdvances = ['cancel', 'revoke', 'deadline'].includes(control.action);
+  const expectedEpoch = run.authorization_epoch + (epochAdvances ? 1 : 0);
+  if (control.authorization_epoch !== expectedEpoch) throw new Error('control authorization epoch mismatch');
+  let runState: RunState = run.state;
+  if (control.action === 'pause') runState = 'paused';
+  if (control.action === 'resume') runState = 'running';
+  if (control.action === 'reconcile') {
+    const unresolved = Object.values(state.kernel_calls_by_call_id).some((call) =>
+      call.run_id === run.run_id && state.command_receipts_by_call_id[call.call_id] === undefined
+      && ['prepared', 'authorized', 'dispatched', 'uncertain', 'approval_required'].includes(call.state));
+    runState = unresolved ? 'uncertain' : 'running';
+  }
+  if (control.action === 'cancel' || control.action === 'revoke' || control.action === 'deadline') {
+    const unresolvedExternal = Object.values(state.kernel_calls_by_call_id).some((call) =>
+      call.run_id === run.run_id && call.declaration.effect === 'external'
+      && (call.state === 'dispatched' || call.state === 'uncertain'));
+    runState = unresolvedExternal ? 'uncertain' : run.state;
+  }
+  return {
+    ...state, ...applyCursor(state, event),
+    runs: { ...state.runs, [run.run_id]: { ...run, state: runState, authorization_epoch: control.authorization_epoch, recovery_cursor: event.seq } },
+    kernel_controls_by_request_id: { ...state.kernel_controls_by_request_id, [control.request_id]: control },
   };
 }
 
@@ -2015,6 +2393,12 @@ function assertStrictStringArray(value: unknown, field: string): asserts value i
   if (new Set(value).size !== value.length) throw new Error(`${field} must be unique`);
 }
 
+function assertSha256(value: unknown, field: string): asserts value is string {
+  if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) {
+    throw new Error(`${field} must be lowercase SHA-256`);
+  }
+}
+
 export function reduceExecutionEvent(
   state: ExecutionState,
   input: unknown,
@@ -2058,6 +2442,32 @@ export function reduceExecutionEvent(
       break;
     case 'completion.blockers_projected':
       nextState = reduceCompletionBlockersProjected(state, event);
+      break;
+    case 'turn.started':
+      nextState = reduceKernelTurnStarted(state, event);
+      break;
+    case 'turn.context_committed':
+      nextState = reduceKernelContext(state, event);
+      break;
+    case 'turn.outcome_committed':
+      nextState = reduceKernelOutcome(state, event);
+      break;
+    case 'command.prepared':
+    case 'command.authorized':
+    case 'command.dispatched':
+    case 'command.uncertain':
+    case 'command.skipped':
+    case 'command.recovery_dispatched':
+    case 'command.reconcile_started':
+    case 'command.recovery_uncertain':
+      nextState = reduceKernelCall(state, event);
+      break;
+    case 'approval.requested':
+    case 'approval.resolved':
+      nextState = reduceKernelApproval(state, event);
+      break;
+    case 'kernel.control_committed':
+      nextState = reduceKernelControl(state, event);
       break;
     default:
       throw new Error(`unsupported execution event type ${payloadType}`);

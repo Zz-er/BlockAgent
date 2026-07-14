@@ -32,6 +32,9 @@ import {
   isManagedKernelEvent,
   kernelHandleMatchesAuthority,
   kernelHandleScope,
+  scopeForEvent,
+  type KernelScopedHandle,
+  type KernelHandleKind,
   type KernelBlockerProjectionHandle,
   type KernelExecutionAuthority,
   type KernelProgressFinalizerHandle,
@@ -46,6 +49,9 @@ import type {
   TurnProgressRecordV1,
   TriggerRecord,
   UnhashedExecutionEventEnvelopeV1,
+  RunState,
+  StopReason,
+  ObjectiveState,
 } from './model.js';
 
 export type AuthoritativeEvidenceEventDraftV1 = {
@@ -58,6 +64,26 @@ export type AuthoritativeEvidenceEventDraftV1 = {
 };
 
 export type ExecutionIdKind = 'objective' | 'trigger' | 'event';
+
+export interface KernelEventDraftV1 {
+  readonly event_id: string;
+  readonly aggregate_id: string;
+  readonly causation_id: string;
+  readonly payload: Record<string, unknown>;
+}
+
+export interface KernelTerminalCommitV1 {
+  readonly event_id: string;
+  readonly objective_event_id: string;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly run_state: Extract<RunState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
+  readonly objective_state: Extract<ObjectiveState, 'completed' | 'failed' | 'blocked' | 'cancelled'>;
+  readonly stop_reason: StopReason;
+  readonly objective_disposition: 'terminal' | 'retryable';
+  readonly expected_journal_seq: number;
+  readonly expected_journal_hash: string;
+}
 
 export interface ExecutionJournalOptions {
   journal_id: string;
@@ -153,6 +179,13 @@ export class ExecutionJournal {
     return this.enqueueSnapshot(eventSnapshot);
   }
 
+  append_authoritative(
+    authority: ObservationAppendAuthority,
+    event: UnhashedExecutionEventEnvelopeV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    return this.appendAuthoritativeEvent(authority, event);
+  }
+
   commitAuthoritativeEvidenceEvent(
     verifier: EvidenceVerifierHandle,
     draft: AuthoritativeEvidenceEventDraftV1,
@@ -179,11 +212,103 @@ export class ExecutionJournal {
         event_id: snapshot.event_id,
         aggregate_id: snapshot.aggregate_id,
         causation_id: snapshot.causation_id,
-        payload: payload as UnhashedExecutionEventEnvelopeV1['payload'],
+        payload: payload as unknown as UnhashedExecutionEventEnvelopeV1['payload'],
         previous_hash: this.state.hash,
       });
       assertEvidenceEventMatchesVerifier(event, verifier, this.state);
       return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  commitKernelEvent(
+    handle: KernelScopedHandle,
+    expectedScope: KernelHandleKind,
+    draft: KernelEventDraftV1,
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (!kernelHandleMatchesAuthority(handle, this.#options.kernel_authority, expectedScope)) {
+      return Promise.reject(new Error(`Kernel ${expectedScope} handle does not belong to this Journal authority`));
+    }
+    let snapshot: KernelEventDraftV1;
+    try {
+      assertExactDataObject(draft, ['event_id', 'aggregate_id', 'causation_id', 'payload'], 'Kernel event draft');
+      assertNonEmpty(draft.event_id, 'Kernel event draft.event_id');
+      assertNonEmpty(draft.aggregate_id, 'Kernel event draft.aggregate_id');
+      assertNonEmpty(draft.causation_id, 'Kernel event draft.causation_id');
+      if (typeof draft.payload !== 'object' || draft.payload === null || Array.isArray(draft.payload)) {
+        throw new Error('Kernel event draft.payload must be an object');
+      }
+      if (typeof draft.payload.type !== 'string' || scopeForEvent(draft.payload.type) !== expectedScope) {
+        throw new Error(`Kernel event does not belong to ${expectedScope} scope`);
+      }
+      snapshot = immutableClone(draft);
+    } catch (error) { return Promise.reject(error); }
+    const result = this.#operationQueue.then(() => {
+      const seq = this.state.seq + 1;
+      const fingerprint = kernelHandleScope(handle, expectedScope).authority_fingerprint_sha256;
+      const payload = stampKernelPayload(snapshot.payload, fingerprint, seq);
+      const event = immutableClone<UnhashedExecutionEventEnvelopeV1>({
+        format_version: EXECUTION_FORMAT_VERSION,
+        journal_id: this.#options.journal_id,
+        seq,
+        event_id: snapshot.event_id,
+        aggregate_id: snapshot.aggregate_id,
+        causation_id: snapshot.causation_id,
+        payload: payload as unknown as UnhashedExecutionEventEnvelopeV1['payload'],
+        previous_hash: this.state.hash,
+      });
+      assertKernelEventMatchesAuthority(event, this.#options.kernel_authority);
+      return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  commitKernelTerminal(
+    handle: KernelScopedHandle,
+    input: KernelTerminalCommitV1,
+  ): Promise<readonly ExecutionEventEnvelopeV1[]> {
+    if (!kernelHandleMatchesAuthority(handle, this.#options.kernel_authority, 'terminal')) {
+      return Promise.reject(new Error('Kernel terminal handle does not belong to this Journal authority'));
+    }
+    let snapshot: KernelTerminalCommitV1;
+    try {
+      assertExactDataObject(input, [
+        'event_id', 'objective_event_id', 'objective_id', 'run_id', 'run_state',
+        'objective_state', 'stop_reason', 'objective_disposition',
+        'expected_journal_seq', 'expected_journal_hash',
+      ], 'Kernel terminal commit');
+      snapshot = immutableClone(input);
+    } catch (error) { return Promise.reject(error); }
+    const result = this.#operationQueue.then(async () => {
+      if (this.state.seq !== snapshot.expected_journal_seq || this.state.hash !== snapshot.expected_journal_hash) {
+        throw new Error('Kernel terminal cursor compare-and-swap failed');
+      }
+      const fingerprint = kernelHandleScope(handle, 'terminal').authority_fingerprint_sha256;
+      const runEvent = await this.append({
+        format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+        seq: this.state.seq + 1, event_id: snapshot.event_id,
+        aggregate_id: snapshot.objective_id, causation_id: snapshot.run_id,
+        payload: {
+          type: 'run.terminal', run_id: snapshot.run_id, state: snapshot.run_state,
+          stop_reason: snapshot.stop_reason, objective_disposition: snapshot.objective_disposition,
+          authority_fingerprint_sha256: fingerprint,
+        },
+        previous_hash: this.state.hash,
+      });
+      if (snapshot.objective_disposition === 'retryable') return Object.freeze([runEvent]);
+      const objectiveEvent = await this.append({
+        format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+        seq: this.state.seq + 1, event_id: snapshot.objective_event_id,
+        aggregate_id: snapshot.objective_id, causation_id: snapshot.run_id,
+        payload: {
+          type: 'objective.terminal', objective_id: snapshot.objective_id,
+          state: snapshot.objective_state, authority_fingerprint_sha256: fingerprint,
+        },
+        previous_hash: this.state.hash,
+      });
+      return Object.freeze([runEvent, objectiveEvent]);
     });
     this.#operationQueue = result.then(() => undefined, () => undefined);
     return result;
@@ -491,6 +616,29 @@ export class ExecutionJournal {
     this.#state = nextState;
     return event;
   }
+}
+
+function stampKernelPayload(
+  payload: Record<string, unknown>,
+  authority_fingerprint_sha256: string,
+  journal_seq: number,
+): Record<string, unknown> {
+  const type = payload.type as string;
+  if (type === 'run.started' || type === 'run.terminal' || type === 'objective.terminal') {
+    return { ...payload, authority_fingerprint_sha256 };
+  }
+  const field = type === 'turn.context_committed' ? 'context'
+    : type === 'approval.requested' || type === 'approval.resolved' ? 'approval'
+      : type === 'kernel.control_committed' ? 'control'
+        : type.startsWith('command.') ? 'call' : 'turn';
+  const record = payload[field];
+  if (typeof record !== 'object' || record === null || Array.isArray(record)) {
+    throw new Error(`Kernel event ${type} is missing ${field}`);
+  }
+  return {
+    ...payload,
+    [field]: { ...(record as Record<string, unknown>), authority_fingerprint_sha256, journal_seq },
+  };
 }
 
 function isManagedObservationEvent(event: UnhashedExecutionEventEnvelopeV1): boolean {

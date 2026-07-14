@@ -199,6 +199,12 @@ export class TestOperations implements Operations {
     throw new Error('managed commands are not configured in TestOperations');
   }
 
+  describe_managed(
+    _full_name: string,
+  ): import('../src/app/types.js').ManagedCommandDeclaration | null {
+    return this.registry.resolve_managed();
+  }
+
   async reconcile_managed(
     _full_name: string,
     _args: unknown,
