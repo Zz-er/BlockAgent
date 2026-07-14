@@ -14,6 +14,7 @@ import {
   OrganizationAdmissionAdapter,
   OrganizationAdmissionComposition,
   OrganizationTaskAuthority,
+  createOrganizationTaskNodeCompositionFromEnv,
   createOrganizationTaskHttpHandler,
   type OrganizationTaskAuthentication,
 } from '../src/task_authority.js';
@@ -67,6 +68,20 @@ describe('Organization Node admission and task authority', () => {
     const adapter = new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' });
     await expect(adapter.admit(journal(), { source: 'task_event', delivery_dedupe_key: 'event-zero', object_ref: 'opaque-task-a', source_revision: 0 }))
       .rejects.toThrow('source_revision');
+  });
+
+  test('validates recovery polling before opening a durable authority database', async () => {
+    const dir = await root();
+    const env = {
+      ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED: '1', ORGANIZATION_NODE_EVIDENCE_KEY: evidenceKey.toString('base64'),
+      ORGANIZATION_NODE_TASK_AUTH_TOKEN: 'route-token', ORGANIZATION_NODE_TASK_MUTATOR_TOKEN: 'mutator-token',
+      ORGANIZATION_NODE_TASK_ORGANIZATION_ID: 'org-a', ORGANIZATION_NODE_TASK_SCOPE: 'kernel',
+      ORGANIZATION_NODE_TASK_MUTATOR_URL: 'http://127.0.0.1/mutate', ORGANIZATION_NODE_TASK_RECONCILER_URL: 'http://127.0.0.1/reconcile',
+      ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS: '0',
+    };
+    expect(() => createOrganizationTaskNodeCompositionFromEnv({ env, dir })).toThrow('RECOVERY_POLL_MS');
+    const recovered = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-reopened' }) });
+    recovered.close();
   });
 
   test('persists authenticated scoped reservations, immutable receipts, conflicts, cancellation, and recovery', async () => {

@@ -137,6 +137,71 @@ describe('Organization Node execution integration', () => {
     await active.journal.close(); service.close();
   });
 
+  test('fences an admitted cancellation that arrives while provider generation is blocked before command dispatch', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-generation-race' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const active = await runtime(path, client);
+    let releaseGeneration: (() => void) | undefined;
+    let generationBlockedResolve!: () => void;
+    const generationBlocked = new Promise<void>((resolve) => { generationBlockedResolve = resolve; });
+    let firstGeneration = true;
+    active.port.generate_turn = async (input) => {
+      await input.commit_context?.({ version: 1, run_id: input.run_id, turn_id: input.turn_id, content_sha256: 'a'.repeat(64), content_bytes: 1, projection_sha256: 'b'.repeat(64), storage: 'deferred_blob_v1' });
+      if (firstGeneration) {
+        firstGeneration = false;
+        generationBlockedResolve();
+        await new Promise<void>((resolve) => { releaseGeneration = resolve; });
+        return { kind: 'calls', turn_id: input.turn_id, calls: [{ id: 'call-1', name: 'organization_assistant.task_mutate', args: { operation: 'complete', task_ref: 'opaque-task-a', terminal_state: 'done' } }], telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
+      }
+      return { kind: 'calls', turn_id: input.turn_id, calls: [], telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
+    };
+    let dispatches = 0;
+    const originalExecute = active.port.execute_command.bind(active.port);
+    active.port.execute_command = async (call, envelope) => { dispatches += 1; return originalExecute(call, envelope); };
+
+    const driving = active.kernel.execute_admission(active.admitted.admission_id, active.port);
+    await generationBlocked;
+    await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(active.journal, {
+      source: 'scheduled_scan', delivery_dedupe_key: 'cancel-during-generation', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
+    });
+    releaseGeneration!();
+
+    await expect(driving).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    const control = Object.values(active.journal.state.kernel_controls_by_request_id).find((item) => item.action === 'cancel')!;
+    const terminal = active.journal.events.find((event) => event.payload.type === 'run.terminal')!;
+    expect(dispatches).toBe(0);
+    expect(active.journal.events.filter((event) => event.payload.type === 'command.dispatched')).toHaveLength(0);
+    expect(control.journal_seq).toBeLessThan(terminal.seq);
+    expect(active.journal.state.runs[control.run_id]!.authorization_epoch).toBe(1);
+    await active.journal.close(); service.close();
+  });
+
+  test('rechecks admitted cancellation after durable dispatch before invoking an external command', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-dispatch-race' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    let active: Awaited<ReturnType<typeof runtime>> | undefined;
+    const created = await runtime(path, client, async (point) => {
+      if (point === 'before_command_send') {
+        await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(active!.journal, {
+          source: 'task_event', delivery_dedupe_key: 'cancel-after-dispatch', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
+        });
+      }
+    });
+    active = created;
+    let dispatches = 0;
+    const originalExecute = created.port.execute_command.bind(created.port);
+    created.port.execute_command = async (call, envelope) => { dispatches += 1; return originalExecute(call, envelope); };
+
+    await expect(created.kernel.execute_admission(created.admitted.admission_id, created.port)).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    const control = Object.values(created.journal.state.kernel_controls_by_request_id).find((item) => item.action === 'cancel')!;
+    expect(dispatches).toBe(0);
+    expect(created.journal.state.runs[control.run_id]!.authorization_epoch).toBe(1);
+    expect(created.journal.events.filter((event) => event.seq > control.journal_seq && event.payload.type === 'command.dispatched')).toHaveLength(0);
+    await created.journal.close(); service.close();
+  });
+
   test('reconciles an unresolved Organization external mutation before cancellation terminalization', async () => {
     const path = await root();
     const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-unresolved-cancel' }) });

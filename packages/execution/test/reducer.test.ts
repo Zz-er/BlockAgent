@@ -105,9 +105,34 @@ describe('execution event compatibility and envelope validation', () => {
     });
   });
 
+  it('backfills the 4e40afb 1.7 cancellation trigger from its signed admission without accepting tampering', async () => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    await executionJournal.admit({
+      ...ADMISSION,
+      delivery_dedupe_key: 'delivery-cancel',
+      source_revision: 2,
+      termination_intent: 'cancel',
+    });
+    const current = executionJournal.events[1]!;
+    const payload = structuredClone(current.payload) as unknown as { trigger: Record<string, unknown> };
+    delete payload.trigger['termination_intent'];
+    const legacy = { ...current, format_version: { major: 1, minor: 7 }, payload };
+
+    const upcast = upcastExecutionEventEnvelopeAfterHashVerification(legacy);
+    expect(upcast.payload).toMatchObject({ trigger: { termination_intent: 'cancel' } });
+    expect(reduceExecutionEvent(reduceExecutionEvent(createExecutionState(), executionJournal.events[0]!), legacy)
+      .triggers['trigger-2']!.termination_intent).toBe('cancel');
+
+    const tampered = structuredClone(legacy) as { payload: { trigger: Record<string, unknown> } };
+    tampered.payload.trigger['termination_intent'] = 'revoke';
+    expect(() => reduceExecutionEvent(reduceExecutionEvent(createExecutionState(), executionJournal.events[0]!), tampered))
+      .toThrow('trigger.accepted payload does not match its admission');
+  });
+
   it.each([
     ['unknown major', { major: 2, minor: 0 }],
-    ['unsupported future minor', { major: 1, minor: 8 }],
+    ['unsupported future minor', { major: 1, minor: 9 }],
     ['malformed minor', { major: 1, minor: null }],
   ])('fails closed for an %s format', async (_name, format_version) => {
     const executionJournal = journal();

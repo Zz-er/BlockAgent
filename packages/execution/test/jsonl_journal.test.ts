@@ -93,6 +93,41 @@ function snapshotHash(snapshot: Record<string, unknown>): string {
 }
 
 describe('JsonlExecutionJournal append and replay', () => {
+  it('replays authenticated 4e40afb 1.7 cancellation bytes and still rejects a tampered fixture', async () => {
+    const root = await tempRoot();
+    const current = await open(root);
+    await current.admit(ADMISSION);
+    await current.admit({
+      ...ADMISSION,
+      delivery_dedupe_key: 'delivery-cancel',
+      source_revision: 2,
+      termination_intent: 'cancel',
+    });
+    await current.close();
+
+    const journalPath = join(root, 'journal.jsonl');
+    const historical = (await readFile(journalPath, 'utf8')).trimEnd().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    for (const record of historical) record.format_version = { major: 1, minor: 7 };
+    delete ((historical[1]!.payload as { trigger: Record<string, unknown> }).trigger.termination_intent);
+    let previousHash: string | null = null;
+    for (const record of historical) {
+      record.previous_hash = previousHash;
+      record.hash = hashJournalRecord(record);
+      previousHash = record.hash as string;
+    }
+    await writeFile(journalPath, `${historical.map(canonicalJournalJson).join('\n')}\n`);
+
+    const replayed = await open(root);
+    expect(replayed.state.triggers['trigger-2']!.termination_intent).toBe('cancel');
+    await replayed.close();
+
+    const tampered = structuredClone(historical) as Record<string, unknown>[];
+    ((tampered[1]!.payload as { trigger: Record<string, unknown> }).trigger.source_revision) = 99;
+    await writeFile(journalPath, `${tampered.map(canonicalJournalJson).join('\n')}\n`);
+    await expect(open(root)).rejects.toThrow('hash mismatch');
+  });
+
   it('syncs the journal directory before a newly opened authority is returned', async () => {
     const root = await tempRoot();
     const base = createTestJournalIo();

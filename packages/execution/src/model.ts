@@ -13,7 +13,7 @@ import type {
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 7 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 8 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -842,6 +842,21 @@ function upcastMinorZeroPayload(payload: unknown): unknown {
   }
 }
 
+/** 4e40afb encoded cancellation only in the normalized admission, not the Trigger record. */
+function upcastCancellationTriggerPayload(payload: unknown, minor: number): unknown {
+  if (minor > 7 || !isRecord(payload)
+      || (payload.type !== 'objective.admitted' && payload.type !== 'trigger.accepted')) {
+    return payload;
+  }
+  const admission = payload.admission;
+  const trigger = payload.trigger;
+  if (!isRecord(admission) || admission.termination_intent !== 'cancel' || !isRecord(trigger)
+      || Object.hasOwn(trigger, 'termination_intent')) {
+    return payload;
+  }
+  return { ...payload, trigger: { ...trigger, termination_intent: 'cancel' } };
+}
+
 export interface UpcastedExecutionEventEnvelope {
   readonly format_version: typeof EXECUTION_FORMAT_VERSION;
   readonly journal_id: unknown;
@@ -890,6 +905,7 @@ export function upcastExecutionEventEnvelopeAfterHashVerification(
   let payload = version.minor === 0
     ? upcastMinorZeroPayload(input.payload)
     : input.payload;
+  payload = upcastCancellationTriggerPayload(payload, version.minor);
   if (version.minor < 4 && isRecord(payload)
       && [
         'completion.evidence_attested', 'progress.evidence_attested',

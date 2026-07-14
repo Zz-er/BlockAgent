@@ -393,6 +393,7 @@ export class ExecutionKernel implements ExecutionDriver {
       }
       await this.#fault('after_provider_outcome_before_sync');
       const outcomeCommitted = await this.#serializeAuthority(async () => {
+        await this.#applyAdmittedCancellationNow(run.run_id);
         const current = this.#journal.state.runs[run.run_id];
         if (current === undefined || this.#isTerminalRun(current)) {
           this.#revokeGenerationLease(generationLease);
@@ -442,6 +443,14 @@ export class ExecutionKernel implements ExecutionDriver {
     }
     const progress = await this.#finishTurn(run, turn.turn_id);
     await this.#projectBlockers(run.objective_id, run.run_id);
+    await this.#applyAdmittedCancellation(this.#journal.state.runs[run.run_id]!);
+    run = this.#journal.state.runs[run.run_id]!;
+    if (run.termination_intent !== undefined) {
+      if (this.#hasUnresolvedExternal(run.run_id)) {
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+      }
+      return this.#terminalResult(run, this.#terminationReason(run), run.turn_count);
+    }
     const completion = this.#gate.evaluate(run.objective_id);
     if (completion.satisfied && completion.mode === 'task') {
       return this.#terminalResult(run, 'completed', run.turn_count);
@@ -1035,6 +1044,13 @@ export class ExecutionKernel implements ExecutionDriver {
     for (let ordinal = 0; ordinal < calls.length; ordinal += 1) {
       const call = calls[ordinal]!;
       run = this.#journal.state.runs[run.run_id]!;
+      await this.#applyAdmittedCancellation(run);
+      run = this.#journal.state.runs[run.run_id]!;
+      if (run.termination_intent !== undefined) {
+        if (this.#hasUnresolvedExternal(run.run_id)) return 'command_uncertain';
+        await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal), port, 'Organization cancellation admission', ordinal);
+        return this.#terminationReason(run);
+      }
       let existing = this.#journal.state.kernel_calls_by_call_id[call.id];
       if (existing === undefined && run.command_count >= this.#limits.max_commands) {
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal), port, 'max commands reached', ordinal);
@@ -1200,6 +1216,10 @@ export class ExecutionKernel implements ExecutionDriver {
       }
       if (record.declaration.effect === 'external') await this.#fault('after_external_commit');
       await this.#fault('after_command_send');
+      if (record.declaration.effect === 'external') {
+        await this.#applyAdmittedCancellation(this.#journal.state.runs[run.run_id]!);
+        run = this.#journal.state.runs[run.run_id]!;
+      }
       if (outcome.kind === 'uncertain') {
         record = { ...record, state: 'uncertain', reason: outcome.reason };
         await this.#appendCall('command.uncertain', record, this.#command, 'command');
@@ -1256,6 +1276,14 @@ export class ExecutionKernel implements ExecutionDriver {
 
   async #terminalResultNow(run: RunRecord, reason: StopReason, turns: number): Promise<ExecutionResult> {
     run = this.#journal.state.runs[run.run_id] ?? run;
+    await this.#applyAdmittedCancellationNow(run.run_id);
+    run = this.#journal.state.runs[run.run_id] ?? run;
+    if (run.termination_intent !== undefined) {
+      if (this.#hasUnresolvedExternal(run.run_id)) {
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns };
+      }
+      reason = this.#terminationReason(run);
+    }
     this.#revokeGenerationLeaseForRun(run.run_id);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) {
       const objective = this.#journal.state.objectives[run.objective_id];
@@ -1392,15 +1420,22 @@ export class ExecutionKernel implements ExecutionDriver {
 
   /** Translate a durable domain cancellation trigger into the normal fenced Kernel control. */
   async #applyAdmittedCancellation(run: RunRecord): Promise<void> {
+    await this.#serializeAuthority(() => this.#applyAdmittedCancellationNow(run.run_id));
+  }
+
+  /** Caller holds the authority serializer, so admission and the epoch fence are one boundary. */
+  async #applyAdmittedCancellationNow(runId: string): Promise<void> {
+    const run = this.#journal.state.runs[runId];
+    if (run === undefined || run.termination_intent !== undefined) return;
     const trigger = Object.values(this.#journal.state.triggers)
       .filter((item) => item.objective_id === run.objective_id
         && item.status === 'accepted' && item.termination_intent === 'cancel')
       .sort((left, right) => right.source_revision - left.source_revision)[0];
-    if (trigger === undefined || run.termination_intent !== undefined) return;
-    await this.#serializeAuthority(() => this.#commitControlRequestNow({
+    if (trigger === undefined) return;
+    await this.#commitControlRequestNow({
       version: 1, run_id: run.run_id, request_id: `organization-cancel:${trigger.trigger_id}`,
       reason: 'Organization cancellation admission',
-    }, 'cancel', true));
+    }, 'cancel', true);
   }
 
   #unfinishedTurn(runId: string): KernelTurnRecordV1 | undefined {
@@ -1527,6 +1562,7 @@ export class ExecutionKernel implements ExecutionDriver {
     expectedEpoch: number,
     allowUncertain = false,
   ): Promise<StopReason | undefined> {
+    await this.#applyAdmittedCancellationNow(runId);
     let run = this.#journal.state.runs[runId];
     if (run === undefined) throw new Error(`unknown run ${runId}`);
     if (this.#deadlineReached(run) && run.termination_intent === undefined) {

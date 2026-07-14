@@ -385,6 +385,9 @@ export function createOrganizationTaskNodeCompositionFromEnv(options: {
   opaque(organizationId, 'Organization Node task organization_id'); opaque(scope, 'Organization Node task scope');
   const mutateUrl = configuredHttpUrl(options.env, 'ORGANIZATION_NODE_TASK_MUTATOR_URL');
   const reconcileUrl = configuredHttpUrl(options.env, 'ORGANIZATION_NODE_TASK_RECONCILER_URL');
+  const remoteTimeoutMs = configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_REMOTE_TIMEOUT_MS', 10_000);
+  const recoveryTimeoutMs = configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_TIMEOUT_MS', 60_000);
+  const recoveryPollMs = configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS', 1_000);
   const request = options.fetch ?? fetch;
   const invoke = async (
     url: string,
@@ -402,18 +405,23 @@ export function createOrganizationTaskNodeCompositionFromEnv(options: {
   };
   const authority = new DurableOrganizationTaskAuthority({
     dir: options.dir, evidence_key: evidence,
-    remote_timeout_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_REMOTE_TIMEOUT_MS', 10_000),
-    recovery_timeout_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_TIMEOUT_MS', 60_000),
+    remote_timeout_ms: remoteTimeoutMs,
+    recovery_timeout_ms: recoveryTimeoutMs,
     mutate: (input) => invoke(mutateUrl, input),
     reconcile: async (input) => invoke(reconcileUrl, input),
   });
-  return new OrganizationTaskNodeComposition({
-    authority,
-    recovery_poll_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS', 1_000),
-    authenticate: async (request) => safeEqualText(request.headers.authorization, `Bearer ${requestToken}`)
-      ? { organization_id: organizationId, scope, session_id: 'organization-node-http' }
-      : undefined,
-  });
+  try {
+    return new OrganizationTaskNodeComposition({
+      authority,
+      recovery_poll_ms: recoveryPollMs,
+      authenticate: async (request) => safeEqualText(request.headers.authorization, `Bearer ${requestToken}`)
+        ? { organization_id: organizationId, scope, session_id: 'organization-node-http' }
+        : undefined,
+    });
+  } catch (error) {
+    authority.close();
+    throw error;
+  }
 }
 
 interface StoredRow {
