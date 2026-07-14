@@ -44,7 +44,7 @@ const mutation: ManagedExternalDispatch = {
 const auth: OrganizationTaskAuthentication = { organization_id: 'org-a', scope: 'execution-kernel', session_id: 'session-a' };
 const evidenceKey = Buffer.alloc(32, 7);
 const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...values: unknown[]): void }; close(): void } };
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...values: unknown[]): void; get(): unknown }; close(): void } };
 
 describe('Organization Node admission and task authority', () => {
   test('routes IM, task-event, and scheduled-scan production boundaries through one canonical Objective', async () => {
@@ -126,6 +126,26 @@ describe('Organization Node admission and task authority', () => {
     expect(outcome).toMatchObject({ kind: 'receipt', receipt: { kind: 'succeeded', result: { kind: 'organization_task_terminal', receipt_id: 'opaque-receipt-a' } } });
     expect(JSON.stringify(outcome)).not.toContain('secret');
     expect(JSON.stringify(outcome)).not.toContain('raw_target');
+    service.close();
+  });
+
+  test.each([
+    ['add', 'open', 'organization_task_nonterminal'],
+    ['assign', 'assigned', 'organization_task_nonterminal'],
+    ['update', 'updated', 'organization_task_nonterminal'],
+    ['complete', 'done', 'organization_task_terminal'],
+    ['cancel', 'cancelled', 'organization_task_terminal'],
+  ] as const)('classifies %s as the correct durable Organization authority outcome', async (operation, terminal_state, kind) => {
+    const dir = await root();
+    const args = { operation, task_ref: 'opaque-task-a', terminal_state };
+    const envelope = { ...mutation.envelope, call_id: `call-${operation}`, idempotency_key: `key-${operation}` };
+    const request: ManagedExternalDispatch = { call_id: envelope.call_id, idempotency_key: envelope.idempotency_key, args, envelope, request_sha256: managedRequestDigest('organization_assistant.task_mutate', args, envelope) };
+    const service = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: `opaque-${operation}` }) });
+    const authority = new OrganizationTaskAuthority({ transport: { mutate: (value) => service.reserve(auth, value), status: (value) => service.status(auth, value) }, evidence_key: evidenceKey });
+    const outcome = await authority.dispatch(request);
+    expect(outcome).toMatchObject({ kind: 'receipt', receipt: { kind: 'succeeded', result: { kind } } });
+    if (kind === 'organization_task_nonterminal') expect(JSON.stringify(outcome)).not.toContain('organization_task_terminal');
+    else expect(JSON.stringify(outcome)).toContain('organization_task_terminal');
     service.close();
   });
 
@@ -262,13 +282,13 @@ describe('Organization Node admission and task authority', () => {
     expired.close();
   });
 
-  test('rejects nonterminal update/open mutations before they can become terminal evidence', async () => {
+  test('classifies nonterminal update/open mutations without trusted terminal evidence', async () => {
     const dir = await root();
     const service = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-update' }) });
     const nonterminalArgs = { operation: 'update', task_ref: 'opaque-task-a', terminal_state: 'updated' } as const;
     const nonterminalEnvelope = { ...mutation.envelope, call_id: 'call-update', idempotency_key: 'key-update' };
     const nonterminal: ManagedExternalDispatch = { call_id: nonterminalEnvelope.call_id, idempotency_key: nonterminalEnvelope.idempotency_key, args: nonterminalArgs, envelope: nonterminalEnvelope, request_sha256: managedRequestDigest('organization_assistant.task_mutate', nonterminalArgs, nonterminalEnvelope) };
-    await expect(service.reserve(auth, nonterminal)).rejects.toThrow('terminal');
+    await expect(service.reserve(auth, nonterminal)).resolves.toMatchObject({ kind: 'receipt', receipt: { kind: 'succeeded', result: { operation: 'update' } } });
     service.close();
   });
 
@@ -287,6 +307,33 @@ describe('Organization Node admission and task authority', () => {
     const upgraded = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => { throw new Error('legacy pending must not mutate'); } });
     await expect(upgraded.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 }))
       .resolves.toMatchObject({ kind: 'receipt', receipt: { kind: 'rejected', error: 'Organization Node legacy pending mutation cannot be recovered' } });
+    upgraded.close();
+  });
+
+  test('upgrades a 5b24e13 attempted pending row into reconcile-first recovery without redispatch', async () => {
+    const dir = await root(); const path = join(dir, 'organization-task-authority-v1.db');
+    const seeded = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      fault_hook: async (point) => { if (point === 'after_reservation') throw new Error('seed pending row'); },
+      mutate: async () => ({ source_revision: 7, receipt_id: 'unused' }),
+    });
+    await expect(seeded.reserve(auth, mutation)).rejects.toThrow('seed pending row');
+    seeded.close();
+    const current = new DatabaseSync(path);
+    const row = current.prepare(`SELECT organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,request_json FROM organization_task_mutations_v1`).get() as Record<string, unknown>;
+    current.exec('DROP TABLE organization_task_mutations_v1; CREATE TABLE organization_task_mutations_v1 (organization_id TEXT NOT NULL, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, call_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, binding_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, receipt_json TEXT, claim_owner TEXT, claim_until_ms INTEGER, PRIMARY KEY(organization_id,scope,idempotency_key)) STRICT;');
+    current.prepare(`INSERT INTO organization_task_mutations_v1(organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,request_json,attempt_count,state) VALUES(?,?,?,?,?,?,?,?,?)`)
+      .run(row.organization_id, row.scope, row.idempotency_key, row.call_id, row.request_sha256, row.binding_sha256, row.request_json, 1, 'pending');
+    current.close();
+    let mutations = 0; let reconciled = 0;
+    const upgraded = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      mutate: async () => { mutations += 1; return { source_revision: 7, receipt_id: 'must-not-mutate' }; },
+      reconcile: async () => { reconciled += 1; return { source_revision: 7, receipt_id: 'opaque-legacy-reconciled' }; },
+    });
+    await expect(upgraded.drain_once()).resolves.toBe(true);
+    expect(mutations).toBe(0); expect(reconciled).toBe(1);
+    await expect(upgraded.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 })).resolves.toMatchObject({ kind: 'receipt' });
     upgraded.close();
   });
 

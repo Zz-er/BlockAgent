@@ -48,6 +48,7 @@ export interface ConnectionInfo {
  * ships WITHOUT a default implementation: a non-loopback bind requires one (see below).
  */
 export type AuthenticateFn = (info: ConnectionInfo) => InvokerContext | null;
+export type HttpRouteHandler = (request: IncomingMessage, response: ServerResponse) => Promise<boolean>;
 
 /** Options for the WS transport. */
 export interface WsTransportOptions {
@@ -75,6 +76,8 @@ export interface WsTransportOptions {
   health?: () => HealthSnapshot;
   /** Random per-instance secret required by the loopback control wake endpoint. */
   controlToken?: string;
+  /** Optional authenticated application route mount on the same listener. */
+  http_handler?: HttpRouteHandler;
 }
 
 /** Loopback hosts that need no auth membrane in v0 (a local operator connection, §4.3). */
@@ -168,7 +171,7 @@ export function startWsTransport(
     // port (D6 §8 seam 3). `ws` would otherwise create its own bare server; we pass ours so a
     // plain HTTP request can be answered (health) while upgrades still reach the WS server.
     const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-      void handleHttp(req, res, host, opts.health, opts.controlToken);
+      void handleHttp(req, res, host, opts.health, opts.controlToken, opts.http_handler);
     });
     const wss = new WebSocketServer({ server: httpServer });
 
@@ -249,7 +252,9 @@ async function handleHttp(
   host: SessionHost,
   health: (() => HealthSnapshot) | undefined,
   controlToken: string | undefined,
+  httpHandler: HttpRouteHandler | undefined,
 ): Promise<void> {
+  if (httpHandler !== undefined && await httpHandler(req, res)) return;
   // Strip any query string; we only match the path.
   const path = (req.url ?? '').split('?')[0];
   if (health !== undefined && req.method === 'GET' && path === '/health') {

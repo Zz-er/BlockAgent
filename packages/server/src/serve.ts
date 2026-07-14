@@ -14,7 +14,7 @@ import { launch } from '@block-agent/cli/launch.js';
 import type { LauncherConfig } from '@block-agent/cli/types.js';
 
 import { SessionHost } from './session_host.js';
-import { startWsTransport, type WsTransport, type AuthenticateFn } from './ws_transport.js';
+import { startWsTransport, type WsTransport, type AuthenticateFn, type HttpRouteHandler } from './ws_transport.js';
 
 /** Options for `serve`. */
 export interface ServeOptions {
@@ -31,6 +31,8 @@ export interface ServeOptions {
   authenticate?: AuthenticateFn;
   /** Random secret for the loopback-only structured wake endpoint. */
   controlToken?: string;
+  /** Authenticated Organization/application route mounted beside the WS endpoint. */
+  http_handler?: HttpRouteHandler;
 }
 
 /** A running server: the host, the WS transport, and a combined shutdown. */
@@ -64,6 +66,7 @@ export async function serve(config: LauncherConfig, opts: ServeOptions): Promise
     // runtime snapshot. Always wired — it exposes only liveness counters (no tree content).
     health: () => host.health(),
     ...(opts.controlToken !== undefined ? { controlToken: opts.controlToken } : {}),
+    ...(opts.http_handler === undefined ? {} : { http_handler: opts.http_handler }),
   });
   return {
     host,

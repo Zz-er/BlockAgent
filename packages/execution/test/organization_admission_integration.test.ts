@@ -88,6 +88,50 @@ describe('Organization Node execution integration', () => {
     expect(Object.keys(journal.state.triggers)).toHaveLength(3);
   });
 
+  test('fences completion when authorization advances after gate evaluation but before terminal serialization', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-epoch-fence' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const crashed = await runtime(path, client, async (point) => { if (point === 'after_receipt_sync') throw new Error('crash after receipt'); });
+    await expect(crashed.kernel.execute_admission(crashed.admitted.admission_id, crashed.port)).rejects.toThrow('crash after receipt');
+    await crashed.journal.close();
+    let kernel: ExecutionKernel | undefined;
+    let activeJournal: Awaited<ReturnType<typeof runtime>>['journal'] | undefined;
+    const active = await runtime(path, client, async (point) => {
+      if (point === 'after_completion_gate_before_terminal') {
+        await kernel!.revoke_authorization({ version: 1, run_id: Object.values(activeJournal!.state.objectives)[0]!.active_run_id!, request_id: 'epoch-after-gate', reason: 'epoch advanced after gate' });
+      }
+    });
+    activeJournal = active.journal;
+    kernel = active.kernel;
+    const committed = active.journal.state.command_receipts_by_call_id['call-1']!;
+    const runId = committed.envelope.run_id;
+    const provenance = { event_id: committed.command_receipt_event_id, journal_seq: committed.journal_seq, event_family: 'command.receipt_committed', receipt_id: committed.command_receipt_event_id } as const;
+    await active.completion_attestor.attest({ version: 1, evidence_id: 'epoch-after-gate-evidence', objective_id: committed.envelope.objective_id, run_id: runId, requirement_id: 'organization-task-terminal', source: provenance });
+    await expect(active.kernel.complete_if_satisfied(runId)).resolves.toMatchObject({ stop_reason: 'authorization_revoked' });
+    expect(active.journal.state.runs[runId]!.state).toBe('blocked');
+    await active.journal.close(); service.close();
+  });
+
+  test('turns a higher-revision Organization cancellation into a terminal control for the active canonical Objective', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-cancel-control' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const crashed = await runtime(path, client, async (point) => { if (point === 'after_receipt_sync') throw new Error('crash after receipt'); });
+    await expect(crashed.kernel.execute_admission(crashed.admitted.admission_id, crashed.port)).rejects.toThrow('crash after receipt');
+    await crashed.journal.close();
+    const active = await runtime(path, client);
+    const objective = Object.values(active.journal.state.objectives)[0]!;
+    await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(active.journal, {
+      source: 'scheduled_scan', delivery_dedupe_key: 'cancel-active-objective', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
+    });
+    expect(Object.keys(active.journal.state.objectives)).toHaveLength(1);
+    expect(active.journal.state.objectives[objective.objective_id]!.completion.requirements[0]!.expected_state).toBe('complete');
+    await expect(active.kernel.complete_if_satisfied(objective.active_run_id!)).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    expect(active.journal.state.objectives[objective.objective_id]!.state).toBe('cancelled');
+    await active.journal.close(); service.close();
+  });
+
   test('reopens Kernel after remote commit before local receipt and reconciles without redispatch', async () => {
     const path = await root(); let mutations = 0;
     const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: `opaque-r-${++mutations}`, secret: 'explicit-secret', raw_target: 'https://authority.internal/task/42', nested: { mutable: { token: 'nested-secret' } } }) });

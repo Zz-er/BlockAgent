@@ -59,6 +59,8 @@ export interface ObjectiveRecord {
   state: ObjectiveState;
   active_run_id?: string;
   terminal_run_id?: string;
+  /** A higher-revision source control that must prevent a later completion. */
+  termination_intent?: { readonly action: 'cancel'; readonly trigger_id: string; readonly source_revision: number };
 }
 
 export interface TriggerRecord {
@@ -660,10 +662,14 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
       'source_revision',
       'completion_contract',
       'delivery_binding_ref',
+      'termination_intent',
     ],
     'admission',
   );
   if (admission.version !== 1) throw new Error('admission.version must be 1');
+  if (admission.termination_intent !== undefined && admission.termination_intent !== 'cancel') {
+    throw new Error('admission.termination_intent is unsupported');
+  }
   assertNonEmpty(admission.delivery_dedupe_key, 'delivery_dedupe_key');
   assertRevision(admission.source_revision, 'source_revision');
   if (typeof admission.completion_contract !== 'object'
@@ -719,6 +725,7 @@ export function normalizeAdmission(admission: ObjectiveAdmissionV1): ObjectiveAd
       ...(delivery === undefined ? {} : { delivery_binding_ref: delivery }),
     },
     ...(delivery === undefined ? {} : { delivery_binding_ref: delivery }),
+    ...(admission.termination_intent === undefined ? {} : { termination_intent: admission.termination_intent }),
   };
 }
 
@@ -1046,6 +1053,7 @@ function reduceObjectiveAdmitted(
       'state',
       'active_run_id',
       'terminal_run_id',
+      'termination_intent',
     ],
     'Objective record',
   );
@@ -1164,7 +1172,9 @@ function reduceTriggerAccepted(
     ? 'accepted'
     : 'stale';
   const completion = expectedStatus === 'accepted'
-    ? unionCompletionContracts(objective.completion, admission.completion_contract)
+    ? admission.termination_intent === 'cancel'
+      ? objective.completion
+      : unionCompletionContracts(objective.completion, admission.completion_contract)
     : objective.completion;
   if (expectedStatus === 'stale') {
     assertCompatibleDeliveryBinding(objective.completion, admission.completion_contract);
@@ -1186,6 +1196,11 @@ function reduceTriggerAccepted(
       trigger.source_revision,
     ),
     completion,
+    ...(expectedStatus === 'accepted' && admission.termination_intent === 'cancel'
+      ? objective.active_run_id === undefined
+        ? { state: 'cancelled' as const }
+        : { termination_intent: { action: 'cancel' as const, trigger_id: trigger.trigger_id, source_revision: trigger.source_revision } }
+      : {}),
   };
   return {
     ...state,

@@ -600,7 +600,9 @@ export class ExecutionJournal {
       ? 'accepted'
       : 'stale';
     const completion = status === 'accepted'
-      ? unionCompletionContracts(objective.completion, admission.completion_contract)
+      ? admission.termination_intent === 'cancel'
+        ? objective.completion
+        : unionCompletionContracts(objective.completion, admission.completion_contract)
       : objective.completion;
     if (status === 'stale') {
       assertCompatibleDeliveryBinding(objective.completion, admission.completion_contract);

@@ -31,6 +31,8 @@ export interface ObjectiveAdmissionV1 {
   source_revision: number;
   completion_contract: CompletionContractV1;
   delivery_binding_ref?: string;
+  /** A higher-revision control admission that terminates the canonical Objective. */
+  termination_intent?: 'cancel';
 }
 
 export interface ObjectiveAdmissionReceipt {

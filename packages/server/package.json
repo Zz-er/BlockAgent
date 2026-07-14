@@ -20,6 +20,7 @@
     "serve": "tsx src/bin.ts"
   },
   "dependencies": {
+    "@block-agent/app-organization_assistant": "*",
     "@block-agent/core": "*",
     "@block-agent/cli": "*",
     "@block-agent/protocol": "*",

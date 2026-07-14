@@ -152,21 +152,22 @@ describe('contract-model launch wiring', () => {
       const agent = await launch(config);
       expect(organizationAdmissionRuntime(agent.runtime)).toBeDefined();
       await expect(agent.operations.invoke_command('im_proxy.admit_objective_trigger', {
-        delivery_dedupe_key: 'im-cli-1', object_ref: 'opaque-task-cli', source_revision: 1, terminal_operation: 'cancel',
+        delivery_dedupe_key: 'im-cli-1', object_ref: 'opaque-task-cli', source_revision: 1,
       }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
       const taskEvent = await agent.operations.invoke_command('organization_assistant.admit_task_event', {
-        delivery_dedupe_key: 'event-cli-2', object_ref: 'opaque-task-cli', source_revision: 2, terminal_operation: 'cancel',
+        delivery_dedupe_key: 'event-cli-2', object_ref: 'opaque-task-cli', source_revision: 2,
       }, { invoker: 'app' });
       expect(taskEvent).toEqual({ ok: true, data: { admitted: true } });
-      const afterCancellation = organizationAdmissionRuntime(agent.runtime)!.journal;
-      expect(afterCancellation.state.objectives[Object.keys(afterCancellation.state.objectives)[0]!]!.completion.requirements[0]!.expected_state).toBe('cancel');
       await expect(agent.operations.invoke_command('organization_assistant.admit_scheduled_scan', {
         delivery_dedupe_key: 'scan-cli-3', object_ref: 'opaque-task-cli', source_revision: 3, terminal_operation: 'cancel',
       }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
       const journal = organizationAdmissionRuntime(agent.runtime)!.journal;
       expect(Object.keys(journal.state.objectives)).toHaveLength(1);
       expect(Object.keys(journal.state.triggers)).toHaveLength(3);
-      expect(journal.state.objectives[Object.keys(journal.state.objectives)[0]!]!.completion.requirements[0]!.minimum_source_revision).toBe(3);
+      expect(journal.state.objectives[Object.keys(journal.state.objectives)[0]!]!).toMatchObject({
+        state: 'cancelled', admitted_source_revision: 3,
+        completion: { requirements: [expect.objectContaining({ expected_state: 'complete', minimum_source_revision: 2 })] },
+      });
       await journal.close();
     } finally {
       if (previousOrganization === undefined) delete process.env['ORGANIZATION_NODE_ORGANIZATION_ID']; else process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = previousOrganization;

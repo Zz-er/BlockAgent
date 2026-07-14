@@ -35,6 +35,7 @@ function admission(options: {
   requirements?: readonly CompletionRequirementV1[];
   delivery?: string;
   object_id?: string;
+  termination_intent?: 'cancel';
 } = {}): ObjectiveAdmissionV1 {
   return {
     version: 1,
@@ -51,6 +52,7 @@ function admission(options: {
       ...(options.delivery === undefined ? {} : { delivery_binding_ref: options.delivery }),
     },
     ...(options.delivery === undefined ? {} : { delivery_binding_ref: options.delivery }),
+    ...(options.termination_intent === undefined ? {} : { termination_intent: options.termination_intent }),
   };
 }
 
@@ -197,6 +199,26 @@ describe('ExecutionJournal admission', () => {
       requirements: [requirement('terminal', 'failed')],
     }))).rejects.toThrow('requirement terminal conflicts with the existing contract');
     expect(journal.events).toHaveLength(1);
+  });
+
+  it('accepts a higher-revision cancellation without mutating the canonical completion contract', async () => {
+    const journal = deterministicJournal();
+    const completion = [requirement('terminal', 'complete')];
+    await journal.admit(admission({ requirements: completion, revision: 7 }));
+
+    await expect(journal.admit(admission({
+      dedupe: 'delivery-cancel', revision: 8,
+      requirements: [requirement('terminal', 'cancel')],
+      termination_intent: 'cancel',
+    }))).resolves.toEqual({ admission_id: 'trigger-2' });
+
+    expect(Object.keys(journal.state.objectives)).toEqual(['objective-1']);
+    expect(journal.state.objectives['objective-1']).toMatchObject({
+      state: 'cancelled',
+      admitted_source_revision: 8,
+      completion: { requirements: completion },
+    });
+    expect(journal.state.triggers['trigger-2']).toMatchObject({ objective_id: 'objective-1', status: 'accepted' });
   });
 
   it('rejects a later trigger that changes the Objective delivery binding', async () => {

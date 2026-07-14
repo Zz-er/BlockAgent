@@ -52,6 +52,7 @@ export type KernelFaultPoint =
   | 'after_external_commit'
   | 'after_delivery_evidence_sync'
   | 'after_delivery_gate'
+  | 'after_completion_gate_before_terminal'
   | 'before_epoch_check'
   | 'after_epoch_check'
   | 'before_provider_generation'
@@ -299,6 +300,9 @@ export class ExecutionKernel implements ExecutionDriver {
     if (objective?.active_run_id !== run_id) throw new Error('completion run is not the active Objective run');
     this.#active = true;
     try {
+      if (objective.termination_intent?.action === 'cancel') {
+        return this.#terminalResult(run, 'cancelled', run.turn_count);
+      }
       if (this.#deadlineReached(run) && run.termination_intent === undefined) {
         await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
         run = this.#journal.state.runs[run_id]!;
@@ -307,6 +311,9 @@ export class ExecutionKernel implements ExecutionDriver {
       const epoch = run.authorization_epoch;
       await this.#projectBlockers(run.objective_id, run.run_id);
       run = this.#journal.state.runs[run_id]!;
+      if (this.#journal.state.objectives[run.objective_id]?.termination_intent?.action === 'cancel') {
+        return this.#terminalResult(run, 'cancelled', run.turn_count);
+      }
       if (this.#deadlineReached(run) && run.termination_intent === undefined) {
         await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
         run = this.#journal.state.runs[run_id]!;
@@ -315,12 +322,16 @@ export class ExecutionKernel implements ExecutionDriver {
       if (run.authorization_epoch !== epoch || run.state !== 'running') return undefined;
       const completion = this.#gate.evaluate(run.objective_id);
       if (!completion.satisfied || completion.mode !== 'task') return undefined;
+      await this.#fault('after_completion_gate_before_terminal');
       return this.#serializeAuthority(async () => {
         const current = this.#journal.state.runs[run_id]!;
         if (this.#deadlineReached(current) && current.termination_intent === undefined) {
           await this.#commitDeadlineNow(current);
         }
         const fenced = this.#journal.state.runs[run_id]!;
+        if (this.#journal.state.objectives[fenced.objective_id]?.termination_intent?.action === 'cancel') {
+          return this.#terminalResultNow(fenced, 'cancelled', fenced.turn_count);
+        }
         if (fenced.termination_intent !== undefined) return this.#terminalResultNow(fenced, this.#terminationReason(fenced), fenced.turn_count);
         if (fenced.authorization_epoch !== epoch || fenced.state !== 'running') return undefined;
         return this.#terminalResultNow(fenced, 'completed', fenced.turn_count);
