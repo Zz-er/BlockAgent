@@ -465,23 +465,39 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    and replayed once the mutation completes — so no turn starts mid-registry-edit
   //    (INV #1: never change the builder index / tree while a render is in flight).
   let turnTail: Promise<void> = Promise.resolve();
+  let turnFailure: unknown;
+  let hasTurnFailure = false;
   let mutating = false;
   const parkedWakes: import('@block-agent/core/core/types.js').WakeEvent[] = [];
+  const enqueueWake = (event: import('@block-agent/core/core/types.js').WakeEvent): void => {
+    turnTail = turnTail
+      .then(async () => {
+        await runtime.on_wake(event);
+      })
+      .catch((error: unknown) => {
+        if (event.kind === 'execution_admission') return;
+        hasTurnFailure = true;
+        turnFailure = error;
+      });
+  };
   registry.wakeHook = (event) => {
     if (mutating) {
       parkedWakes.push(event);
       return;
     }
-    turnTail = turnTail
-      .then(async () => {
-        await runtime.on_wake(event);
-      })
-      .catch(() => undefined);
+    enqueueWake(event);
   };
   organization_admission?.bind_execution_wake?.((admission_id) => {
     registry.wakeHook?.({ kind: 'execution_admission', admission_id });
   });
-  turnBarriers.set(runtime, () => turnTail);
+  turnBarriers.set(runtime, async () => {
+    await turnTail;
+    if (!hasTurnFailure) return;
+    hasTurnFailure = false;
+    const failure = turnFailure;
+    turnFailure = undefined;
+    throw failure;
+  });
 
   // 7) Seed each app's projection blocks into the tree so they render from turn 1.
   //    The Renderer only renders block-name nodes present in the tree, and the apps
@@ -556,11 +572,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       mutating = false;
       const replay = parkedWakes.splice(0, parkedWakes.length);
       for (const event of replay) {
-        turnTail = turnTail
-          .then(async () => {
-            await runtime.on_wake(event);
-          })
-          .catch(() => undefined);
+        enqueueWake(event);
       }
     }
   };

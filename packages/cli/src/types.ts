@@ -187,7 +187,7 @@ export interface ServiceProxyConfig {
   enabled: boolean;
 }
 
-/** Explicit opt-in for the durable Execution Kernel diagnostic runtime. */
+/** Resolved configuration for the durable Execution Kernel runtime. */
 export interface ExecutionKernelConfig {
   enabled: boolean;
   instance_id: string;
@@ -222,8 +222,10 @@ export interface LauncherConfig {
     /** §2 skill progressive-disclosure mechanism; enabled by default (trusted in-process). */
     skill: SkillConfig;
   };
-  /** Absent or disabled preserves the legacy launch graph exactly. */
+  /** Present by default after `loadConfig`; absent only for direct fixtures or rollback. */
   execution_kernel?: ExecutionKernelConfig;
+  /** True only when the operator explicitly selected the deprecated legacy rollback. */
+  execution_legacy_rollback?: true;
   /**
    * OPTIONAL operator-supplied contract rebindings (C-API-7). The contract model
    * binds consumers to providers by TYPE (the contract name) via the registry's

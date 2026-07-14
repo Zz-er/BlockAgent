@@ -78,10 +78,32 @@ describe('loadConfig precedence', () => {
     expect(cfg.apps.agent_identity.enabled).toBe(true);
   });
 
-  it('keeps the execution kernel disabled unless explicitly configured', () => {
-    expect(loadConfig([], EMPTY_ENV).execution_kernel).toBeUndefined();
+  it('enables the execution kernel by default and retains an explicit deprecated rollback', () => {
+    expect(loadConfig([], EMPTY_ENV).execution_kernel).toEqual({
+      enabled: true,
+      instance_id: 'default',
+      organization_id: 'organization-default',
+    });
+    const rollback = loadConfig(['--execution-kernel=false'], EMPTY_ENV);
+    expect(rollback.execution_kernel).toBeUndefined();
+    expect(rollback.execution_legacy_rollback).toBe(true);
+
     const enabled = loadConfig(['--execution-kernel', '--execution-instance-id', 'agent-a', '--execution-organization-id', 'org-a'], EMPTY_ENV);
     expect(enabled.execution_kernel).toEqual({ enabled: true, instance_id: 'agent-a', organization_id: 'org-a' });
+  });
+
+  it('uses Organization Node scope for the default kernel and keeps source precedence', () => {
+    const env = loadConfig([], {
+      BLOCK_AGENT_EXECUTION_INSTANCE_ID: 'env-agent',
+      ORGANIZATION_NODE_ORGANIZATION_ID: 'env-org',
+    });
+    expect(env.execution_kernel).toEqual({ enabled: true, instance_id: 'env-agent', organization_id: 'env-org' });
+
+    const flags = loadConfig([
+      '--execution-instance-id', 'flag-agent',
+      '--execution-organization-id', 'flag-org',
+    ], { BLOCK_AGENT_EXECUTION_INSTANCE_ID: 'env-agent', ORGANIZATION_NODE_ORGANIZATION_ID: 'env-org' });
+    expect(flags.execution_kernel).toEqual({ enabled: true, instance_id: 'flag-agent', organization_id: 'flag-org' });
   });
 
   it('never places an api key into the resolved config', () => {

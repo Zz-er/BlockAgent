@@ -19,7 +19,7 @@ afterEach(async () => Promise.all(roots.splice(0).map((path) => rm(path, { recur
 
 const envelope = {
   version: 1 as const, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', call_id: 'call-1',
-  attempt: 1, idempotency_key: 'key-1', deadline_at: '2026-07-14T12:00:00.000Z', fence_token: 'epoch-1',
+  attempt: 1, idempotency_key: 'key-1', deadline_at: '2099-07-14T12:00:00.000Z', fence_token: 'epoch-1',
 };
 const args = { operation: 'complete', task_ref: 'opaque-task-a', terminal_state: 'done' } as const;
 const mutation: ManagedExternalDispatch = {
@@ -101,4 +101,4 @@ test('entrypoint configuration owns the Organization authority route and restart
     await second.close();
     await new Promise<void>((resolve, reject) => domain.close((error) => error === undefined ? resolve() : reject(error)));
   }
-});
+}, 30_000);

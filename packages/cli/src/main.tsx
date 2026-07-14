@@ -21,7 +21,7 @@
  */
 
 import { render } from './ink.js';
-import { loadConfig } from './config.js';
+import { LEGACY_EXECUTION_DEPRECATION_WARNING, loadConfig } from './config.js';
 import { bootstrap, BootstrapError } from './bootstrap.js';
 import { launch } from './launch.js';
 import { App } from './ui/App.js';
@@ -96,6 +96,9 @@ async function main(): Promise<void> {
     rootDir: boot.root,
     rootExplicit: boot.rootExplicit,
   });
+  if (config.execution_legacy_rollback === true) {
+    console.error(LEGACY_EXECUTION_DEPRECATION_WARNING);
+  }
   let agent;
   try {
     agent = await launch(config);

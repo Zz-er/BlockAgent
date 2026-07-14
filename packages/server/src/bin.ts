@@ -33,7 +33,11 @@ import { join } from 'node:path';
 import { argv } from 'node:process';
 import { pathToFileURL } from 'node:url';
 
-import { loadConfig, parseFlags } from '@block-agent/cli/config.js';
+import {
+  LEGACY_EXECUTION_DEPRECATION_WARNING,
+  loadConfig,
+  parseFlags,
+} from '@block-agent/cli/config.js';
 import { bootstrap, BootstrapError } from '@block-agent/cli/bootstrap.js';
 import type { LauncherConfig } from '@block-agent/cli/types.js';
 import { createOrganizationTaskNodeCompositionFromEnv } from '@block-agent/app-organization_assistant/task_authority.js';
@@ -69,7 +73,7 @@ export function resolveServeConfig(
   // The full runtime config from the SAME precedence chain the CLI uses (flags > file > env >
   // defaults). `--config <path>` is honored inside loadConfig (it reads that key itself). The
   // root_dir (resolved by bootstrap, default cwd) homes the config file + storage base.
-  const base = loadConfig(argv, env, opts);
+  const base = loadConfig(argv, env, { ...opts, defaultExecutionInstanceId: name });
 
   // root + --name are orthogonal two layers (root-dir-architecture.md §4): root = the
   // process-level isolation boundary, --name = the instance sub-division INSIDE it. The
@@ -77,7 +81,10 @@ export function resolveServeConfig(
   // `.block-agent` state. `base.storage_dir` is now ALWAYS the root (loadConfig sets it),
   // so the old `?? cwd` is gone — a missing InstanceConfig root can no longer leak to cwd.
   const root = base.storage_dir ?? process.cwd();
-  const config: LauncherConfig = { ...base, storage_dir: join(root, name) };
+  const config: LauncherConfig = {
+    ...base,
+    storage_dir: join(root, name),
+  };
 
   const portFlag = flags['port'];
   const port =
@@ -153,10 +160,13 @@ export async function main(
     return;
   }
 
-  const { name, host } = resolveServeConfig(argv, env, {
+  const { config, name, host } = resolveServeConfig(argv, env, {
     rootDir: boot.root,
     rootExplicit: boot.rootExplicit,
   });
+  if (config.execution_legacy_rollback === true) {
+    process.stderr.write(`${LEGACY_EXECUTION_DEPRECATION_WARNING}\n`);
+  }
 
   let server: RunningServer;
   try {

@@ -118,6 +118,7 @@ describe('contract-model launch wiring', () => {
     const agent = await launch(cfg);
     expect(agent.registry.get('stats')).toBeNull();
     expect(agent.registry.get('task')).not.toBeNull();
+    await agent.shutdown?.();
   });
   it('registers the Organization Node keyed task authority only when the assistant is configured', async () => {
     const previousUrl = process.env['ORGANIZATION_NODE_URL'];

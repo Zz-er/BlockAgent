@@ -32,6 +32,11 @@ import type {
  */
 export const DEFAULTS: LauncherConfig = {
   provider: { kind: 'anthropic', model: 'claude-opus-4-7' },
+  execution_kernel: {
+    enabled: true,
+    instance_id: 'default',
+    organization_id: 'organization-default',
+  },
   apps: {
     agent_identity: { enabled: true },
     messages: { enabled: true },
@@ -63,6 +68,10 @@ export const DEFAULTS: LauncherConfig = {
   },
   welcome: { cube: true },
 };
+
+/** Printed by both production entry points when the temporary rollback is selected. */
+export const LEGACY_EXECUTION_DEPRECATION_WARNING =
+  'warning: --execution-kernel=false selects deprecated legacy execution; this rollback is temporary and will be removed after one release cycle.';
 
 /** The config file consulted when `--config` is absent (design §3 / §11.4). */
 export const DEFAULT_CONFIG_FILE = 'block-agent.config.json';
@@ -360,7 +369,7 @@ export function resolveRootDir(
 export function loadConfig(
   argv: readonly string[],
   env: NodeJS.ProcessEnv,
-  opts?: { rootDir?: string; rootExplicit?: boolean },
+  opts?: { rootDir?: string; rootExplicit?: boolean; defaultExecutionInstanceId?: string },
 ): LauncherConfig {
   const flags = parseFlags(argv);
 
@@ -461,7 +470,12 @@ export function loadConfig(
   // `Record<string,string>` in the file; absent / malformed → undefined (nothing in
   // the default path reads it). Only string→string entries survive the narrowing.
   const contract_bindings = resolveContractBindings(file['contract_bindings']);
-  const execution_kernel = resolveExecutionKernel(flags, file, env);
+  const execution_kernel = resolveExecutionKernel(
+    flags,
+    file,
+    env,
+    opts?.defaultExecutionInstanceId ?? DEFAULTS.execution_kernel?.instance_id,
+  );
 
   return {
     provider,
@@ -487,6 +501,7 @@ export function loadConfig(
     ...(allow_purge ? { allow_purge } : {}),
     ...(contract_bindings !== undefined ? { contract_bindings } : {}),
     ...(execution_kernel === undefined ? {} : { execution_kernel }),
+    ...(execution_kernel === undefined ? { execution_legacy_rollback: true as const } : {}),
     // The file `loadConfig` actually consulted — so `/app *` write-backs target it
     // (not a re-guessed default). Always defined here (default file name when no flag).
     config_path: configPath,
@@ -660,28 +675,33 @@ function resolveContractBindings(v: unknown): Record<string, string> | undefined
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Explicit opt-in only. A partial configuration is rejected rather than inventing scope. */
+/** Kernel is the compiled default; an explicit false is the temporary legacy rollback. */
 function resolveExecutionKernel(
   flags: ParsedFlags,
   file: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
+  defaultInstanceId: string | undefined,
 ): LauncherConfig['execution_kernel'] {
   const fromFile = pickObject(file['execution_kernel']);
   const enabled = pick(
     asBool(flags['execution-kernel']),
     asBool(fromFile['enabled']),
     asBool(env['BLOCK_AGENT_EXECUTION_KERNEL']),
-  ) ?? false;
+    DEFAULTS.execution_kernel?.enabled,
+  ) ?? true;
   if (!enabled) return undefined;
   const instance_id = pick(
     asString(flags['execution-instance-id']),
     asString(fromFile['instance_id']),
     asString(env['BLOCK_AGENT_EXECUTION_INSTANCE_ID']),
+    defaultInstanceId,
   );
   const organization_id = pick(
     asString(flags['execution-organization-id']),
     asString(fromFile['organization_id']),
     asString(env['BLOCK_AGENT_EXECUTION_ORGANIZATION_ID']),
+    asString(env['ORGANIZATION_NODE_ORGANIZATION_ID']),
+    DEFAULTS.execution_kernel?.organization_id,
   );
   if (instance_id === undefined || organization_id === undefined) {
     throw new Error('execution kernel requires instance_id and organization_id');

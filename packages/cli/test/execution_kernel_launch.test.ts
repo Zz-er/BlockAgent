@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -13,6 +13,8 @@ import {
 import { computeDeliveryDigest } from '@block-agent/app-im_proxy/keyed_delivery.js';
 
 import { awaitTurnsSettled, executionKernelRuntime, launch, organizationAdmissionRuntime } from '../src/launch.js';
+import { loadConfig } from '../src/config.js';
+import { makeCliChannel } from '../src/cli_channel.js';
 import type { LauncherConfig } from '../src/types.js';
 
 const roots: string[] = [];
@@ -55,6 +57,12 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function openAiEndpoint(turn: 'terminal' | 'final'): Promise<{ base: string; requests: Array<Record<string, unknown>> }> {
   const requests: Array<Record<string, unknown>> = [];
   const server = createServer((request, response) => {
@@ -85,6 +93,45 @@ async function openAiEndpoint(turn: 'terminal' | 'final'): Promise<{ base: strin
     });
   });
   return { base: await listen(server), requests };
+}
+
+async function blockedTerminalEndpoint(): Promise<{
+  base: string;
+  started: Promise<void>;
+  release(): void;
+}> {
+  const started = deferred();
+  const released = deferred();
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => void (async () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        tools: Array<{ function: { name: string; description: string } }>;
+      };
+      const command = body.tools.find((item) => item.function.description.includes('Kernel-only keyed'));
+      if (command === undefined) throw new Error('production Organization command is unavailable');
+      started.resolve();
+      await released.promise;
+      const event = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{
+        index: 0, id: 'blocked-terminal-call', function: {
+          name: command.function.name,
+          arguments: JSON.stringify({ operation: 'complete', task_ref: 'opaque-production-task', terminal_state: 'done' }),
+        },
+      }] } }] })}\n\n`;
+      const payload = `${event}data: [DONE]\n\n`;
+      response.writeHead(200, {
+        'connection': 'close',
+        'content-length': Buffer.byteLength(payload),
+        'content-type': 'text/event-stream',
+      });
+      response.end(payload);
+    })().catch((error) => {
+      if (!response.headersSent) response.writeHead(500);
+      response.end(String(error));
+    }));
+  });
+  return { base: await listen(server), started: started.promise, release: released.resolve };
 }
 
 async function organizationAuthority(sourceRevision: number): Promise<string> {
@@ -217,7 +264,7 @@ function replyProductionConfig(storage_dir: string, providerBase: string): Launc
 }
 
 describe('execution kernel launch composition', () => {
-  it('leaves the legacy default unchanged and creates one durable query runtime only when opted in', async () => {
+  it('keeps direct legacy fixtures explicit and creates one durable query runtime when configured', async () => {
     const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-launch-'));
     roots.push(root);
     const legacy = await launch(config(root));
@@ -247,6 +294,28 @@ describe('execution kernel launch composition', () => {
     await organizationAdmissionRuntime(restarted.runtime)!.journal.close();
   });
 
+  it('launches the compiled default through the Kernel and honors only the explicit rollback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-default-'));
+    roots.push(root);
+    const enabledConfig = loadConfig(['--dry-run'], {}, { rootDir: root, rootExplicit: true });
+    const enabled = await launch(enabledConfig);
+    try {
+      expect(executionKernelRuntime(enabled.runtime)?.instance_id).toBe('default');
+      await expect(makeCliChannel(enabled).submit('legacy wake must not bypass admission'))
+        .rejects.toThrow('managed execution requires an explicit execution_admission event');
+    } finally {
+      await enabled.shutdown?.();
+    }
+
+    const rollbackConfig = loadConfig(['--dry-run', '--execution-kernel=false'], {}, {
+      rootDir: root,
+      rootExplicit: true,
+    });
+    const rollback = await launch(rollbackConfig);
+    expect(rollbackConfig.execution_legacy_rollback).toBe(true);
+    expect(executionKernelRuntime(rollback.runtime)).toBeUndefined();
+  });
+
   it('drives a production opt-in admission into durable objective, run, turn, and context records', async () => {
     const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-live-'));
     roots.push(root);
@@ -271,7 +340,9 @@ describe('execution kernel launch composition', () => {
     roots.push(root);
     const provider = await openAiEndpoint('terminal');
     await organizationAuthority(3);
-    const enabled = await launch(productionConfig(root, provider.base));
+    const launchConfig = productionConfig(root, provider.base);
+    launchConfig.apps.task.enabled = true;
+    const enabled = await launch(launchConfig);
     const composition = organizationAdmissionRuntime(enabled.runtime)!;
     journals.push(composition.journal);
 
@@ -295,6 +366,7 @@ describe('execution kernel launch composition', () => {
     const positions = ordered.map((type) => types.lastIndexOf(type as never));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((left, right) => left - right));
+    expect(existsSync(join(root, '.block-agent', 'apps', 'task', 'tasks.jsonl'))).toBe(false);
     journals.splice(journals.indexOf(composition.journal), 1);
     await composition.journal.close();
   });
@@ -342,6 +414,74 @@ describe('execution kernel launch composition', () => {
     await composition.journal.close();
   });
 
+  it('cancels production Organization work while provider generation is in flight', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-production-cancel-'));
+    roots.push(root);
+    const provider = await blockedTerminalEndpoint();
+    await organizationAuthority(2);
+    const enabled = await launch(productionConfig(root, provider.base));
+    const composition = organizationAdmissionRuntime(enabled.runtime)!;
+    journals.push(composition.journal);
+
+    await composition.admission.task_event({
+      delivery_dedupe_key: 'production-cancel-start', object_ref: 'opaque-production-task', source_revision: 1,
+    });
+    await provider.started;
+    const originalTrigger = Object.values(composition.journal.state.triggers)[0]!;
+    await composition.admission.task_event({
+      delivery_dedupe_key: 'production-cancel-control', object_ref: 'opaque-production-task', source_revision: 2,
+      terminal_operation: 'cancel',
+    });
+    provider.release();
+    await awaitTurnsSettled(enabled.runtime);
+
+    const run = Object.values(composition.journal.state.runs)[0]!;
+    const triggers = Object.values(composition.journal.state.triggers);
+    expect(triggers).toHaveLength(2);
+    expect(run.trigger_id).toBe(originalTrigger.trigger_id);
+    expect(triggers[1]?.termination_intent).toBe('cancel');
+    expect(run.authorization_epoch).toBeGreaterThan(0);
+    expect(run.state).toBe('cancelled');
+    expect(run.stop_reason).toBe('cancelled');
+    expect(Object.values(composition.journal.state.kernel_calls_by_call_id)).toEqual([
+      expect.objectContaining({ state: 'skipped', reason: 'authorization epoch changed' }),
+    ]);
+    expect(Object.values(composition.journal.state.command_receipts_by_call_id)).toHaveLength(0);
+    expect(Object.values(composition.journal.state.completion_evidence_by_id)).toHaveLength(0);
+    journals.splice(journals.indexOf(composition.journal), 1);
+    await composition.journal.close();
+  });
+
+  it('fences production Organization work when authorization is revoked during generation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-production-revoke-'));
+    roots.push(root);
+    const provider = await blockedTerminalEndpoint();
+    await organizationAuthority(1);
+    const enabled = await launch(productionConfig(root, provider.base));
+    const composition = organizationAdmissionRuntime(enabled.runtime)!;
+    journals.push(composition.journal);
+
+    await composition.admission.task_event({
+      delivery_dedupe_key: 'production-revoke-start', object_ref: 'opaque-production-task', source_revision: 1,
+    });
+    await provider.started;
+    const run = Object.values(composition.journal.state.runs)[0]!;
+    await composition.kernel!.revoke_authorization({
+      version: 1, run_id: run.run_id, request_id: 'production-revoke-control', reason: 'release-gate revocation',
+    });
+    provider.release();
+    await awaitTurnsSettled(enabled.runtime);
+
+    const revoked = composition.journal.state.runs[run.run_id]!;
+    expect(revoked.authorization_epoch).toBeGreaterThan(0);
+    expect(revoked.state).toBe('blocked');
+    expect(revoked.stop_reason).toBe('authorization_revoked');
+    expect(Object.values(composition.journal.state.kernel_calls_by_call_id)).toHaveLength(0);
+    expect(Object.values(composition.journal.state.completion_evidence_by_id)).toHaveLength(0);
+    journals.splice(journals.indexOf(composition.journal), 1);
+    await composition.journal.close();
+  });
+
   it('delivers a production reply exactly once and completes from durable receipt evidence', async () => {
     const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-production-reply-'));
     roots.push(root);
@@ -362,8 +502,19 @@ describe('execution kernel launch composition', () => {
     expect(snapshot.objectives[0]?.completion.mode).toBe('reply');
     expect(snapshot.objectives[0]?.state).toBe('completed');
     expect(snapshot.runs[0]?.state).toBe('completed');
-    expect(Object.values(composition.journal.state.kernel_deliveries_by_run_id)[0]?.state).toBe('receipt_committed');
+    const trigger = Object.values(composition.journal.state.triggers)[0]!;
+    const run = Object.values(composition.journal.state.runs)[0]!;
+    const deliveryRecord = Object.values(composition.journal.state.kernel_deliveries_by_run_id)[0]!;
+    expect(deliveryRecord.state).toBe('receipt_committed');
+    expect(new Set([trigger.trigger_id, run.run_id, deliveryRecord.delivery_id]).size).toBe(3);
+    expect(run.trigger_id).toBe(trigger.trigger_id);
+    expect(deliveryRecord.run_id).toBe(run.run_id);
     expect(Object.values(composition.journal.state.completion_evidence_by_id)[0]?.kind).toBe('delivery_receipt');
+    const types = composition.journal.events.map((event) => event.payload.type);
+    expect(types.indexOf('trigger.accepted')).toBe(-1);
+    expect(types.indexOf('run.started')).toBeLessThan(types.indexOf('delivery.prepared'));
+    expect(types.indexOf('delivery.receipt_committed')).toBeLessThan(types.indexOf('completion.evidence_attested'));
+    expect(types.indexOf('completion.evidence_attested')).toBeLessThan(types.indexOf('run.terminal'));
     journals.splice(journals.indexOf(composition.journal), 1);
     await composition.journal.close();
   });
@@ -384,6 +535,11 @@ describe('execution kernel launch composition', () => {
     expect(delivery.sends).toHaveLength(1);
     expect(Object.values(firstComposition.journal.state.runs)[0]?.state).not.toBe('completed');
     await firstComposition.journal.close();
+    const diagnosticTrace = join(root, '.block-agent', 'apps', 'turn_log', 'runtime_log.jsonl');
+    writeFileSync(diagnosticTrace, '{"diagnostic_only":true}\n');
+    expect(existsSync(diagnosticTrace)).toBe(true);
+    rmSync(diagnosticTrace);
+    expect(existsSync(diagnosticTrace)).toBe(false);
 
     const restarted = await launch(launchConfig);
     const recovered = organizationAdmissionRuntime(restarted.runtime)!;

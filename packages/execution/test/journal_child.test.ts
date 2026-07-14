@@ -5,6 +5,7 @@ import { join, sep } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { ContextBlobStore } from '../src/blob_store.js';
 import {
   JsonlExecutionJournal,
   createNodeJournalIo,
@@ -234,5 +235,21 @@ describe('journal child process crash barriers', () => {
     expect([0, 1]).toContain(recovered.snapshotCursor);
     expect(recovered.state.seq).toBe(1);
     await recovered.close();
+  });
+
+  it('reclaims a synced unpublished blob after process death before publishing exact bytes once', async () => {
+    const path = await root();
+    const writer = child(path, 'blob-temp');
+    await phase(writer, 'blob-temp-synced');
+    await kill(writer);
+    expect((await readdir(path)).some((name) => name.endsWith('.tmp'))).toBe(true);
+
+    const recovered = await ContextBlobStore.open(path);
+    expect((await readdir(path)).some((name) => name.includes('.tmp'))).toBe(false);
+    const bytes = Buffer.from('crash-created-temporary-blob');
+    const ref = await recovered.put(bytes);
+
+    expect(await recovered.get(ref)).toEqual(bytes);
+    expect((await readdir(path)).filter((name) => name === `${ref.sha256}.blob`)).toHaveLength(1);
   });
 });

@@ -15,6 +15,7 @@
   },
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
+    "test:all": "npm run test --workspaces --if-present",
     "test": "npm run test -w @block-agent/core",
     "dev": "npm run dev -w @block-agent/core",
     "start": "tsx packages/cli/src/main.tsx",

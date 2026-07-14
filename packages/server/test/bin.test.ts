@@ -48,6 +48,26 @@ describe('resolveServeConfig — headless serve instance keying', () => {
   it('honors the loadConfig precedence chain (flags resolve the provider)', () => {
     const { config } = resolveServeConfig(['--name', 'a', '--provider', 'mock'], {});
     expect(config.provider.kind).toBe('mock');
+    expect(config.execution_kernel).toEqual({
+      enabled: true,
+      instance_id: 'a',
+      organization_id: 'organization-default',
+    });
+  });
+
+  it('preserves the explicit one-release legacy rollback', () => {
+    const { config } = resolveServeConfig([
+      '--name', 'legacy-a', '--provider', 'mock', '--execution-kernel=false',
+    ], {});
+    expect(config.execution_kernel).toBeUndefined();
+    expect(config.execution_legacy_rollback).toBe(true);
+  });
+
+  it('does not rewrite an explicitly selected instance named default', () => {
+    const { config } = resolveServeConfig([
+      '--name', 'server-name', '--provider', 'mock', '--execution-instance-id', 'default',
+    ], {});
+    expect(config.execution_kernel?.instance_id).toBe('default');
   });
 
   it('never carries an API key in the resolved config (key stays env-only)', () => {

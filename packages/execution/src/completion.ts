@@ -16,7 +16,7 @@ import {
 } from './model.js';
 import type { EvidenceJournalPort } from './progress.js';
 import { ExecutionJournal } from './journal.js';
-import { JsonlExecutionJournal } from './jsonl_journal.js';
+import { JsonlExecutionJournal, canonicalJournalJson } from './jsonl_journal.js';
 
 export interface CompletionEvidenceCandidateV1 {
   readonly version: 1;
@@ -270,7 +270,7 @@ function sameCandidate(evidence: AttestedEvidenceV1, candidate: CompletionEviden
     && evidence.objective_id === candidate.objective_id
     && evidence.run_id === candidate.run_id
     && evidence.requirement_id === candidate.requirement_id
-    && JSON.stringify(evidence.source) === JSON.stringify(candidate.source);
+    && canonicalJournalJson(evidence.source) === canonicalJournalJson(candidate.source);
 }
 function assertRecord(value: unknown, field: string): asserts value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`${field} must be an object`);
