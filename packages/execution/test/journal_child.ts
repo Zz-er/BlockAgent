@@ -14,7 +14,11 @@ if (root === undefined || mode === undefined) throw new Error('root and mode are
 
 if (mode === 'blob-temp') {
   const store = await ContextBlobStore.open(root, {
-    io: { mkdir: async () => undefined, syncDirectoryStrict: async () => undefined },
+    io: {
+      mkdir: async () => undefined,
+      inspectDirectory: async () => undefined,
+      syncDirectoryStrict: async () => undefined,
+    },
     beforePublish: async () => {
       process.send?.({ phase: 'blob-temp-synced' });
       await new Promise<void>(() => { setInterval(() => undefined, 1_000); });

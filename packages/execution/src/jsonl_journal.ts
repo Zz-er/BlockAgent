@@ -31,7 +31,7 @@ import {
   reduceExecutionEvent,
   upcastExecutionEventEnvelopeAfterHashVerification,
 } from './model.js';
-import { ensureDurableDirectory } from './durable_directory.js';
+import { ensureDurableDirectory, inspectNodeDirectory } from './durable_directory.js';
 import {
   createObservationAppendAuthority,
   type ObservationAppendAuthority,
@@ -94,6 +94,7 @@ export interface JournalFile {
 
 export interface JournalIo {
   mkdir(path: string): Promise<void>;
+  inspectDirectory(path: string): Promise<void>;
   readFile(path: string): Promise<Buffer>;
   openFile(path: string, flags: string): Promise<JournalFile>;
   rename(from: string, to: string): Promise<void>;
@@ -125,6 +126,7 @@ interface WriterLock {
 export function createNodeJournalIo(options: NodeDirectoryDurabilityOptions = {}): JournalIo {
   return {
     mkdir: async (path) => { await mkdir(path); },
+    inspectDirectory: inspectNodeDirectory,
     readFile: async (path) => readFile(path),
     openFile: async (path, flags) => {
       const handle = await openNodeFile(path, flags);

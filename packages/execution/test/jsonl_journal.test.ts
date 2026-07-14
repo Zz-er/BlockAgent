@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -38,6 +38,20 @@ describe('node journal directory durability adapter', () => {
       sync_windows_directory: async () => { throw new Error('FlushFileBuffers failed'); },
     });
     await expect(failing.syncDirectory('C:/durable-parent')).rejects.toThrow('FlushFileBuffers failed');
+  });
+
+  it('rejects a real directory link and non-directory entry', async () => {
+    const root = await tempRoot();
+    const directory = join(root, 'directory');
+    const directoryLink = join(root, 'directory-link');
+    const file = join(root, 'file');
+    await mkdir(directory);
+    await symlink(directory, directoryLink, process.platform === 'win32' ? 'junction' : 'dir');
+    await writeFile(file, 'not a directory');
+    const io = createNodeJournalIo();
+
+    await expect(io.inspectDirectory(directoryLink)).rejects.toThrow('symbolic link');
+    await expect(io.inspectDirectory(file)).rejects.toThrow('not a directory');
   });
 });
 
@@ -148,18 +162,34 @@ describe('JsonlExecutionJournal append and replay', () => {
 
   it('syncs the journal directory before a newly opened authority is returned', async () => {
     const root = await tempRoot();
+    const directory = join(root, 'instance');
     const base = createTestJournalIo();
-    let directorySyncs = 0;
+    const phases: string[] = [];
     const io = wrappedIo({
+      mkdir: async (path) => {
+        if (path === directory) phases.push('mkdir-instance');
+        await base.mkdir(path);
+      },
+      inspectDirectory: async (path) => {
+        if (path === directory) phases.push('inspect-instance');
+        await base.inspectDirectory(path);
+      },
+      openFile: async (path, flags) => {
+        if (path === join(directory, 'journal.jsonl') && flags === 'w+') phases.push('create-journal');
+        return base.openFile(path, flags);
+      },
       syncDirectory: async (path) => {
-        directorySyncs += 1;
-        if (process.platform !== 'win32') await base.syncDirectory(path);
+        if (path === root) phases.push('sync-parent');
+        if (path === directory) phases.push('sync-instance');
+        await base.syncDirectory(path);
       },
     });
 
-    const journal = await open(root, { io });
+    const journal = await open(directory, { io });
 
-    expect(directorySyncs).toBe(1);
+    expect(phases).toEqual([
+      'mkdir-instance', 'inspect-instance', 'sync-parent', 'create-journal', 'sync-instance',
+    ]);
     await journal.close();
   });
 
@@ -672,7 +702,7 @@ describe('JsonlExecutionJournal snapshots', () => {
     async (phase) => {
       const root = await tempRoot();
       const base = createTestJournalIo();
-      let directorySyncs = 0;
+      let snapshotStarted = false;
       const io = wrappedIo({
         openFile: async (path, flags) => {
           const file = await base.openFile(path, flags);
@@ -685,8 +715,7 @@ describe('JsonlExecutionJournal snapshots', () => {
         },
         rename: phase === 'rename' ? async () => { throw new Error('snapshot rename fault'); } : base.rename,
         syncDirectory: async (path) => {
-          directorySyncs += 1;
-          if (phase === 'dir-sync' && directorySyncs > 1) {
+          if (phase === 'dir-sync' && snapshotStarted && path === root) {
             throw new Error('snapshot dir fault');
           }
           await base.syncDirectory(path);
@@ -694,6 +723,7 @@ describe('JsonlExecutionJournal snapshots', () => {
       });
       const journal = await open(root, { io });
       await journal.admit(ADMISSION);
+      snapshotStarted = true;
 
       await expect(journal.writeSnapshot()).rejects.toThrow('fault');
       await journal.close();

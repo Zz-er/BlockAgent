@@ -20,7 +20,11 @@ async function root() {
 
 function store(path: string, options: Parameters<typeof ContextBlobStore.open>[1] = {}) {
   return ContextBlobStore.open(path, {
-    io: { mkdir: async () => undefined, syncDirectoryStrict: async () => undefined },
+    io: {
+      mkdir: async () => undefined,
+      inspectDirectory: async () => undefined,
+      syncDirectoryStrict: async () => undefined,
+    },
     ...options,
   });
 }
@@ -143,6 +147,30 @@ describe('ContextBlobStore', () => {
     const publication = strictStore.put(Buffer.from('strict-publication'));
 
     await expect(publication).resolves.toMatchObject({ length: 18 });
+  });
+
+  it('verifies and parent-flushes the exact directory before opening the store', async () => {
+    const parent = await root();
+    const directory = join(parent, 'contexts');
+    const base = createNodeBlobStoreIo();
+    const phases: string[] = [];
+
+    await ContextBlobStore.open(directory, { io: {
+      mkdir: async (path) => {
+        if (path === directory) phases.push('mkdir-contexts');
+        await base.mkdir(path);
+      },
+      inspectDirectory: async (path) => {
+        if (path === directory) phases.push('inspect-contexts');
+        await base.inspectDirectory(path);
+      },
+      syncDirectoryStrict: async (path) => {
+        if (path === parent) phases.push('sync-parent');
+        await base.syncDirectoryStrict(path);
+      },
+    } });
+
+    expect(phases).toEqual(['mkdir-contexts', 'inspect-contexts', 'sync-parent']);
   });
 
   it('uses the native Windows parent-directory flush adapter when selected', async () => {
