@@ -101,7 +101,8 @@ export interface DeliveryReceiptV1 {
 
 export type DeliveryFailureCodeV1 =
   | 'authentication_failed' | 'permission_denied' | 'invalid_request' | 'remote_rejected'
-  | 'body_too_large' | 'payload_integrity_failed'
+  | 'body_too_large' | 'payload_integrity_failed' | 'migration_required'
+  | 'dependency_timeout' | 'dependency_unavailable'
   | 'binding_mismatch' | 'digest_mismatch' | 'key_mismatch' | 'idempotency_conflict'
   | 'not_found' | 'network' | 'deadline_exceeded';
 

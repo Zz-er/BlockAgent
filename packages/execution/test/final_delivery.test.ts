@@ -435,6 +435,53 @@ describe('safe final delivery', () => {
       .toMatchObject({ state: 'uncertain', reason: 'timeout' });
   });
 
+  it('persists deadline intent before delivery.uncertain and recovers a crash without completing', async () => {
+    const handle = new DeliveryHandle(); let crash = true;
+    const timeoutRunner: KernelTimeoutRunner = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'delivery') { void task(); throw timeoutError(); }
+      return task();
+    };
+    const setupResult = await setup(handle, (point) => {
+      if (point === 'after_journal_sync:delivery.uncertain' && crash) throw new Error('crash-after-timeout-marker');
+    }, () => '2026-07-14T00:00:00.000Z', timeoutRunner);
+    const port = new ScriptedPort({ declaration: READ, committer: setupResult.context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    await expect(setupResult.driver.execute_admission(setupResult.context.admission_id, port))
+      .rejects.toThrow('crash-after-timeout-marker');
+    const crashedRun = Object.values(setupResult.context.journal.state.runs)[0]!;
+    expect(crashedRun.termination_intent?.action).toBe('deadline');
+    crash = false;
+    handle.reconcileOutcome = { kind: 'receipt', receipt: { message_id: 'message-1', seq: 3 },
+      binding_ref: 'binding-1', request_sha256: handle.request_digest('answer'),
+      idempotency_key: handle.request_digest('answer') };
+    const recovered = recoveredDriver(setupResult);
+    const result = await recovered.driver.execute_admission(setupResult.context.admission_id, port);
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    expect(Object.values(recovered.journal.state.runs)[0]?.state).toBe('failed');
+  });
+
+  it('repairs a legacy durable timeout marker that has no deadline intent before reconcile', async () => {
+    const handle = new DeliveryHandle();
+    handle.deliverOutcome = { kind: 'uncertain', code: 'timeout' } as never;
+    const setupResult = await setup(handle);
+    const port = new ScriptedPort({ declaration: READ, committer: setupResult.context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    await expect(setupResult.driver.execute_admission(setupResult.context.admission_id, port))
+      .resolves.toMatchObject({ stop_reason: 'command_uncertain' });
+    expect(Object.values(setupResult.context.journal.state.runs)[0]?.termination_intent).toBeUndefined();
+    handle.reconcileOutcome = { kind: 'receipt', receipt: { message_id: 'message-1', seq: 3 },
+      binding_ref: 'binding-1', request_sha256: handle.request_digest('answer'),
+      idempotency_key: handle.request_digest('answer') };
+    const recovered = recoveredDriver(setupResult);
+    const result = await recovered.driver.execute_admission(setupResult.context.admission_id, port);
+    const run = Object.values(recovered.journal.state.runs)[0]!;
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(run.state).toBe('failed');
+  });
+
   for (const point of [
     'after_external_commit', 'after_journal_sync:delivery.receipt_committed',
     'after_delivery_evidence_sync', 'after_delivery_gate', 'after_journal_sync:run.terminal',

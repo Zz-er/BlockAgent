@@ -438,6 +438,10 @@ export class ExecutionKernel implements ExecutionDriver {
       throw new Error('durable delivery payload or binding changed');
     }
     if (record.state === 'receipt_committed') return this.#completeDelivered(record);
+    if (record.state === 'uncertain' && record.reason === 'timeout'
+        && this.#journal.state.runs[run.run_id]?.termination_intent === undefined) {
+      await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
+    }
 
     if (record.state === 'prepared') {
       if (this.#deadlineReached(this.#journal.state.runs[run.run_id]!)) {
@@ -495,10 +499,10 @@ export class ExecutionKernel implements ExecutionDriver {
       } catch (error) {
         if (isOperationTimeout(error)) {
           record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
           await this.#appendDelivery('delivery.uncertain', {
             ...this.#withoutDeliveryAuthority(record, 'uncertain'), reason: 'timeout',
           });
-          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
           return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
         }
         outcome = { kind: 'uncertain' as const, code: 'network' as const };
@@ -533,10 +537,10 @@ export class ExecutionKernel implements ExecutionDriver {
     } catch (error) {
       if (isOperationTimeout(error)) {
         record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+        await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
         await this.#appendDelivery('delivery.uncertain', {
           ...this.#withoutDeliveryAuthority(record, 'uncertain'), reason: 'timeout',
         });
-        await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
         return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
       }
       outcome = { kind: 'unknown' as const, code: 'network' as const };
@@ -553,6 +557,9 @@ export class ExecutionKernel implements ExecutionDriver {
     if (outcome.kind === 'conflict') return this.#terminalResult(
       this.#journal.state.runs[run.run_id]!, 'delivery_failed', run.turn_count);
     if (outcome.kind === 'pending') {
+      if (this.#journal.state.runs[run.run_id]?.termination_intent !== undefined) {
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+      }
       return { wake_seq: this.#journal.state.seq, stop_reason: 'awaiting_delivery', turns: run.turn_count };
     }
     await this.#appendDelivery('delivery.uncertain', {

@@ -67,6 +67,66 @@ describe('durable IM delivery outbox', () => {
     expect(computeDeliveryDigest(exact)).not.toBe(computeDeliveryDigest({ ...exact, conversation_id: 'conv-other' }));
   });
 
+  it('transactionally upgrades a real plaintext v2 fixture and preserves pending and terminal lookup', async () => {
+    const dir = temp(); const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+    db.exec(`CREATE TABLE delivery_outbox_v2 (
+      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+      binding_ref TEXT NOT NULL, state TEXT NOT NULL, conversation_id TEXT, text TEXT,
+      message_id TEXT, seq INTEGER, error_code TEXT,
+      PRIMARY KEY(sender_scope,idempotency_key)
+    ) STRICT`);
+    const pendingPayload = { binding_ref: BINDING_A, conversation_id: 'conv-v2', text: 'legacy plaintext' };
+    const insert = db.prepare(`INSERT INTO delivery_outbox_v2
+      (sender_scope,idempotency_key,request_sha256,binding_ref,state,conversation_id,text,message_id,seq,error_code)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`);
+    insert.run('tenant-a:agent-a', 'v2-pending', computeDeliveryDigest(pendingPayload), BINDING_A,
+      'pending', pendingPayload.conversation_id, pendingPayload.text, null, null, null);
+    insert.run('tenant-a:agent-a', 'v2-receipt', 'a'.repeat(64), BINDING_A,
+      'receipt', null, null, 'legacy-message', 17, null);
+    insert.run('tenant-a:agent-a', 'v2-failed', 'b'.repeat(64), BINDING_A,
+      'failed', null, null, null, null, 'remote_rejected');
+    db.close();
+
+    const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-pending' }))
+      .resolves.toMatchObject({ kind: 'pending', request_sha256: computeDeliveryDigest(pendingPayload) });
+    await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-receipt' }))
+      .resolves.toMatchObject({ kind: 'receipt', receipt: { message_id: 'legacy-message', seq: 17 } });
+    await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-failed' }))
+      .resolves.toEqual({ kind: 'failed', code: 'remote_rejected' });
+    outbox.close();
+
+    const upgraded = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+    expect(upgraded.prepare(`SELECT version FROM delivery_outbox_schema WHERE component='outbox'`).get())
+      .toEqual({ version: 3 });
+    expect(upgraded.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='delivery_outbox_v2'`).get())
+      .toBeUndefined();
+    const serialized = JSON.stringify(upgraded.prepare('SELECT * FROM delivery_outbox_v3').all());
+    expect(serialized).not.toContain('legacy plaintext');
+    expect(serialized).not.toContain('conv-v2');
+    upgraded.close();
+  });
+
+  it('marks an unverifiable v2 pending row as migration_required instead of sending it', async () => {
+    const dir = temp(); const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+    db.exec(`CREATE TABLE delivery_outbox_v2 (
+      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+      binding_ref TEXT NOT NULL, state TEXT NOT NULL, conversation_id TEXT, text TEXT,
+      message_id TEXT, seq INTEGER, error_code TEXT,
+      PRIMARY KEY(sender_scope,idempotency_key)
+    ) STRICT`);
+    db.prepare(`INSERT INTO delivery_outbox_v2 VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+      'tenant-a:agent-a', 'v2-corrupt', 'c'.repeat(64), BINDING_A, 'pending', 'conv-v2', 'wrong digest',
+      null, null, null,
+    );
+    db.close(); const remote = new Remote();
+    const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100, remote });
+    await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-corrupt' }))
+      .resolves.toEqual({ kind: 'failed', code: 'migration_required' });
+    await outbox.drain_once(); expect(remote.sends).toBe(0); outbox.close();
+  });
+
   it('aborts hung remote operations and permits lease takeover', async () => {
     let now = 1_000; let aborted = false;
     const remote: RemoteDeliveryTransport = {
@@ -129,7 +189,7 @@ describe('durable IM delivery outbox', () => {
       idempotency_key: 'delivery-a', text: 'alpha' });
     await outbox.reserve({ sender_scope: 'tenant-a:agent-a', binding_ref: BINDING_B, conversation_id: 'conv-b',
       idempotency_key: 'delivery-b', text: 'beta' });
-    const db = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
+    const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
     const other = db.prepare(`SELECT payload_nonce,payload_cipher,payload_tag FROM delivery_outbox_v3
       WHERE idempotency_key='delivery-b'`).get() as Record<string, unknown>;
     db.prepare(`UPDATE delivery_outbox_v3 SET payload_nonce=?,payload_cipher=?,payload_tag=?
@@ -293,6 +353,62 @@ describe('authenticated IM delivery routes', () => {
       binding_ref: 'tenant-a/conv-a', idempotency_key: 'delivery-invalid', text: 'hello',
     }) });
     expect(response.status).toBe(400); expect(resolutions).toBe(0);
+    await close(server); outbox.close();
+  });
+
+  it('aborts a hung authentication dependency and returns structured 504', async () => {
+    let aborted = false;
+    const outbox = new DurableImDeliveryOutbox({ dir: temp(), encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    const handler = createImDeliveryHttpHandler({ outbox, dependency_timeout_ms: 10,
+      authenticate: async (_token, { signal }) => new Promise((resolve) => signal.addEventListener('abort', () => {
+        aborted = true; resolve(null);
+      })),
+      binding_resolver: { namespace: 'im_delivery_binding_v1', resolve: async () => ({ conversation_id: 'conv-a' }) },
+    });
+    const { server, base } = await listen(handler);
+    const response = await fetch(`${base}/im/delivery/v1/status?idempotency_key=key`, {
+      headers: { authorization: 'Bearer token' },
+    });
+    expect(response.status).toBe(504); expect(aborted).toBe(true);
+    expect(await response.json()).toEqual({ kind: 'failed', code: 'dependency_timeout' });
+    await close(server); outbox.close();
+  });
+
+  it('aborts a hung binding resolver and returns structured 504', async () => {
+    let aborted = false;
+    const outbox = new DurableImDeliveryOutbox({ dir: temp(), encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    const handler = createImDeliveryHttpHandler({ outbox, dependency_timeout_ms: 10,
+      authenticate: async () => ({ sender_scope: 'tenant-a:agent-a', tenant_id: 'tenant-a' }),
+      binding_resolver: { namespace: 'im_delivery_binding_v1',
+        resolve: async (_auth, _binding, { signal }) => new Promise((resolve) => signal.addEventListener('abort', () => {
+          aborted = true; resolve(null);
+        })) },
+    });
+    const { server, base } = await listen(handler);
+    const response = await fetch(`${base}/im/delivery/v1/reserve`, { method: 'POST', headers: {
+      authorization: 'Bearer token', 'content-type': 'application/json' }, body: JSON.stringify({
+      binding_ref: BINDING_A, idempotency_key: 'binding-timeout', text: 'hello',
+    }) });
+    expect(response.status).toBe(504); expect(aborted).toBe(true);
+    expect(await response.json()).toEqual({ kind: 'failed', code: 'dependency_timeout' });
+    await close(server); outbox.close();
+  });
+
+  it('redacts a rejected dependency and returns structured 503', async () => {
+    const outbox = new DurableImDeliveryOutbox({ dir: temp(), encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    const handler = createImDeliveryHttpHandler({ outbox, dependency_timeout_ms: 10,
+      authenticate: async () => { throw new Error('https://secret.internal?token=secret'); },
+      binding_resolver: { namespace: 'im_delivery_binding_v1', resolve: async () => ({ conversation_id: 'conv-a' }) },
+    });
+    const { server, base } = await listen(handler);
+    const response = await fetch(`${base}/im/delivery/v1/status?idempotency_key=key`, {
+      headers: { authorization: 'Bearer token' },
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ kind: 'failed', code: 'dependency_unavailable' });
     await close(server); outbox.close();
   });
 });

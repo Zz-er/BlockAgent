@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -34,10 +34,12 @@ export type ImDeliveryServiceOutcome =
   | { readonly kind: 'failed'; readonly code: DeliveryErrorCode }
   | { readonly kind: 'transport_error' };
 export type DeliveryErrorCode = 'authentication_failed' | 'permission_denied' | 'invalid_request'
-  | 'remote_rejected' | 'body_too_large' | 'payload_integrity_failed';
+  | 'remote_rejected' | 'body_too_large' | 'payload_integrity_failed' | 'migration_required'
+  | 'dependency_timeout' | 'dependency_unavailable';
 const DELIVERY_ERROR_CODES = new Set<DeliveryErrorCode>([
   'authentication_failed', 'permission_denied', 'invalid_request', 'remote_rejected',
-  'body_too_large', 'payload_integrity_failed',
+  'body_too_large', 'payload_integrity_failed', 'migration_required',
+  'dependency_timeout', 'dependency_unavailable',
 ]);
 export type RemoteRetryCode = 'timeout' | 'network' | 'unavailable';
 export type RemoteDeliveryResult =
@@ -101,16 +103,11 @@ export class DurableImDeliveryOutbox {
     this.#key = Buffer.from(options.encryption_key); this.#owner = options.owner_id;
     this.#leaseMs = options.lease_ms; this.#remoteTimeoutMs = remoteTimeout;
     this.#now = options.now ?? Date.now; this.#remote = options.remote;
-    this.#db = new DatabaseSync(join(options.dir, 'delivery-outbox-v3.db'));
+    const legacyPath = join(options.dir, 'delivery-outbox-v2.db');
+    const interimV3Path = join(options.dir, 'delivery-outbox-v3.db');
+    this.#db = new DatabaseSync(existsSync(legacyPath) || !existsSync(interimV3Path) ? legacyPath : interimV3Path);
     this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS delivery_outbox_v3 (
-      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
-      binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','failed')),
-      payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
-      owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
-      message_id TEXT, seq INTEGER, error_code TEXT,
-      PRIMARY KEY(sender_scope,idempotency_key)
-    ) STRICT`);
+    this.#initializeSchema();
   }
 
   async reserve(request: DeliveryRequest): Promise<ImDeliveryServiceOutcome> {
@@ -203,6 +200,71 @@ export class DurableImDeliveryOutbox {
     this.#worker = null; this.#db.close();
   }
 
+  #initializeSchema(): void {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#db.exec(`CREATE TABLE IF NOT EXISTS delivery_outbox_schema (
+        component TEXT PRIMARY KEY, version INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS delivery_outbox_v3 (
+        sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+        binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','failed')),
+        payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
+        owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
+        message_id TEXT, seq INTEGER, error_code TEXT,
+        PRIMARY KEY(sender_scope,idempotency_key)
+      ) STRICT`);
+      const legacy = this.#db.prepare(`SELECT name FROM sqlite_master
+        WHERE type='table' AND name='delivery_outbox_v2'`).get();
+      if (legacy !== undefined) this.#migrateV2Rows();
+      this.#db.prepare(`INSERT INTO delivery_outbox_schema(component,version) VALUES('outbox',3)
+        ON CONFLICT(component) DO UPDATE SET version=excluded.version`).run();
+      this.#db.exec('COMMIT');
+    } catch (error) { rollback(this.#db); throw error; }
+  }
+
+  #migrateV2Rows(): void {
+    const columns = new Set((this.#db.prepare('PRAGMA table_info(delivery_outbox_v2)').all() as
+      Array<Record<string, unknown>>).map((column) => String(column.name)));
+    const rows = this.#db.prepare('SELECT * FROM delivery_outbox_v2').all() as Array<Record<string, unknown>>;
+    for (const row of rows) this.#migrateV2Row(row, columns);
+    this.#db.exec('DROP TABLE delivery_outbox_v2');
+  }
+
+  #migrateV2Row(row: Record<string, unknown>, columns: ReadonlySet<string>): void {
+    const identity = outboxIdentity(row);
+    let state = String(row.state); let errorCode: DeliveryErrorCode | null = null;
+    let payload: DeliveryPayload | null = null;
+    if (state === 'pending') {
+      try {
+        if (columns.has('conversation_id') && columns.has('text')) {
+          payload = { binding_ref: identity.binding_ref, conversation_id: String(row.conversation_id),
+            text: String(row.text) };
+        } else if (columns.has('payload_nonce') && columns.has('payload_cipher') && columns.has('payload_tag')) {
+          payload = decryptLegacyV2(this.#key, row);
+        }
+        if (payload === null || payload.binding_ref !== identity.binding_ref
+            || computeDeliveryDigest(payload) !== identity.request_sha256) throw new Error('unverifiable v2 payload');
+      } catch { state = 'failed'; errorCode = 'migration_required'; payload = null; }
+    } else if (state === 'receipt') {
+      try { validateReceipt({ message_id: String(row.message_id), seq: Number(row.seq) }); }
+      catch { state = 'failed'; errorCode = 'migration_required'; }
+    } else if (state === 'failed') {
+      errorCode = DELIVERY_ERROR_CODES.has(String(row.error_code) as DeliveryErrorCode)
+        ? String(row.error_code) as DeliveryErrorCode : 'migration_required';
+    } else { state = 'failed'; errorCode = 'migration_required'; }
+    const encrypted = encrypt(this.#key, payload ?? {
+      binding_ref: identity.binding_ref, conversation_id: '', text: '',
+    }, identity);
+    this.#db.prepare(`INSERT OR IGNORE INTO delivery_outbox_v3
+      (sender_scope,idempotency_key,request_sha256,binding_ref,state,payload_nonce,payload_cipher,payload_tag,
+       message_id,seq,error_code)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(identity.sender_scope, identity.idempotency_key,
+        identity.request_sha256, identity.binding_ref, state, encrypted.nonce, encrypted.cipher, encrypted.tag,
+        state === 'receipt' ? String(row.message_id) : null, state === 'receipt' ? Number(row.seq) : null,
+        state === 'failed' ? errorCode : null);
+  }
+
   #commitReceipt(key: DeliveryKey, receipt: DeliveryReceiptV1): void {
     validateReceipt(receipt); this.#db.exec('BEGIN IMMEDIATE');
     try {
@@ -237,30 +299,39 @@ export class DurableImDeliveryOutbox {
 }
 
 export interface DeliveryAuthentication { readonly sender_scope: string; readonly tenant_id: string }
+export interface DeliveryDependencyOptions { readonly signal: AbortSignal }
 export interface OpaqueDeliveryBindingResolver {
   readonly namespace: 'im_delivery_binding_v1';
-  resolve(auth: DeliveryAuthentication, binding_ref: string): Promise<{ readonly conversation_id: string } | null>;
+  resolve(auth: DeliveryAuthentication, binding_ref: string,
+    options: DeliveryDependencyOptions): Promise<{ readonly conversation_id: string } | null>;
 }
 export function createImDeliveryHttpHandler(options: { readonly outbox: DurableImDeliveryOutbox;
   readonly max_body_bytes?: number;
-  readonly authenticate: (token: string) => Promise<DeliveryAuthentication | null>;
+  readonly dependency_timeout_ms?: number;
+  readonly authenticate: (token: string, options: DeliveryDependencyOptions) => Promise<DeliveryAuthentication | null>;
   readonly binding_resolver: OpaqueDeliveryBindingResolver }) {
   if (options.binding_resolver.namespace !== 'im_delivery_binding_v1') {
     throw new Error('unsupported delivery binding namespace');
   }
   const maxBodyBytes = options.max_body_bytes ?? 64 * 1024;
   if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) throw new Error('max_body_bytes must be positive');
+  const dependencyTimeoutMs = options.dependency_timeout_ms ?? 2_000;
+  if (!Number.isSafeInteger(dependencyTimeoutMs) || dependencyTimeoutMs < 1) {
+    throw new Error('dependency_timeout_ms must be positive');
+  }
   options.outbox.start_worker();
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     try {
-      const token = bearer(request.headers.authorization); const auth = token === null ? null : await options.authenticate(token);
+      const token = bearer(request.headers.authorization); const auth = token === null ? null
+        : await boundedDependency(dependencyTimeoutMs, (signal) => options.authenticate(token, { signal }));
       if (auth === null) return json(response, 401, { kind: 'failed', code: 'authentication_failed' });
       const url = new URL(request.url ?? '/', 'http://localhost');
       if (request.method === 'POST' && url.pathname === '/im/delivery/v1/reserve') {
         const body = await readJson(request, maxBodyBytes);
         assertExact(body, ['binding_ref', 'idempotency_key', 'text'], 'delivery route body');
         const binding_ref = stringField(body, 'binding_ref'); assertOpaqueBindingRef(binding_ref);
-        const binding = await options.binding_resolver.resolve(auth, binding_ref);
+        const binding = await boundedDependency(dependencyTimeoutMs,
+          (signal) => options.binding_resolver.resolve(auth, binding_ref, { signal }));
         if (binding === null) return json(response, 403, { kind: 'failed', code: 'permission_denied' });
         const key = stringField(body, 'idempotency_key'); const result = await options.outbox.reserve({ sender_scope: auth.sender_scope,
           binding_ref, conversation_id: binding.conversation_id, idempotency_key: key, text: stringField(body, 'text', true) });
@@ -273,6 +344,12 @@ export function createImDeliveryHttpHandler(options: { readonly outbox: DurableI
       json(response, 404, { kind: 'failed', code: 'invalid_request' });
     } catch (error) {
       if (error instanceof BodyTooLargeError) return json(response, 413, { kind: 'failed', code: 'body_too_large' });
+      if (error instanceof DependencyTimeoutError) {
+        return json(response, 504, { kind: 'failed', code: 'dependency_timeout' });
+      }
+      if (error instanceof DependencyUnavailableError) {
+        return json(response, 503, { kind: 'failed', code: 'dependency_unavailable' });
+      }
       json(response, 400, { kind: 'failed', code: 'invalid_request' });
     }
   };
@@ -397,6 +474,19 @@ function decryptAndValidate(key: Buffer, row: Record<string, unknown>): Delivery
   return payload;
 }
 
+function decryptLegacyV2(key: Buffer, row: Record<string, unknown>): DeliveryPayload {
+  const decipher = createDecipheriv('aes-256-gcm', key, row.payload_nonce as Buffer);
+  decipher.setAuthTag(row.payload_tag as Buffer);
+  const decoded = JSON.parse(Buffer.concat([
+    decipher.update(row.payload_cipher as Buffer), decipher.final(),
+  ]).toString('utf8')) as unknown;
+  assertExact(decoded, ['binding_ref', 'conversation_id', 'text'], 'legacy delivery payload');
+  const payload = decoded as unknown as DeliveryPayload;
+  if (typeof payload.binding_ref !== 'string' || typeof payload.conversation_id !== 'string'
+      || typeof payload.text !== 'string') throw new Error('invalid legacy delivery payload');
+  return payload;
+}
+
 function outboxIdentity(row: Record<string, unknown>): OutboxIdentity {
   return { sender_scope: String(row.sender_scope), idempotency_key: String(row.idempotency_key),
     request_sha256: String(row.request_sha256), binding_ref: String(row.binding_ref) };
@@ -425,6 +515,25 @@ async function boundedRemote<T extends RemoteDeliveryStatus | RemoteDeliveryResu
   try { return await Promise.race([operation, timeout]); }
   catch { return { kind: 'retryable', code: 'network' }; }
   finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+class DependencyTimeoutError extends Error {}
+class DependencyUnavailableError extends Error {}
+async function boundedDependency<T>(timeoutMs: number, invoke: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
+  const operation = Promise.resolve().then(() => invoke(controller.signal));
+  void operation.catch(() => undefined);
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new DependencyTimeoutError('delivery dependency timed out'));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try { return await Promise.race([operation, timeout]); }
+  catch (error) {
+    if (error instanceof DependencyTimeoutError) throw error;
+    throw new DependencyUnavailableError('delivery dependency unavailable');
+  } finally { if (timer !== undefined) clearTimeout(timer); }
 }
 
 function decodeRemoteStatus(value: unknown): RemoteDeliveryStatus {
