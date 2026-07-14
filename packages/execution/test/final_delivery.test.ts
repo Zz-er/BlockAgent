@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
+import { CAP, PolicyEngine } from '@block-agent/core/core/policy.js';
+import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import type {
-  BoundDeliveryHandle, DeliveryBindingResolver, DeliveryInvocationOutcomeV1,
-  DeliveryReconciliationOutcomeV1, InvocationEnvelopeV1, ObjectiveAdmissionV1,
+  AuthorizationGrant, AuthorizationOutcome, BoundDeliveryHandle, CommandReceiptCommitRequestV1,
+  DeliveryBindingResolver, DeliveryInvocationOutcomeV1, DeliveryReconciliationOutcomeV1,
+  ExecutionPort, GenerateTurnInput, InvocationEnvelopeV1, ObjectiveAdmissionV1,
+  ObservationCommitRequestV1, ProposedCall,
 } from '@block-agent/core/runtime/execution_contract.js';
 import { CompletionEvidenceAttestor } from '../src/completion.js';
 import { CompletionGate } from '../src/completion.js';
@@ -13,7 +17,7 @@ import {
 import {
   DeliveryEvidenceAttestor, createDeliveryEvidenceVerifierPolicy,
 } from '../src/final_delivery.js';
-import { ExecutionKernel } from '../src/kernel.js';
+import { ExecutionKernel, type KernelTimeoutRunner } from '../src/kernel.js';
 import { ExecutionJournal } from '../src/journal.js';
 import { ProgressTracker } from '../src/progress.js';
 import { issueKernelProgressFinalizerHandle } from '../src/kernel_authority.js';
@@ -42,18 +46,63 @@ class DeliveryHandle implements BoundDeliveryHandle {
   };
   reconcileOutcome: DeliveryReconciliationOutcomeV1 = { kind: 'pending' };
   delivery_gate?: Promise<void>;
+  delivery_error?: Error;
   on_delivery?: () => void;
   request_digest(text: string) { return deliveryDigest(this.binding_ref, text); }
   async deliver(text: string, envelope: InvocationEnvelopeV1) {
     this.deliveries.push({ text, envelope }); this.on_delivery?.(); await this.delivery_gate;
+    if (this.delivery_error !== undefined) throw this.delivery_error;
     return this.deliverOutcome.kind === 'receipt' ? { ...this.deliverOutcome,
       request_sha256: this.request_digest(text), idempotency_key: envelope.idempotency_key } : this.deliverOutcome;
   }
   async reconcile(_envelope: InvocationEnvelopeV1) { return this.reconcileOutcome; }
 }
 
+class PolicyBackedPort implements ExecutionPort {
+  readonly base: ScriptedPort;
+  readonly declaration: ManagedCommandDeclaration;
+  allowedInvokers: readonly ('kernel' | 'agent' | 'user' | 'app')[] | null;
+  capabilities: readonly string[];
+  authorizations = 0;
+  readonly #policy: PolicyEngine;
+
+  constructor(base: ScriptedPort, options: {
+    allowed_invokers: readonly ('kernel' | 'agent' | 'user' | 'app')[] | null;
+    capabilities: readonly string[];
+  }) {
+    this.base = base; this.declaration = base.declaration;
+    this.allowedInvokers = options.allowed_invokers; this.capabilities = options.capabilities;
+    this.#policy = new PolicyEngine({
+      capability_resolver: () => this.capabilities.map((name) => ({ name })),
+      allowed_invokers_resolver: () => this.allowedInvokers,
+    });
+  }
+
+  generate_turn(input: GenerateTurnInput) { return this.base.generate_turn(input); }
+  describe_command(_call: ProposedCall) { return Promise.resolve(structuredClone(this.declaration)); }
+  async authorize_command(call: ProposedCall, envelope: InvocationEnvelopeV1): Promise<AuthorizationOutcome> {
+    this.authorizations += 1;
+    const decision = this.#policy.check({ full_name: call.name, args: call.args },
+      { invoker: 'kernel', identity: 'execution-kernel' });
+    if (decision.kind === 'deny') return { kind: 'denied', reason: decision.reason };
+    if (decision.kind === 'pending') return { kind: 'approval_required', approval_id: decision.token };
+    return { kind: 'allowed', grant: { call_id: call.id, policy_epoch: 'real-policy-v1',
+      deadline_at: envelope.deadline_at, token: 'real-policy-grant' } };
+  }
+  execute_command(call: ProposedCall, envelope: InvocationEnvelopeV1, grant: AuthorizationGrant) {
+    return this.base.execute_command(call, envelope, grant);
+  }
+  reconcile_command(call: ProposedCall, envelope: InvocationEnvelopeV1) {
+    return this.base.reconcile_command(call, envelope);
+  }
+  commit_command_receipt(request: CommandReceiptCommitRequestV1) {
+    return this.base.commit_command_receipt(request);
+  }
+  commit_observation(request: ObservationCommitRequestV1) { return this.base.commit_observation(request); }
+}
+
 async function setup(handle: DeliveryHandle, fault_hook?: (point: string) => void | Promise<void>,
-  now: () => string = () => '2026-07-14T00:00:00.000Z') {
+  now: () => string = () => '2026-07-14T00:00:00.000Z', timeout_runner?: KernelTimeoutRunner) {
   const authority = createEvidenceAttestationAuthority({
     authority_id: 'evidence', authority_version: 1, semantics_sha256: '9'.repeat(64),
     accepted_history: [], verifiers: { 'im-delivery': createDeliveryEvidenceVerifierPolicy() },
@@ -72,6 +121,7 @@ async function setup(handle: DeliveryHandle, fault_hook?: (point: string) => voi
     progress_tracker: context.progress, completion_gate: context.gate, create_id: context.next,
     delivery_handle: context.delivery, delivery_resolver: resolver, delivery_evidence_attestor: attestor,
     now, ...(fault_hook === undefined ? {} : { fault_hook }),
+    ...(timeout_runner === undefined ? {} : { run_with_timeout: timeout_runner }),
     limits: { max_turns: 3, max_commands: 3, deadline_ms: 60_000 },
   });
   return { context, driver, authority, verifier, resolver };
@@ -80,6 +130,7 @@ async function setup(handle: DeliveryHandle, fault_hook?: (point: string) => voi
 function recoveredDriver(
   setupResult: Awaited<ReturnType<typeof setup>>,
   now: () => string = () => '2026-07-14T00:00:00.000Z',
+  timeoutRunner?: KernelTimeoutRunner,
 ) {
   const { context, authority, verifier, resolver } = setupResult;
   const journal = new ExecutionJournal({ journal_id: 'journal-1', create_id: (kind) => context.next(kind),
@@ -93,10 +144,63 @@ function recoveredDriver(
     delivery_resolver: resolver, delivery_evidence_attestor: attestor,
     progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(context.kernel_authority),
       create_event_id: () => context.next('progress') }), completion_gate: new CompletionGate(journal),
-    create_id: context.next, now, limits: { max_turns: 3, max_commands: 3, deadline_ms: 60_000 } }) };
+    create_id: context.next, now, ...(timeoutRunner === undefined ? {} : { run_with_timeout: timeoutRunner }),
+    limits: { max_turns: 3, max_commands: 3, deadline_ms: 60_000 } }) };
 }
 
 describe('safe final delivery', () => {
+  it('dispatches through the real Core PolicyEngine with the exact Kernel capability', async () => {
+    const handle = new DeliveryHandle(); const { context, driver } = await setup(handle);
+    const scripted = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    const port = new PolicyBackedPort(scripted, {
+      allowed_invokers: ['kernel'], capabilities: [CAP.reply_current_trigger],
+    });
+    await expect(driver.execute_admission(context.admission_id, port)).resolves.toMatchObject({ stop_reason: 'completed' });
+    expect(port.authorizations).toBe(1); expect(handle.deliveries).toHaveLength(1);
+  });
+
+  it.each([
+    ['missing Kernel invoker', null, [CAP.reply_current_trigger]],
+    ['excess capability', ['kernel'] as const, [CAP.reply_current_trigger, CAP.net_http]],
+  ])('denies delivery with real Core policy for %s', async (_label, allowed, capabilities) => {
+    const handle = new DeliveryHandle(); const { context, driver } = await setup(handle);
+    const scripted = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    const port = new PolicyBackedPort(scripted, { allowed_invokers: allowed, capabilities });
+    await expect(driver.execute_admission(context.admission_id, port))
+      .resolves.toMatchObject({ stop_reason: 'permission_denied' });
+    expect(handle.deliveries).toHaveLength(0);
+  });
+
+  it('reconciles an in-flight bound delivery under its durable real-policy grant after policy revocation', async () => {
+    const handle = new DeliveryHandle(); let crash = true;
+    const setupResult = await setup(handle, (point) => {
+      if (point === 'after_external_commit' && crash) throw new Error('crash');
+    });
+    const scripted = new ScriptedPort({ declaration: READ, committer: setupResult.context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    const port = new PolicyBackedPort(scripted, {
+      allowed_invokers: ['kernel'], capabilities: [CAP.reply_current_trigger],
+    });
+    await expect(setupResult.driver.execute_admission(setupResult.context.admission_id, port)).rejects.toThrow('crash');
+    crash = false; port.allowedInvokers = null;
+    handle.reconcileOutcome = { kind: 'receipt', receipt: { message_id: 'message-1', seq: 3 },
+      binding_ref: 'binding-1', request_sha256: handle.request_digest('answer'),
+      idempotency_key: handle.request_digest('answer') };
+    const recovered = recoveredDriver(setupResult);
+    await expect(recovered.driver.execute_admission(setupResult.context.admission_id, port))
+      .resolves.toMatchObject({ stop_reason: 'completed' });
+    expect(port.authorizations).toBe(1);
+    expect(handle.deliveries).toHaveLength(1);
+    expect(recovered.journal.state.kernel_deliveries_by_run_id[
+      Object.values(recovered.journal.state.runs)[0]!.run_id
+    ]?.binding_ref).toBe('binding-1');
+  });
+
   it('preserves exact text and completes only after receipt, evidence, projection and gate', async () => {
     const handle = new DeliveryHandle();
     const { context, driver } = await setup(handle);
@@ -216,6 +320,19 @@ describe('safe final delivery', () => {
     expect(context.journal.events.map((event) => event.payload.type)).not.toContain('delivery.uncertain');
   });
 
+  it('converges a deterministic delivery rejection to delivery_failed', async () => {
+    const handle = new DeliveryHandle();
+    handle.deliverOutcome = { kind: 'failed', code: 'remote_rejected' };
+    const { context, driver } = await setup(handle);
+    const port = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    const result = await driver.execute_admission(context.admission_id, port);
+    expect(result.stop_reason).toBe('delivery_failed');
+    expect(Object.values(context.journal.state.runs)[0]?.state).toBe('failed');
+    expect(handle.deliveries).toHaveLength(1);
+  });
+
   it('commits an in-flight old-epoch receipt and then applies the durable cancel intent', async () => {
     const handle = new DeliveryHandle(); const sent = deferred<void>(); const release = deferred<void>();
     handle.on_delivery = () => sent.resolve(); handle.delivery_gate = release.promise;
@@ -248,6 +365,74 @@ describe('safe final delivery', () => {
     const result = await recovered.driver.execute_admission(context.admission_id, port);
     expect(result.stop_reason).toBe('deadline_exceeded'); expect(handle.deliveries).toHaveLength(0);
     expect(Object.values(recovered.journal.state.runs)[0]?.termination_intent?.action).toBe('deadline');
+  });
+
+  it('durably records deadline intent when delivery authorization times out and never sends', async () => {
+    const handle = new DeliveryHandle();
+    const timeoutRunner: KernelTimeoutRunner = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'authorize') throw timeoutError();
+      return task();
+    };
+    const { context, driver } = await setup(handle, undefined,
+      () => '2026-07-14T00:00:00.000Z', timeoutRunner);
+    const port = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+
+    const result = await driver.execute_admission(context.admission_id, port);
+
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(run.state).toBe('failed');
+    expect(handle.deliveries).toHaveLength(0);
+    expect(context.journal.events.map((event) => event.payload.type)).not.toContain('delivery.dispatched');
+  });
+
+  it('times out an in-flight delivery, records uncertainty and observes its late rejection', async () => {
+    const handle = new DeliveryHandle(); const release = deferred<void>();
+    handle.delivery_gate = release.promise; handle.delivery_error = new Error('late secret transport failure');
+    const timeoutRunner: KernelTimeoutRunner = async (operation, _timeoutMs, task, timeoutError) => {
+      if ((operation as string) === 'delivery') { void task(); throw timeoutError(); }
+      return task();
+    };
+    const { context, driver } = await setup(handle, undefined,
+      () => '2026-07-14T00:00:00.000Z', timeoutRunner);
+    const port = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+
+    const result = await driver.execute_admission(context.admission_id, port);
+    const run = Object.values(context.journal.state.runs)[0]!;
+    const delivery = context.journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+    expect(result.stop_reason).toBe('command_uncertain');
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(delivery).toMatchObject({ state: 'uncertain', reason: 'timeout' });
+    release.resolve(); await Promise.resolve(); await Promise.resolve();
+  });
+
+  it('applies the same delivery timeout boundary while reconciling after restart', async () => {
+    const handle = new DeliveryHandle(); let crash = true;
+    const setupResult = await setup(handle, (point) => {
+      if (point === 'after_journal_sync:delivery.dispatched' && crash) throw new Error('crash');
+    });
+    const port = new ScriptedPort({ declaration: READ, committer: setupResult.context.committer, generated: [{
+      kind: 'final_candidate', turn_id: 'ignored', text: 'answer', telemetry: TELEMETRY,
+    }] });
+    await expect(setupResult.driver.execute_admission(setupResult.context.admission_id, port)).rejects.toThrow('crash');
+    crash = false;
+    const timeoutRunner: KernelTimeoutRunner = async (operation, _timeoutMs, task, timeoutError) => {
+      if ((operation as string) === 'delivery') { void task(); throw timeoutError(); }
+      return task();
+    };
+    const recovered = recoveredDriver(setupResult, undefined, timeoutRunner);
+
+    const result = await recovered.driver.execute_admission(setupResult.context.admission_id, port);
+    const run = Object.values(recovered.journal.state.runs)[0]!;
+    expect(result.stop_reason).toBe('command_uncertain');
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(recovered.journal.state.kernel_deliveries_by_run_id[run.run_id])
+      .toMatchObject({ state: 'uncertain', reason: 'timeout' });
   });
 
   for (const point of [

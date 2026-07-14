@@ -60,7 +60,7 @@ export type KernelFaultPoint =
   | 'after_receipt_sync'
   | 'after_observation_sync';
 
-export type KernelTimedOperation = 'generate' | 'authorize' | 'execute' | 'reconcile';
+export type KernelTimedOperation = 'generate' | 'authorize' | 'execute' | 'reconcile' | 'delivery';
 
 const operationTimeouts = new WeakSet<OperationTimeoutError>();
 
@@ -447,8 +447,16 @@ export class ExecutionKernel implements ExecutionDriver {
       }
       const policyCall = immutableClone({ id: deliveryId, name: 'im_proxy.reply_current_trigger', args: {} });
       const declaration = await port.describe_command(policyCall);
-      const authorization = await this.#timeOperation('authorize', run,
-        () => port.authorize_command(policyCall, envelope));
+      let authorization;
+      try {
+        authorization = await this.#timeOperation('authorize', run,
+          () => port.authorize_command(policyCall, envelope));
+      } catch (error) {
+        if (!isOperationTimeout(error)) throw error;
+        await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'authorize');
+        const expired = this.#journal.state.runs[run.run_id]!;
+        return this.#terminalResult(expired, 'deadline_exceeded', expired.turn_count);
+      }
       if (authorization.kind !== 'allowed') {
         return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'permission_denied', run.turn_count);
       }
@@ -481,8 +489,20 @@ export class ExecutionKernel implements ExecutionDriver {
           ? 'authorization_revoked' : this.#terminationReason(current), current.turn_count);
       }
       let outcome;
-      try { outcome = await deliveryPromise!; }
-      catch { outcome = { kind: 'uncertain' as const, code: 'network' as const }; }
+      try {
+        outcome = await this.#timeOperation('delivery', this.#journal.state.runs[run.run_id]!,
+          () => deliveryPromise!);
+      } catch (error) {
+        if (isOperationTimeout(error)) {
+          record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+          await this.#appendDelivery('delivery.uncertain', {
+            ...this.#withoutDeliveryAuthority(record, 'uncertain'), reason: 'timeout',
+          });
+          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
+          return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+        }
+        outcome = { kind: 'uncertain' as const, code: 'network' as const };
+      }
       await this.#fault('after_external_commit');
       record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
       if (outcome.kind === 'receipt') {
@@ -507,8 +527,20 @@ export class ExecutionKernel implements ExecutionDriver {
     await this.#appendDelivery('delivery.reconcile_started',
       this.#withoutDeliveryAuthority(record, 'dispatched'));
     let outcome;
-    try { outcome = await handle.reconcile(envelope); }
-    catch { outcome = { kind: 'unknown' as const, code: 'network' as const }; }
+    try {
+      outcome = await this.#timeOperation('delivery', this.#journal.state.runs[run.run_id]!,
+        () => handle.reconcile(envelope));
+    } catch (error) {
+      if (isOperationTimeout(error)) {
+        record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+        await this.#appendDelivery('delivery.uncertain', {
+          ...this.#withoutDeliveryAuthority(record, 'uncertain'), reason: 'timeout',
+        });
+        await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'delivery');
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+      }
+      outcome = { kind: 'unknown' as const, code: 'network' as const };
+    }
     record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
     if (outcome.kind === 'receipt') {
       if (!this.#validDeliveryEcho(outcome, record)) return this.#terminalResult(

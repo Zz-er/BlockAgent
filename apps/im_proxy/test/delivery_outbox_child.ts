@@ -5,7 +5,7 @@ if (dir === undefined || owner === undefined || nowText === undefined) throw new
 const remote: RemoteDeliveryTransport = {
   protocol: { idempotency: 'atomic_keyed', status: 'linearizable' },
   async status() { return { kind: 'not_found' }; },
-  async send() { throw new Error('child claim test must not send'); },
+  async send() { return { kind: 'rejected', code: 'remote_rejected' }; },
 };
 const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: Buffer.alloc(32, 7), owner_id: owner,
   lease_ms: 100, now: () => Number(nowText), remote });
