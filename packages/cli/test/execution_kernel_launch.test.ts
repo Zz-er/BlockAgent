@@ -63,19 +63,25 @@ async function openAiEndpoint(turn: 'terminal' | 'final'): Promise<{ base: strin
     request.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
       requests.push(body);
-      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      let event: string;
       if (turn === 'terminal') {
         const tools = body.tools as Array<{ function: { name: string; description: string } }>;
         const command = tools.find((item) => item.function.description.includes('Kernel-only keyed'));
         if (command === undefined) {
-          response.end('data: [DONE]\n\n');
-          return;
+          event = '';
+        } else {
+          event = `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'terminal-call', function: { name: command.function.name, arguments: JSON.stringify({ operation: 'complete', task_ref: 'opaque-production-task', terminal_state: 'done' }) } }] } }] })}\n\n`;
         }
-        response.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'terminal-call', function: { name: command.function.name, arguments: JSON.stringify({ operation: 'complete', task_ref: 'opaque-production-task', terminal_state: 'done' }) } }] } }] })}\n\n`);
       } else {
-        response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'production reply bytes' } }] })}\n\n`);
+        event = `data: ${JSON.stringify({ choices: [{ delta: { content: 'production reply bytes' } }] })}\n\n`;
       }
-      response.end('data: [DONE]\n\n');
+      const payload = `${event}data: [DONE]\n\n`;
+      response.writeHead(200, {
+        'connection': 'close',
+        'content-length': Buffer.byteLength(payload),
+        'content-type': 'text/event-stream',
+      });
+      response.end(payload);
     });
   });
   return { base: await listen(server), requests };
@@ -276,7 +282,9 @@ describe('execution kernel launch composition', () => {
 
     const snapshot = await executionKernelRuntime(enabled.runtime)!.snapshot();
     expect(snapshot.runs, JSON.stringify(composition.journal.events.map((event) => event.payload.type))).toHaveLength(1);
-    expect(snapshot.runs[0]?.stop_reason).toBe('completed');
+    const durableOutcomes = Object.values(composition.journal.state.kernel_turns_by_turn_id)
+      .map((turn) => turn.outcome);
+    expect(snapshot.runs[0]?.stop_reason, JSON.stringify(durableOutcomes)).toBe('completed');
     expect(snapshot.runs[0]?.state).toBe('completed');
     expect(snapshot.objectives[0]?.state).toBe('completed');
     expect(snapshot.commands).toHaveLength(1);

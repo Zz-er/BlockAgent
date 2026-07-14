@@ -150,27 +150,34 @@ describe('ContextBlobStore', () => {
   });
 
   it('verifies and parent-flushes the exact directory before opening the store', async () => {
-    const parent = await root();
-    const directory = join(parent, 'contexts');
+    const durabilityRoot = await root();
+    const runtime = join(durabilityRoot, 'runtime');
+    const directory = join(runtime, 'contexts');
     const base = createNodeBlobStoreIo();
     const phases: string[] = [];
 
     await ContextBlobStore.open(directory, { io: {
       mkdir: async (path) => {
+        if (path === runtime) phases.push('mkdir-runtime');
         if (path === directory) phases.push('mkdir-contexts');
         await base.mkdir(path);
       },
       inspectDirectory: async (path) => {
+        if (path === runtime) phases.push('inspect-runtime');
         if (path === directory) phases.push('inspect-contexts');
         await base.inspectDirectory(path);
       },
       syncDirectoryStrict: async (path) => {
-        if (path === parent) phases.push('sync-parent');
+        if (path === durabilityRoot) phases.push('sync-root');
+        if (path === runtime) phases.push('sync-runtime');
         await base.syncDirectoryStrict(path);
       },
-    } });
+    }, durability_root: durabilityRoot });
 
-    expect(phases).toEqual(['mkdir-contexts', 'inspect-contexts', 'sync-parent']);
+    expect(phases).toEqual([
+      'mkdir-runtime', 'inspect-runtime', 'sync-root',
+      'mkdir-contexts', 'inspect-contexts', 'sync-runtime',
+    ]);
   });
 
   it('uses the native Windows parent-directory flush adapter when selected', async () => {

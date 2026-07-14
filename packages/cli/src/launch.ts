@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { BlockTree } from '@block-agent/core/core/block.js';
 import { Operations } from '@block-agent/core/core/operations.js';
@@ -754,6 +754,7 @@ async function createOrganizationAdmissionRuntime(
     authority_id: 'organization-execution-kernel', authority_version: 1, semantics_sha256: 'b'.repeat(64),
   });
   const io = createNodeJournalIo();
+  const durability_root = resolve(base, '..', '..');
   // The Kernel owns one directory per launched instance. Existing admission-only boots retain
   // their legacy location; the explicit opt-in cannot collide with app storage.
   const directory = kernelConfig === undefined ? join(base, 'organization_execution') : join(configuredExecutionBase(base), kernelConfig.instance_id);
@@ -766,6 +767,7 @@ async function createOrganizationAdmissionRuntime(
   const delivery = kernelConfig === undefined ? undefined : configuredImDeliveryRuntime();
   const journal = await JsonlExecutionJournal.open(directory, {
     journal_id: kernelConfig === undefined ? 'organization-admission-v1' : `execution:${kernelConfig.instance_id}:${organization_id}`,
+    durability_root,
     create_id, observation_authority: observation, evidence_authority: evidence,
     io: kernelConfig === undefined ? legacyAdmissionJournalIo(io) : io,
     ...(kernelAuthority === undefined ? {} : { kernel_authority: kernelAuthority }),
@@ -795,7 +797,9 @@ async function createOrganizationAdmissionRuntime(
       delivery_binding_resolver: delivery?.admission_bindings ?? { resolve_logical_ref: () => undefined },
     }),
   });
-  const context_blobs = kernelConfig === undefined ? undefined : await ContextBlobStore.open(join(directory, 'contexts'));
+  const context_blobs = kernelConfig === undefined ? undefined : await ContextBlobStore.open(
+    join(directory, 'contexts'), { durability_root },
+  );
   const query = kernelConfig === undefined ? undefined : new JournalExecutionQueryPort(
     kernelConfig.instance_id,
     kernelConfig.organization_id,

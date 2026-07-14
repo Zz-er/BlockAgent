@@ -8,7 +8,7 @@ import {
   rename,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { directorySyncFor, type NodeDirectoryDurabilityOptions } from './windows_durability.js';
 
@@ -103,6 +103,7 @@ export interface JournalIo {
 
 export interface JsonlExecutionJournalOptions {
   journal_id: string;
+  durability_root?: string;
   create_id?: (kind: ExecutionIdKind) => string;
   io?: JournalIo;
   observation_authority?: ObservationAppendAuthority;
@@ -218,7 +219,7 @@ export class JsonlExecutionJournal {
     assertNonEmpty(options?.journal_id, 'journal_id');
     const io = options.io ?? createNodeJournalIo();
     const directory = resolve(directoryInput);
-    await ensureDurableDirectory(directory, io);
+    await ensureDurableDirectory(options.durability_root ?? dirname(directory), directory, io);
     const canonicalDirectory = await realpath(directory);
     const lock = await acquireWriterLock(canonicalDirectory);
     let file: JournalFile | undefined;

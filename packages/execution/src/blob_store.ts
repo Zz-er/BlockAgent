@@ -11,7 +11,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { directorySyncFor, type NodeDirectoryDurabilityOptions } from './windows_durability.js';
 import { ensureDurableDirectory, inspectNodeDirectory } from './durable_directory.js';
@@ -22,6 +22,7 @@ export interface ContextBlobRef {
 }
 
 export interface ContextBlobStoreOptions {
+  durability_root?: string;
   credentialGuard?: (bytes: Uint8Array) => boolean;
   beforePublish?: (temporaryPath: string, finalPath: string) => Promise<void>;
   io?: BlobStoreIo;
@@ -53,7 +54,7 @@ export class ContextBlobStore {
   ): Promise<ContextBlobStore> {
     const directory = resolve(directoryInput);
     const io = options.io ?? createNodeBlobStoreIo();
-    await ensureDurableDirectory(directory, {
+    await ensureDurableDirectory(options.durability_root ?? dirname(directory), directory, {
       mkdir: io.mkdir,
       inspectDirectory: io.inspectDirectory,
       syncDirectory: io.syncDirectoryStrict,

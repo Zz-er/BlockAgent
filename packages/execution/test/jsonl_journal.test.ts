@@ -162,15 +162,18 @@ describe('JsonlExecutionJournal append and replay', () => {
 
   it('syncs the journal directory before a newly opened authority is returned', async () => {
     const root = await tempRoot();
-    const directory = join(root, 'instance');
+    const runtime = join(root, 'runtime');
+    const directory = join(runtime, 'instance');
     const base = createTestJournalIo();
     const phases: string[] = [];
     const io = wrappedIo({
       mkdir: async (path) => {
+        if (path === runtime) phases.push('mkdir-runtime');
         if (path === directory) phases.push('mkdir-instance');
         await base.mkdir(path);
       },
       inspectDirectory: async (path) => {
+        if (path === runtime) phases.push('inspect-runtime');
         if (path === directory) phases.push('inspect-instance');
         await base.inspectDirectory(path);
       },
@@ -179,16 +182,19 @@ describe('JsonlExecutionJournal append and replay', () => {
         return base.openFile(path, flags);
       },
       syncDirectory: async (path) => {
-        if (path === root) phases.push('sync-parent');
+        if (path === root) phases.push('sync-root');
+        if (path === runtime) phases.push('sync-runtime');
         if (path === directory) phases.push('sync-instance');
         await base.syncDirectory(path);
       },
     });
 
-    const journal = await open(directory, { io });
+    const journal = await open(directory, { io, durability_root: root });
 
     expect(phases).toEqual([
-      'mkdir-instance', 'inspect-instance', 'sync-parent', 'create-journal', 'sync-instance',
+      'mkdir-runtime', 'inspect-runtime', 'sync-root',
+      'mkdir-instance', 'inspect-instance', 'sync-runtime',
+      'create-journal', 'sync-instance',
     ]);
     await journal.close();
   });

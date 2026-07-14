@@ -1,5 +1,5 @@
 import { lstat } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export interface DurableDirectoryIo {
   mkdir(path: string): Promise<void>;
@@ -8,11 +8,27 @@ export interface DurableDirectoryIo {
 }
 
 /**
- * Validate established ancestors, publish missing ancestors one component at a
- * time, and always verify and parent-flush the exact requested directory.
+ * Validate the explicit root, then verify and parent-flush every descendant
+ * component in order, whether it was created here or already existed.
  */
-export async function ensureDurableDirectory(pathInput: string, io: DurableDirectoryIo): Promise<void> {
-  await ensure(pathInput, io, true);
+export async function ensureDurableDirectory(
+  rootInput: string,
+  pathInput: string,
+  io: DurableDirectoryIo,
+): Promise<void> {
+  const root = resolve(rootInput);
+  const path = resolve(pathInput);
+  const relativePath = relative(root, path);
+  if (isAbsolute(relativePath) || relativePath.split(sep).includes('..')) {
+    throw new Error('durable directory path must be within its durability root');
+  }
+
+  await io.inspectDirectory(root);
+  let current = root;
+  for (const component of relativePath.split(sep).filter((value) => value.length > 0)) {
+    current = join(current, component);
+    await ensureComponent(current, io);
+  }
 }
 
 export async function inspectNodeDirectory(path: string): Promise<void> {
@@ -21,26 +37,8 @@ export async function inspectNodeDirectory(path: string): Promise<void> {
   if (!entry.isDirectory()) throw new Error('durable directory path is not a directory');
 }
 
-async function ensure(
-  pathInput: string,
-  io: DurableDirectoryIo,
-  publishExisting: boolean,
-): Promise<void> {
-  const path = resolve(pathInput);
+async function ensureComponent(path: string, io: DurableDirectoryIo): Promise<void> {
   const parent = dirname(path);
-  if (parent === path) {
-    await io.inspectDirectory(path);
-    return;
-  }
-  await ensure(parent, io, false);
-  if (!publishExisting) {
-    try {
-      await io.inspectDirectory(path);
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
   try {
     await io.mkdir(path);
   } catch (error) {

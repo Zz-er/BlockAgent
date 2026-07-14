@@ -13,7 +13,9 @@ export interface NodeDirectoryDurabilityOptions {
  * Flush a Windows parent directory with Win32 CreateFileW + FlushFileBuffers.
  *
  * CreateFileW needs FILE_FLAG_BACKUP_SEMANTICS to acquire a directory handle; the
- * handle is opened with GENERIC_WRITE because FlushFileBuffers requires it. Any
+ * handle is opened with FILE_ADD_SUBDIRECTORY, the directory-specific write bit
+ * accepted by FlushFileBuffers. GENERIC_WRITE is intentionally too broad for
+ * established volume roots under normal Windows ACLs. Any
  * missing PowerShell/.NET/Win32 capability or flush failure rejects, which makes the
  * caller fail closed instead of claiming a durable rename it cannot verify.
  */
@@ -32,7 +34,7 @@ export async function syncWindowsDirectoryStrict(directory: string): Promise<voi
     '}',
     '"@',
     `$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedPath}'))`,
-    '$h = [BlockAgentDirectoryFlush]::CreateFile($path,0x40000000,0x7,[IntPtr]::Zero,3,0x02000000,[IntPtr]::Zero)',
+    '$h = [BlockAgentDirectoryFlush]::CreateFile($path,0x00000004,0x7,[IntPtr]::Zero,3,0x02000000,[IntPtr]::Zero)',
     'if ($h.ToInt64() -eq -1) { throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error(), "CreateFileW directory handle failed") }',
     'try { if (-not [BlockAgentDirectoryFlush]::FlushFileBuffers($h)) { throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error(), "FlushFileBuffers directory flush failed") } }',
     'finally { [void][BlockAgentDirectoryFlush]::CloseHandle($h) }',
