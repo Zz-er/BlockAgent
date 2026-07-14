@@ -248,6 +248,8 @@ describe('ExecutionKernel durable turn order', () => {
     await driver.revoke_authorization({
       version: 1, run_id: runId, request_id: 'revoke-1', reason: 'policy epoch revoked',
     });
+    expect(context.journal.state.runs[runId]?.state).toBe('blocked');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('blocked');
     gate.resolve();
     const result = await execution;
     expect(result.stop_reason).toBe('authorization_revoked');
@@ -353,6 +355,24 @@ describe('ExecutionKernel durable turn order', () => {
 
     expect(result.stop_reason).toBe('yielded');
     expect(Object.values(context.journal.state.runs)[0]?.state).toBe('paused');
+  });
+
+  it('cancels a paused final-candidate Run and Objective in the cancel API call', async () => {
+    const context = await fixture(READ);
+    satisfyGate(context, 'reply');
+    const driver = kernel(context);
+    await driver.execute_admission(context.admission_id, new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'final_candidate', turn_id: 'ignored', text: 'reply candidate', telemetry: TELEMETRY }],
+    }));
+    const runId = Object.values(context.journal.state.runs)[0]!.run_id;
+
+    await driver.cancel({
+      version: 1, run_id: runId, request_id: 'cancel-paused-final', reason: 'operator cancel',
+    });
+
+    expect(context.journal.state.runs[runId]?.state).toBe('cancelled');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('cancelled');
   });
 
   it('stores authorization proof without persisting the secret grant token', async () => {

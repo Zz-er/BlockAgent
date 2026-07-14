@@ -99,7 +99,7 @@ describe('ExecutionKernel cursor recovery', () => {
     }
   });
 
-  it('rejects a different admission while the active Run remains bound to its original trigger', async () => {
+  it('continues an active Run for a newer accepted trigger using the Run original trigger', async () => {
     const context = await fixture(READ);
     const first = new ScriptedPort({
       declaration: READ, committer: context.committer,
@@ -110,9 +110,30 @@ describe('ExecutionKernel cursor recovery', () => {
       ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2,
     });
 
-    await expect(makeKernel(context).execute_admission(newer.admission_id, new ScriptedPort({
+    const resumed = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    await makeKernel(context, undefined, 2).execute_admission(newer.admission_id, resumed);
+
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(resumed.generation_inputs[0]?.admission_id).toBe(run.trigger_id);
+    expect(Object.keys(context.journal.state.runs)).toHaveLength(1);
+  });
+
+  it('rejects a stale trigger while an active Run remains bound to its accepted trigger', async () => {
+    const context = await fixture(READ);
+    await makeKernel(context).execute_admission(context.admission_id, new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'final_candidate', turn_id: 'ignored', text: 'pending delivery', telemetry: TELEMETRY }],
+    }));
+    const stale = await context.journal.admit({
+      ...ADMISSION, delivery_dedupe_key: 'delivery-stale', source_revision: 1,
+    });
+
+    await expect(makeKernel(context).execute_admission(stale.admission_id, new ScriptedPort({
       declaration: READ, committer: context.committer, generated: [],
-    }))).rejects.toThrow('active Run is bound to a different admission');
+    }))).rejects.toThrow('stale admission cannot wake an active Run');
   });
 
   it('re-executes a dispatched readonly call with the same call ID and a higher attempt', async () => {
@@ -346,8 +367,9 @@ describe('ExecutionKernel cursor recovery', () => {
     expect(Object.values(context.journal.state.kernel_controls_by_request_id)
       .some((control) => control.action === 'deadline')).toBe(true);
     expect(context.journal.state.runs[runId]).toMatchObject({
-      state: 'failed', stop_reason: 'deadline_exceeded', objective_disposition: 'retryable',
+      state: 'failed', stop_reason: 'deadline_exceeded', objective_disposition: 'terminal',
     });
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
   });
 
   it('converges an external execute timeout to uncertain without retrying it', async () => {
@@ -369,9 +391,12 @@ describe('ExecutionKernel cursor recovery', () => {
 
     expect(result.stop_reason).toBe('command_uncertain');
     expect(context.journal.state.kernel_calls_by_call_id['call-1']?.state).toBe('uncertain');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run.authorization_epoch).toBe(1);
+    expect(run.termination_intent?.action).toBe('deadline');
   });
 
-  it('converges authorization timeout without dispatching', async () => {
+  it('converges authorization timeout as a durable deadline without dispatching', async () => {
     const context = await fixture(READ);
     const port = new ScriptedPort({
       declaration: READ, committer: context.committer,
@@ -387,8 +412,35 @@ describe('ExecutionKernel cursor recovery', () => {
 
     const result = await new ExecutionKernel(options).execute_admission(context.admission_id, port);
 
-    expect(result.stop_reason).toBe('provider_failed');
+    expect(result.stop_reason).toBe('deadline_exceeded');
     expect(port.calls).not.toContain('execute:call-1');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run.authorization_epoch).toBe(1);
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
+  });
+
+  it('converges generation timeout as a durable deadline before terminalization', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
+      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+    };
+    options.run_with_timeout = async (operation, _timeoutMs, task) => {
+      if (operation === 'generate') throw new Error('operation timeout: generate');
+      return task();
+    };
+
+    const result = await new ExecutionKernel(options).execute_admission(context.admission_id, port);
+
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run.authorization_epoch).toBe(1);
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
   });
 
   it('keeps an external call uncertain when reconciliation times out', async () => {
@@ -415,6 +467,37 @@ describe('ExecutionKernel cursor recovery', () => {
 
     expect(context.journal.state.runs[runId]?.state).toBe('uncertain');
     expect(context.journal.state.kernel_calls_by_call_id['call-1']?.state).toBe('uncertain');
+    expect(context.journal.state.runs[runId]?.authorization_epoch).toBe(1);
+    expect(context.journal.state.runs[runId]?.termination_intent?.action).toBe('deadline');
+  });
+
+  it('converges readonly recovery authorization timeout to a deadline without retrying', async () => {
+    const context = await fixture(READ);
+    const first = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'calls', turn_id: 'ignored', calls: [call()], telemetry: TELEMETRY }],
+    });
+    first.invocation = { kind: 'uncertain', reason: 'lost readonly result', safe_to_retry: false };
+    await makeKernel(context).execute_admission(context.admission_id, first);
+    const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
+      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+    };
+    options.run_with_timeout = async (operation, _timeoutMs, task) => {
+      if (operation === 'authorize') throw new Error('operation timeout: authorize');
+      return task();
+    };
+    const runId = Object.values(context.journal.state.runs)[0]!.run_id;
+    const recovered = new ScriptedPort({ declaration: READ, committer: context.committer, generated: [] });
+
+    await new ExecutionKernel(options).reconcile({
+      version: 1, run_id: runId, request_id: 'readonly-authorize-timeout',
+    }, recovered);
+
+    expect(recovered.calls).not.toContain('execute:call-1');
+    expect(context.journal.state.runs[runId]).toMatchObject({
+      state: 'failed', stop_reason: 'deadline_exceeded', authorization_epoch: 1,
+    });
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
   });
 
   it('recovers a run-terminal/objective-terminal split by appending only the missing objective terminal', async () => {

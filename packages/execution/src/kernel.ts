@@ -49,9 +49,12 @@ export type KernelFaultPoint =
   | 'before_epoch_check'
   | 'after_epoch_check'
   | 'before_provider_generation'
-  | 'after_provider_outcome_before_sync';
+  | 'after_provider_outcome_before_sync'
+  | `after_timeout_deadline_sync:${KernelTimedOperation}`
+  | 'after_receipt_sync'
+  | 'after_observation_sync';
 
-export type KernelTimedOperation = 'authorize' | 'execute' | 'reconcile';
+export type KernelTimedOperation = 'generate' | 'authorize' | 'execute' | 'reconcile';
 
 export type KernelTimeoutRunner = <T>(
   operation: KernelTimedOperation,
@@ -164,8 +167,15 @@ export class ExecutionKernel implements ExecutionDriver {
       let run = objective.active_run_id === undefined
         ? await this.#startRun(objective.objective_id, admission_id, trigger.delivery_binding_ref)
         : this.#journal.state.runs[objective.active_run_id]!;
-      if (run.trigger_id !== admission_id) {
-        throw new Error('active Run is bound to a different admission');
+      if (run.trigger_id !== admission_id && trigger.status === 'stale') {
+        throw new Error('stale admission cannot wake an active Run');
+      }
+      if (run.trigger_id !== admission_id && run.state === 'paused') {
+        await this.#serializeAuthority(() => this.#commitControlRequestNow({
+          version: 1, run_id: run.run_id, request_id: `trigger-wake:${admission_id}`,
+          reason: `accepted trigger ${admission_id} woke the active Run`,
+        }, 'resume', false));
+        run = this.#journal.state.runs[run.run_id]!;
       }
 
       for (;;) {
@@ -210,7 +220,7 @@ export class ExecutionKernel implements ExecutionDriver {
           });
           continue;
         }
-        const result = await this.#driveTurn(run, activeTurn, admission_id, port);
+        const result = await this.#driveTurn(run, activeTurn, run.trigger_id, port);
         if (result !== undefined) return result;
       }
     } catch (error) {
@@ -235,26 +245,33 @@ export class ExecutionKernel implements ExecutionDriver {
       const priorContext = this.#journal.state.kernel_context_by_turn_id[turn.turn_id];
       let contextCommitted = priorContext !== undefined;
       await this.#fault('before_provider_generation');
-      proposal = await port.generate_turn({
-        admission_id: admissionId, run_id: run.run_id, turn_id: turn.turn_id,
-        commit_context: async (context) => {
-          if (priorContext !== undefined) {
-            const expected = {
-              version: priorContext.version, run_id: priorContext.run_id, turn_id: priorContext.turn_id,
-              content_sha256: priorContext.content_sha256, content_bytes: priorContext.content_bytes,
-              projection_sha256: priorContext.projection_sha256, storage: priorContext.storage,
-            };
-            if (JSON.stringify(context) !== JSON.stringify(expected)) {
-              throw new Error('recovered generation context does not match durable context');
+      try {
+        proposal = await this.#timeOperation('generate', run, () => port.generate_turn({
+          admission_id: admissionId, run_id: run.run_id, turn_id: turn.turn_id,
+          commit_context: async (context) => {
+            if (priorContext !== undefined) {
+              const expected = {
+                version: priorContext.version, run_id: priorContext.run_id, turn_id: priorContext.turn_id,
+                content_sha256: priorContext.content_sha256, content_bytes: priorContext.content_bytes,
+                projection_sha256: priorContext.projection_sha256, storage: priorContext.storage,
+              };
+              if (JSON.stringify(context) !== JSON.stringify(expected)) {
+                throw new Error('recovered generation context does not match durable context');
+              }
+              contextCommitted = true;
+              return;
             }
+            if (contextCommitted) throw new Error('generation context may be committed only once');
+            await this.#commitContext(run, turn.turn_id, context);
             contextCommitted = true;
-            return;
-          }
-          if (contextCommitted) throw new Error('generation context may be committed only once');
-          await this.#commitContext(run, turn.turn_id, context);
-          contextCommitted = true;
-        },
-      });
+          },
+        }));
+      } catch (error) {
+        if (!isOperationTimeout(error)) throw error;
+        await this.#recordOperationTimeout(run, 'generate');
+        return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'deadline_exceeded', run.turn_count);
+      }
+      this.#assertUsable();
       if (!contextCommitted) throw new Error('provider generation began without durable context commit');
       await this.#fault('after_provider_outcome_before_sync');
       await this.#append(this.#outcome, 'outcome', {
@@ -344,10 +361,17 @@ export class ExecutionKernel implements ExecutionDriver {
         const approval = current.approval_id === undefined
           ? undefined : this.#journal.state.kernel_approvals_by_id[current.approval_id];
         if (approval?.state !== 'approved') continue;
-        const authorization = await this.#timeOperation(
-          'authorize', this.#journal.state.runs[run.run_id]!,
-          () => port.authorize_command(current.call, current.envelope),
-        );
+        let authorization;
+        try {
+          authorization = await this.#timeOperation(
+            'authorize', this.#journal.state.runs[run.run_id]!,
+            () => port.authorize_command(current.call, current.envelope),
+          );
+        } catch (error) {
+          if (!isOperationTimeout(error)) throw error;
+          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'authorize');
+          continue;
+        }
         if (authorization.kind !== 'allowed') throw new Error('approved command did not receive authorization');
         let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> = {
           ...this.#withoutAuthority(current), state: 'authorized',
@@ -386,6 +410,13 @@ export class ExecutionKernel implements ExecutionDriver {
         try {
           invocation = await send!;
         } catch (error) {
+          if (isOperationTimeout(error)) {
+            await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'execute');
+            record = {
+              ...record,
+              authorization_epoch: this.#journal.state.runs[run.run_id]!.authorization_epoch,
+            };
+          }
           invocation = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (invocation.kind === 'receipt') {
@@ -419,6 +450,13 @@ export class ExecutionKernel implements ExecutionDriver {
         try {
           outcome = await reconciliation!;
         } catch (error) {
+          if (isOperationTimeout(error)) {
+            await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'reconcile');
+            record = {
+              ...record,
+              authorization_epoch: this.#journal.state.runs[run.run_id]!.authorization_epoch,
+            };
+          }
           outcome = { kind: 'unknown' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (outcome.kind === 'receipt') {
@@ -437,10 +475,17 @@ export class ExecutionKernel implements ExecutionDriver {
           && ['dispatched', 'uncertain'].includes(current.state)) {
         const attempt = current.attempt + 1;
         const envelope = { ...current.envelope, attempt };
-        const authorization = await this.#timeOperation(
-          'authorize', this.#journal.state.runs[run.run_id]!,
-          () => port.authorize_command(current.call, envelope),
-        );
+        let authorization;
+        try {
+          authorization = await this.#timeOperation(
+            'authorize', this.#journal.state.runs[run.run_id]!,
+            () => port.authorize_command(current.call, envelope),
+          );
+        } catch (error) {
+          if (!isOperationTimeout(error)) throw error;
+          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'authorize');
+          continue;
+        }
         if (authorization.kind !== 'allowed') throw new Error('readonly recovery authorization is not allowed');
         let record: Omit<KernelCallRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> = {
           ...this.#withoutAuthority(current), envelope, attempt,
@@ -481,6 +526,13 @@ export class ExecutionKernel implements ExecutionDriver {
         try {
           invocation = await send!;
         } catch (error) {
+          if (isOperationTimeout(error)) {
+            await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'execute');
+            record = {
+              ...record,
+              authorization_epoch: this.#journal.state.runs[run.run_id]!.authorization_epoch,
+            };
+          }
           invocation = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
         }
         if (invocation.kind === 'receipt') {
@@ -497,6 +549,7 @@ export class ExecutionKernel implements ExecutionDriver {
       }
     }
     const currentRun = this.#journal.state.runs[run.run_id]!;
+    if (['completed', 'failed', 'blocked', 'cancelled'].includes(currentRun.state)) return;
     if (!reconcileAlreadyCommitted) {
       await this.#append(this.#control, 'control', {
         event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: run.run_id,
@@ -589,9 +642,12 @@ export class ExecutionKernel implements ExecutionDriver {
     action: 'pause' | 'resume' | 'cancel' | 'revoke',
     advanceEpoch: boolean,
   ): Promise<void> {
-    return this.#serializeAuthority(() => this.#commitControlRequestNow(
-      request, action, advanceEpoch,
-    ));
+    return this.#serializeAuthority(async () => {
+      await this.#commitControlRequestNow(request, action, advanceEpoch);
+      if (action === 'cancel' || action === 'revoke') {
+        await this.#terminalizeTerminationIntentNow(request.run_id);
+      }
+    });
   }
 
   async #commitControlRequestNow(
@@ -733,6 +789,17 @@ export class ExecutionKernel implements ExecutionDriver {
           'authorize', run, () => port.authorize_command(call, record.envelope),
         );
       } catch (error) {
+        if (isOperationTimeout(error)) {
+          await this.#recordOperationTimeout(run, 'authorize');
+          run = this.#journal.state.runs[run.run_id]!;
+          record = {
+            ...record, state: 'skipped', authorization_epoch: run.authorization_epoch,
+            reason: errorMessage(error),
+          };
+          await this.#appendCall('command.skipped', record, this.#command, 'command');
+          await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'deadline reached', ordinal + 1);
+          return 'deadline_exceeded';
+        }
         record = { ...record, state: 'skipped', reason: errorMessage(error) };
         await this.#appendCall('command.skipped', record, this.#command, 'command');
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'authorization failed', ordinal + 1);
@@ -808,6 +875,11 @@ export class ExecutionKernel implements ExecutionDriver {
       try {
         outcome = await send!;
       } catch (error) {
+        if (isOperationTimeout(error)) {
+          await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'execute');
+          run = this.#journal.state.runs[run.run_id]!;
+          record = { ...record, authorization_epoch: run.authorization_epoch };
+        }
         outcome = { kind: 'uncertain' as const, reason: errorMessage(error), safe_to_retry: false as const };
       }
       if (record.declaration.effect === 'external') await this.#fault('after_external_commit');
@@ -865,6 +937,22 @@ export class ExecutionKernel implements ExecutionDriver {
   }
 
   async #terminalResultNow(run: RunRecord, reason: StopReason, turns: number): Promise<ExecutionResult> {
+    run = this.#journal.state.runs[run.run_id] ?? run;
+    if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) {
+      const objective = this.#journal.state.objectives[run.objective_id];
+      if (objective?.state !== run.state) {
+        await this.#commitDurable('run.terminal', () => this.#journal.commitKernelTerminal(this.#terminal, {
+          event_id: this.#id('event'), objective_event_id: this.#id('event'),
+          objective_id: run.objective_id, run_id: run.run_id,
+          run_state: run.state as 'completed' | 'failed' | 'blocked' | 'cancelled',
+          objective_state: run.state as 'completed' | 'failed' | 'blocked' | 'cancelled',
+          stop_reason: run.stop_reason!, objective_disposition: run.objective_disposition!,
+          expected_journal_seq: this.#journal.state.seq,
+          expected_journal_hash: this.#journal.state.hash!,
+        }));
+      }
+      return { wake_seq: this.#journal.state.seq, stop_reason: run.stop_reason!, turns };
+    }
     await this.#projectBlockers(run.objective_id);
     const decision = this.#gate.evaluate(run.objective_id);
     const state = reason === 'completed'
@@ -877,6 +965,7 @@ export class ExecutionKernel implements ExecutionDriver {
       objective_id: run.objective_id, run_id: run.run_id,
       run_state: state, objective_state: state, stop_reason: reason,
       objective_disposition: reason === 'completed' || reason === 'cancelled' || reason === 'authorization_revoked'
+        || reason === 'deadline_exceeded'
         || reason === 'permission_denied' ? 'terminal' : 'retryable',
       expected_journal_seq: decision.evaluated_journal_seq,
       expected_journal_hash: decision.evaluated_journal_hash,
@@ -1021,11 +1110,13 @@ export class ExecutionKernel implements ExecutionDriver {
     request: Parameters<ExecutionPort['commit_command_receipt']>[0],
   ): Promise<void> {
     await this.#commitDurable('command.receipt_committed', () => port.commit_command_receipt(request));
+    await this.#fault('after_receipt_sync');
   }
 
   async #commitObservation(port: ExecutionPort, callId: string): Promise<void> {
     await this.#commitDurable('observation.receipt_committed', () =>
       port.commit_observation({ version: 1, call_id: callId }));
+    await this.#fault('after_observation_sync');
   }
 
   async #commitDurable<T>(type: string, write: () => Promise<T>): Promise<T> {
@@ -1073,10 +1164,33 @@ export class ExecutionKernel implements ExecutionDriver {
   }
 
   async #commitDeadlineNow(run: RunRecord): Promise<void> {
+    await this.#commitDeadlineIntentNow(run);
+    await this.#terminalizeTerminationIntentNow(run.run_id);
+  }
+
+  async #commitDeadlineIntentNow(run: RunRecord): Promise<void> {
     await this.#commitControlRequestNow({
       version: 1, run_id: run.run_id, request_id: `deadline:${run.run_id}`,
       reason: `run deadline reached at ${run.deadline_at}`,
     }, 'deadline', true);
+  }
+
+  async #recordOperationTimeout(run: RunRecord, operation: KernelTimedOperation): Promise<void> {
+    const current = this.#journal.state.runs[run.run_id] ?? run;
+    if (current.termination_intent === undefined) {
+      await this.#serializeAuthority(() => this.#commitDeadlineIntentNow(current));
+    }
+    if (this.#journal.state.runs[run.run_id]?.termination_intent?.action === 'deadline') {
+      await this.#fault(`after_timeout_deadline_sync:${operation}`);
+    }
+  }
+
+  async #terminalizeTerminationIntentNow(runId: string): Promise<void> {
+    const run = this.#journal.state.runs[runId];
+    if (run === undefined || run.termination_intent === undefined
+        || ['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)
+        || this.#hasUnresolvedExternal(runId)) return;
+    await this.#terminalResultNow(run, this.#terminationReason(run), run.turn_count);
   }
 
   #timeOperation<T>(
@@ -1153,6 +1267,10 @@ const defaultTimeoutRunner: KernelTimeoutRunner = async (operation, timeoutMs, t
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isOperationTimeout(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('operation timeout:');
 }
 
 function assertExactRequest(

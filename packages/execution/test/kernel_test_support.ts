@@ -99,6 +99,7 @@ export async function fixture(
 
 export class ScriptedPort implements ExecutionPort {
   readonly calls: string[] = [];
+  readonly generation_inputs: GenerateTurnInput[] = [];
   readonly generated: ProposedTurn[];
   readonly declaration: ManagedCommandDeclaration;
   readonly committer: DurableObservationCommitter;
@@ -124,6 +125,7 @@ export class ScriptedPort implements ExecutionPort {
   }
 
   async generate_turn(input: GenerateTurnInput): Promise<ProposedTurn> {
+    this.generation_inputs.push(input);
     this.calls.push(`generate:${input.turn_id}`);
     await input.commit_context?.({
       version: 1, run_id: input.run_id, turn_id: input.turn_id,

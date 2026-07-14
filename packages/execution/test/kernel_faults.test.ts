@@ -149,7 +149,9 @@ describe('ExecutionKernel fail-stop faults', () => {
     const execution = failed.execute_admission(context.admission_id, port);
     await started.promise;
     const runId = Object.values(context.journal.state.runs)[0]!.run_id;
-    await failed.cancel({ version: 1, run_id: runId, request_id: 'cancel-terminal-fault', reason: 'cancel' });
+    await expect(failed.cancel({
+      version: 1, run_id: runId, request_id: 'cancel-terminal-fault', reason: 'cancel',
+    })).rejects.toThrow('simulated crash');
     gate.resolve();
     await expect(execution).rejects.toThrow('simulated crash');
     expect(context.journal.state.runs[runId]?.termination_intent?.action).toBe('cancel');
