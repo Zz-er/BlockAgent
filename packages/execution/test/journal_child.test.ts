@@ -1,7 +1,7 @@
 import { fork } from 'node:child_process';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -84,7 +84,7 @@ describe('journal child process crash barriers', () => {
     await recovered.close();
   });
 
-  it('allows exactly one of two barrier-released processes to take over a dead writer', async () => {
+  it.each([1, 2, 3])('allows exactly one of two barrier-released processes to take over a dead writer (race %s)', async () => {
     const path = await root();
     const staleOwner = child(path, 'hold-lock');
     await phase(staleOwner, 'locked');
@@ -106,6 +106,27 @@ describe('journal child process crash barriers', () => {
       await Promise.all([first, second].map(async (process) => {
         if (process.exitCode === null) await kill(process);
       }));
+    }
+  });
+
+  it('locks two canonical directories independently and keeps SQLite lock files local', async () => {
+    const firstPath = await root();
+    const secondPath = await root();
+    const first = await JsonlExecutionJournal.open(firstPath, {
+      journal_id: 'journal-1', io: createTestJournalIo(),
+    });
+    const second = await JsonlExecutionJournal.open(secondPath, {
+      journal_id: 'journal-2', io: createTestJournalIo(),
+    });
+    try {
+      for (const path of [firstPath, secondPath]) {
+        const lockFiles = (await readdir(path)).filter((name) => name.startsWith('.writer-lock.sqlite'));
+        expect(lockFiles).toContain('.writer-lock.sqlite');
+        expect(lockFiles.some((name) => name !== '.writer-lock.sqlite')).toBe(true);
+        expect(lockFiles.every((name) => join(path, name).startsWith(`${path}${sep}`))).toBe(true);
+      }
+    } finally {
+      await Promise.all([first.close(), second.close()]);
     }
   });
 

@@ -155,19 +155,27 @@ export function evidenceAuthoritySnapshot(
   return authorityRecord(authority).current.snapshot;
 }
 
-export function evidenceVerifierHandleSnapshot(handle: EvidenceVerifierHandle): {
-  readonly authority: EvidenceAttestationAuthority;
+export function evidenceVerifierScope(handle: EvidenceVerifierHandle): {
   readonly verifier_id: string;
-  readonly policy: EvidenceVerifierPolicyV1;
+  readonly completion_kinds: readonly CompletionEvidenceKindV1[];
+  readonly progress_kinds: readonly ProgressEvidenceKindV1[];
   readonly authority_fingerprint_sha256: string;
 } {
   const record = handleRecord(handle);
   return Object.freeze({
-    authority: record.authority,
     verifier_id: record.verifierId,
-    policy: record.policy,
+    completion_kinds: record.policy.completion_kinds,
+    progress_kinds: record.policy.progress_kinds,
     authority_fingerprint_sha256: record.authorityRecord.current.snapshot.fingerprint_sha256,
   });
+}
+
+export function evidenceVerifierMatchesAuthority(
+  handle: EvidenceVerifierHandle,
+  authority: EvidenceAttestationAuthority | undefined,
+): boolean {
+  const record = handles.get(handle as unknown as object);
+  return authority !== undefined && record?.authority === authority;
 }
 
 export function runEvidenceVerifierExclusive<T>(
@@ -206,14 +214,10 @@ export function assertEvidenceEventMatchesAuthority(
   if (authority === undefined) throw new Error('evidence replay requires attestation authority');
   const authorityState = authorityRecord(authority);
   const managedPayload = event.payload as
-    | { type: 'turn.progress_finished'; progress: { authority_fingerprint_sha256: string } }
-    | { type: 'completion.evidence_attested' | 'progress.evidence_attested'; evidence: { authority_fingerprint_sha256: string } };
-  const fingerprint = managedPayload.type === 'turn.progress_finished'
-    ? managedPayload.progress.authority_fingerprint_sha256
-    : managedPayload.evidence.authority_fingerprint_sha256;
+    { type: 'completion.evidence_attested' | 'progress.evidence_attested'; evidence: { authority_fingerprint_sha256: string } };
+  const fingerprint = managedPayload.evidence.authority_fingerprint_sha256;
   const configuration = authorityState.acceptedByFingerprint.get(fingerprint);
   if (configuration === undefined) throw new Error('evidence authority snapshot is not explicitly accepted');
-  if (managedPayload.type === 'turn.progress_finished') return;
   const payload = event.payload as
     | { type: 'completion.evidence_attested'; evidence: AttestedEvidenceV1 }
     | { type: 'progress.evidence_attested'; evidence: ProgressEvidenceV1 };
@@ -232,12 +236,40 @@ export function assertEvidenceEventMatchesAuthority(
   assertEvidenceMatchesResolved(evidence, normalized);
 }
 
+export function assertEvidenceEventMatchesVerifier(
+  event: ExecutionEventEnvelopeV1 | UnhashedExecutionEventEnvelopeV1,
+  handle: EvidenceVerifierHandle,
+  state: ExecutionState,
+): void {
+  if (!isManagedEvidenceEvent(event)) {
+    throw new Error('verifier handle only authorizes evidence attestation events');
+  }
+  const record = handleRecord(handle);
+  const payload = event.payload as
+    | { type: 'completion.evidence_attested'; evidence: AttestedEvidenceV1 }
+    | { type: 'progress.evidence_attested'; evidence: ProgressEvidenceV1 };
+  if (payload.evidence.verifier_id !== record.verifierId
+      || payload.evidence.authority_fingerprint_sha256
+        !== record.authorityRecord.current.snapshot.fingerprint_sha256) {
+    throw new Error('evidence event does not match verifier scope');
+  }
+  const allowed = payload.type === 'completion.evidence_attested'
+    ? record.policy.completion_kinds.includes(payload.evidence.kind)
+    : record.policy.progress_kinds.includes(payload.evidence.kind);
+  if (!allowed) throw new Error('verifier scope does not allow evidence kind');
+  const resolved = record.policy.resolve_source({ state, provenance: payload.evidence.source });
+  if (resolved === undefined) throw new Error('evidence source provenance is not authoritative');
+  const normalized = normalizeResolvedSource(resolved);
+  assertResolverMetadata(normalized, record.policy);
+  assertResolvedDurableSource(normalized, state, payload.evidence.source);
+  assertEvidenceMatchesResolved(payload.evidence, normalized);
+}
+
 export function isManagedEvidenceEvent(
   event: ExecutionEventEnvelopeV1 | UnhashedExecutionEventEnvelopeV1,
 ): boolean {
   return event.payload.type === 'completion.evidence_attested'
-    || event.payload.type === 'progress.evidence_attested'
-    || event.payload.type === 'turn.progress_finished';
+    || event.payload.type === 'progress.evidence_attested';
 }
 
 function normalizeConfiguration(value: EvidenceAuthorityConfigurationV1, field: string): ConfigurationRecord {

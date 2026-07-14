@@ -11,6 +11,7 @@ import {
   createExecutionState,
   immutableClone,
   normalizeAdmission,
+  progressEvidenceNoveltyKey,
   reduceExecutionEvent,
   unionCompletionContracts,
 } from './model.js';
@@ -20,16 +21,20 @@ import {
 } from './observation_authority.js';
 import {
   assertEvidenceEventMatchesAuthority,
+  assertEvidenceEventMatchesVerifier,
+  evidenceVerifierMatchesAuthority,
   isManagedEvidenceEvent,
   type EvidenceAttestationAuthority,
+  type EvidenceVerifierHandle,
 } from './evidence_authority.js';
 import {
   assertKernelEventMatchesAuthority,
   isManagedKernelEvent,
-  kernelAuthoritySnapshot,
-  kernelHandleAuthority,
+  kernelHandleMatchesAuthority,
+  kernelHandleScope,
   type KernelBlockerProjectionHandle,
   type KernelExecutionAuthority,
+  type KernelProgressFinalizerHandle,
   type KernelTurnFinishHandle,
 } from './kernel_authority.js';
 import type {
@@ -49,8 +54,7 @@ export type AuthoritativeEvidenceEventDraftV1 = {
   readonly causation_id: string;
   readonly payload:
     | { readonly type: 'completion.evidence_attested'; readonly evidence: Omit<AttestedEvidenceV1, 'journal_seq'> }
-    | { readonly type: 'progress.evidence_attested'; readonly evidence: Omit<ProgressEvidenceV1, 'journal_seq'> }
-    | { readonly type: 'turn.progress_finished'; readonly progress: Omit<TurnProgressRecordV1, 'journal_seq'> };
+    | { readonly type: 'progress.evidence_attested'; readonly evidence: Omit<ProgressEvidenceV1, 'journal_seq'> };
 };
 
 export type ExecutionIdKind = 'objective' | 'trigger' | 'event';
@@ -149,36 +153,12 @@ export class ExecutionJournal {
     return this.enqueueSnapshot(eventSnapshot);
   }
 
-  appendAuthoritativeEvidenceEvent(
-    authority: EvidenceAttestationAuthority,
-    event: UnhashedExecutionEventEnvelopeV1,
-  ): Promise<ExecutionEventEnvelopeV1> {
-    if (authority !== this.#options.evidence_authority) {
-      return Promise.reject(new Error('invalid evidence attestation capability'));
-    }
-    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
-    try {
-      eventSnapshot = immutableClone(event);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    if (!isManagedEvidenceEvent(eventSnapshot)) {
-      return Promise.reject(new Error('evidence authoritative lane only accepts evidence/progress events'));
-    }
-    try {
-      assertEvidenceEventMatchesAuthority(eventSnapshot, authority, this.state);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    return this.enqueueSnapshot(eventSnapshot);
-  }
-
   commitAuthoritativeEvidenceEvent(
-    authority: EvidenceAttestationAuthority,
+    verifier: EvidenceVerifierHandle,
     draft: AuthoritativeEvidenceEventDraftV1,
   ): Promise<ExecutionEventEnvelopeV1> {
-    if (authority !== this.#options.evidence_authority) {
-      return Promise.reject(new Error('invalid evidence attestation capability'));
+    if (!evidenceVerifierMatchesAuthority(verifier, this.#options.evidence_authority)) {
+      return Promise.reject(new Error('verifier handle does not belong to this Journal evidence authority'));
     }
     let snapshot: AuthoritativeEvidenceEventDraftV1;
     try {
@@ -188,9 +168,10 @@ export class ExecutionJournal {
     }
     const result = this.#operationQueue.then(() => {
       const seq = this.state.seq + 1;
-      const payload = snapshot.payload.type === 'turn.progress_finished'
-        ? { ...snapshot.payload, progress: { ...snapshot.payload.progress, journal_seq: seq } }
-        : { ...snapshot.payload, evidence: { ...snapshot.payload.evidence, journal_seq: seq } };
+      const payload = {
+        ...snapshot.payload,
+        evidence: { ...snapshot.payload.evidence, journal_seq: seq },
+      };
       const event = immutableClone<UnhashedExecutionEventEnvelopeV1>({
         format_version: EXECUTION_FORMAT_VERSION,
         journal_id: this.#options.journal_id,
@@ -201,7 +182,7 @@ export class ExecutionJournal {
         payload: payload as UnhashedExecutionEventEnvelopeV1['payload'],
         previous_hash: this.state.hash,
       });
-      assertEvidenceEventMatchesAuthority(event, authority, this.state);
+      assertEvidenceEventMatchesVerifier(event, verifier, this.state);
       return this.append(event);
     });
     this.#operationQueue = result.then(() => undefined, () => undefined);
@@ -217,10 +198,10 @@ export class ExecutionJournal {
       readonly turn_id: string;
     },
   ): Promise<ExecutionEventEnvelopeV1> {
-    const authority = kernelHandleAuthority(handle, 'turn');
-    if (authority !== this.#options.kernel_authority) {
+    if (!kernelHandleMatchesAuthority(handle, this.#options.kernel_authority, 'turn')) {
       return Promise.reject(new Error('turn handle does not belong to this Journal Kernel authority'));
     }
+    const scope = kernelHandleScope(handle, 'turn');
     try {
       assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn finish input');
       for (const field of ['event_id', 'objective_id', 'run_id', 'turn_id'] as const) {
@@ -237,12 +218,88 @@ export class ExecutionJournal {
         payload: { type: 'turn.finished', turn: {
           version: 1, objective_id: snapshot.objective_id, run_id: snapshot.run_id,
           turn_id: snapshot.turn_id, outcome: 'finished',
-          authority_fingerprint_sha256: kernelAuthoritySnapshot(authority).fingerprint_sha256,
+          authority_fingerprint_sha256: scope.authority_fingerprint_sha256,
           journal_seq: seq,
         } },
         previous_hash: this.state.hash,
       };
-      assertKernelEventMatchesAuthority(event, authority);
+      assertKernelEventMatchesAuthority(event, this.#options.kernel_authority);
+      return this.append(event);
+    });
+    this.#operationQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  commitTurnProgressFinished(
+    handle: KernelProgressFinalizerHandle,
+    input: {
+      readonly event_id: string;
+      readonly objective_id: string;
+      readonly run_id: string;
+      readonly turn_id: string;
+    },
+  ): Promise<ExecutionEventEnvelopeV1> {
+    if (!kernelHandleMatchesAuthority(handle, this.#options.kernel_authority, 'progress')) {
+      return Promise.reject(new Error('progress finalizer handle does not belong to this Journal Kernel authority'));
+    }
+    const scope = kernelHandleScope(handle, 'progress');
+    try {
+      assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn progress input');
+      for (const field of ['event_id', 'objective_id', 'run_id', 'turn_id'] as const) {
+        assertNonEmpty(input[field], `turn progress input.${field}`);
+      }
+    } catch (error) { return Promise.reject(error); }
+    const snapshot = immutableClone(input);
+    const result = this.#operationQueue.then(() => {
+      const existing = this.state.turn_progress_by_turn_id[snapshot.turn_id];
+      if (existing !== undefined) {
+        if (existing.objective_id !== snapshot.objective_id || existing.run_id !== snapshot.run_id) {
+          throw new Error('turn_id already identifies different progress input');
+        }
+        const event = this.#events[existing.journal_seq - 1];
+        if (event === undefined || event.payload.type !== 'turn.progress_finished') {
+          throw new Error('turn progress Journal index is corrupt');
+        }
+        return event;
+      }
+      const run = this.state.runs[snapshot.run_id];
+      const finishedTurn = this.state.finished_turns_by_turn_id[snapshot.turn_id];
+      if (run === undefined || run.objective_id !== snapshot.objective_id
+          || finishedTurn === undefined || finishedTurn.objective_id !== snapshot.objective_id
+          || finishedTurn.run_id !== snapshot.run_id) {
+        throw new Error('turn progress requires matching durable turn.finished outcome');
+      }
+      const consumed = new Set(Object.values(this.state.turn_progress_by_turn_id)
+        .filter((entry) => entry.objective_id === snapshot.objective_id && entry.run_id === snapshot.run_id)
+        .flatMap((entry) => [...entry.evidence_ids]));
+      const evidence = Object.values(this.state.progress_evidence_by_id)
+        .filter((entry) => entry.objective_id === snapshot.objective_id
+          && entry.run_id === snapshot.run_id && !consumed.has(entry.progress_id))
+        .sort((left, right) => left.journal_seq - right.journal_seq
+          || left.progress_id.localeCompare(right.progress_id));
+      const seen = new Set(
+        this.state.progress_novelty_keys_by_objective_id[snapshot.objective_id] ?? [],
+      );
+      const novel = [...new Set(evidence.map(progressEvidenceNoveltyKey)
+        .filter((key) => !seen.has(key)))].sort();
+      const prior = this.state.no_progress_streak_by_run_id[snapshot.run_id] ?? 0;
+      const streak = novel.length > 0 ? 0 : Math.min(2, prior + 1);
+      const seq = this.state.seq + 1;
+      const event: UnhashedExecutionEventEnvelopeV1 = {
+        format_version: EXECUTION_FORMAT_VERSION, journal_id: this.#options.journal_id,
+        seq, event_id: snapshot.event_id, aggregate_id: snapshot.objective_id,
+        causation_id: snapshot.turn_id,
+        payload: { type: 'turn.progress_finished', progress: {
+          version: 1, objective_id: snapshot.objective_id, run_id: snapshot.run_id,
+          turn_id: snapshot.turn_id, evidence_ids: evidence.map((entry) => entry.progress_id),
+          novel_evidence_keys: novel, novel_evidence_count: novel.length,
+          no_progress_streak: streak, stop_reason: streak >= 2 ? 'no_progress' : null,
+          authority_fingerprint_sha256: scope.authority_fingerprint_sha256,
+          journal_seq: seq,
+        } },
+        previous_hash: this.state.hash,
+      };
+      assertKernelEventMatchesAuthority(event, this.#options.kernel_authority);
       return this.append(event);
     });
     this.#operationQueue = result.then(() => undefined, () => undefined);
@@ -259,10 +316,10 @@ export class ExecutionJournal {
       readonly approval_required_ids: readonly string[];
     },
   ): Promise<ExecutionEventEnvelopeV1> {
-    const authority = kernelHandleAuthority(handle, 'blocker');
-    if (authority !== this.#options.kernel_authority) {
+    if (!kernelHandleMatchesAuthority(handle, this.#options.kernel_authority, 'blocker')) {
       return Promise.reject(new Error('blocker handle does not belong to this Journal Kernel authority'));
     }
+    const scope = kernelHandleScope(handle, 'blocker');
     try {
       assertExactDataObject(input, [
         'event_id', 'objective_id', 'pending_ids', 'uncertain_ids', 'approval_required_ids',
@@ -286,12 +343,12 @@ export class ExecutionJournal {
           pending_ids: snapshot.pending_ids, uncertain_ids: snapshot.uncertain_ids,
           approval_required_ids: snapshot.approval_required_ids,
           base_journal_seq: this.state.seq, base_journal_hash: this.state.hash,
-          authority_fingerprint_sha256: kernelAuthoritySnapshot(authority).fingerprint_sha256,
+          authority_fingerprint_sha256: scope.authority_fingerprint_sha256,
           journal_seq: seq,
         } },
         previous_hash: this.state.hash,
       };
-      assertKernelEventMatchesAuthority(event, authority);
+      assertKernelEventMatchesAuthority(event, this.#options.kernel_authority);
       return this.append(event);
     });
     this.#operationQueue = result.then(() => undefined, () => undefined);

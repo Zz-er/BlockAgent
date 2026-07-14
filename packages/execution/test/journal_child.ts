@@ -61,9 +61,13 @@ if (mode === 'race-lock') {
     });
   });
   try {
-    await JsonlExecutionJournal.open(root, options());
-    process.send?.({ phase: 'acquired' });
-    await holdProcess();
+    const journal = await JsonlExecutionJournal.open(root, options());
+    try {
+      process.send?.({ phase: 'acquired' });
+      await holdProcess();
+    } finally {
+      await journal.close();
+    }
   } catch (error) {
     process.send?.({ phase: 'rejected', message: (error as Error).message });
     process.exit(0);

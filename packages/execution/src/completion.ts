@@ -2,10 +2,9 @@ import { createHash } from 'node:crypto';
 
 import type { CompletionRequirementV1, ObjectiveSubjectV1 } from '@block-agent/core/runtime/execution_contract.js';
 import {
-  evidenceVerifierHandleSnapshot,
+  evidenceVerifierScope,
   resolveVerifierSource,
   runEvidenceVerifierExclusive,
-  type EvidenceAttestationAuthority,
   type EvidenceVerifierHandle,
 } from './evidence_authority.js';
 import {
@@ -60,16 +59,14 @@ export interface CompletionDecisionV1 {
 
 export class CompletionEvidenceAttestor {
   readonly #journal: EvidenceJournalPort;
-  readonly #authority: EvidenceAttestationAuthority;
   readonly #verifier: EvidenceVerifierHandle;
   readonly #createEventId: () => string;
 
   constructor(options: CompletionEvidenceAttestorOptions) {
     assertExactRecord(options, ['journal', 'verifier', 'create_event_id'], 'completion attestor options');
     if (typeof options.create_event_id !== 'function') throw new Error('create_event_id must be a function');
-    const verifier = evidenceVerifierHandleSnapshot(options.verifier);
+    evidenceVerifierScope(options.verifier);
     this.#journal = options.journal;
-    this.#authority = verifier.authority;
     this.#verifier = options.verifier;
     this.#createEventId = options.create_event_id;
   }
@@ -102,7 +99,7 @@ export class CompletionEvidenceAttestor {
           || JSON.stringify(resolved.subject) !== JSON.stringify(requirement.subject)) {
         throw new Error('resolved completion source does not match live requirement');
       }
-      const verifier = evidenceVerifierHandleSnapshot(this.#verifier);
+      const verifier = evidenceVerifierScope(this.#verifier);
       const evidence = immutableClone<Omit<AttestedEvidenceV1, 'journal_seq'>>({
         version: 1, evidence_id: candidate.evidence_id,
         objective_id: candidate.objective_id, run_id: candidate.run_id,
@@ -117,7 +114,7 @@ export class CompletionEvidenceAttestor {
         source: candidate.source,
         authority_fingerprint_sha256: verifier.authority_fingerprint_sha256,
       });
-      const event = await this.#journal.commitAuthoritativeEvidenceEvent(this.#authority, {
+      const event = await this.#journal.commitAuthoritativeEvidenceEvent(this.#verifier, {
         event_id: eventId,
         aggregate_id: candidate.objective_id,
         causation_id: resolved.call_id,

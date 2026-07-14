@@ -23,24 +23,41 @@ function ids() {
   return (kind: keyof typeof counters) => `${kind}-${++counters[kind]}`;
 }
 
-async function setup(requirements: CompletionRequirementV1[] = [verificationRequirement()]) {
+interface SetupOptions {
+  readonly mode?: 'reply' | 'task';
+  readonly delivery_binding_ref?: string;
+  readonly resolved_kind?: 'verification_receipt' | 'delivery_receipt' | 'task_terminal';
+  readonly resolved_delivery_binding_ref?: string;
+}
+
+async function setup(
+  requirements: CompletionRequirementV1[] = [verificationRequirement()],
+  options: SetupOptions = {},
+) {
   const created = ids();
+  const resolvedKind = options.resolved_kind ?? 'verification_receipt';
+  const attestedState = resolvedKind === 'delivery_receipt'
+    ? { kind: 'delivered' as const, state: 'sent', delivery_binding_ref: options.resolved_delivery_binding_ref ?? options.delivery_binding_ref ?? 'missing-binding' }
+    : resolvedKind === 'task_terminal'
+      ? { kind: 'task_terminal' as const, state: 'done' }
+      : { kind: 'verified' as const, state: 'confirmed', verdict: 'passed' as const };
   const observation = createObservationAppendAuthority({ managed_declarations: { 'verifier.inspect': DECLARATION } });
   const kernel = createKernelExecutionAuthority({ authority_id: 'kernel', authority_version: 1, semantics_sha256: '1'.repeat(64) });
   const evidence = createEvidenceAttestationAuthority({
     authority_id: 'evidence', authority_version: 1, semantics_sha256: '2'.repeat(64), accepted_history: [],
     verifiers: {
       verification: {
-        completion_kinds: ['verification_receipt'], progress_kinds: [],
+        completion_kinds: [resolvedKind], progress_kinds: [],
         resolver_id: 'verification-resolver', resolver_version: 1,
         resolver_semantics_sha256: '3'.repeat(64),
         resolve_source: ({ provenance }) => ({
           version: 1, resolver_id: 'verification-resolver', resolver_version: 1,
           resolver_semantics_sha256: '3'.repeat(64), ...provenance,
           objective_id: 'objective-1', run_id: 'run-1', call_id: 'call-1',
-          kind: 'verification_receipt', subject: SUBJECT, source_revision: 3,
-          attested_state: { kind: 'verified', state: 'confirmed', verdict: 'passed' },
-          delivery_binding_ref: null, fingerprint_sha256: '4'.repeat(64),
+          kind: resolvedKind, subject: SUBJECT, source_revision: 3,
+          attested_state: attestedState,
+          delivery_binding_ref: options.resolved_delivery_binding_ref ?? options.delivery_binding_ref ?? null,
+          fingerprint_sha256: '4'.repeat(64),
           proof_key: 'underlying-proof-1', progress_semantics: null,
         }),
       },
@@ -52,13 +69,18 @@ async function setup(requirements: CompletionRequirementV1[] = [verificationRequ
   });
   const admission: ObjectiveAdmissionV1 = {
     version: 1, delivery_dedupe_key: 'delivery-1', canonical_subject: SUBJECT, source_revision: 3,
-    completion_contract: { version: 1, mode: 'task', requirements },
+    completion_contract: {
+      version: 1, mode: options.mode ?? 'task', requirements,
+      ...(options.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: options.delivery_binding_ref }),
+    },
+    ...(options.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: options.delivery_binding_ref }),
   };
   await journal.admit(admission);
   const run: RunRecord = {
     run_id: 'run-1', objective_id: 'objective-1', trigger_id: 'trigger-1', state: 'running',
     authorization_epoch: 0, turn_count: 0, command_count: 0,
     started_at: '2026-07-14T00:00:00.000Z', deadline_at: '2026-07-15T00:00:00.000Z', recovery_cursor: 0,
+    ...(options.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: options.delivery_binding_ref }),
   };
   await journal.appendEvent({
     format_version: EXECUTION_FORMAT_VERSION, journal_id: 'journal-1', seq: 2,
@@ -103,6 +125,72 @@ async function clearBlockers(context: Awaited<ReturnType<typeof setup>>, eventId
 }
 
 describe('durable CompletionGate correction', () => {
+  it('rejects an empty completion contract', async () => {
+    const context = await setup([]);
+    await clearBlockers(context);
+    expect(new CompletionGate(context.journal).evaluate('objective-1')).toMatchObject({
+      satisfied: false, missing_requirement_ids: [], blocked_by: ['empty_contract'],
+    });
+  });
+
+  it('requires a delivery receipt in reply mode', async () => {
+    const context = await setup([verificationRequirement()], { mode: 'reply' });
+    await attest(context);
+    await clearBlockers(context);
+    expect(new CompletionGate(context.journal).evaluate('objective-1')).toMatchObject({
+      satisfied: false, blocked_by: ['required_delivery_receipt_missing'],
+    });
+  });
+
+  it.each([
+    ['pending_ids', 'pending'],
+    ['uncertain_ids', 'uncertain'],
+    ['approval_required_ids', 'approval_required'],
+  ] as const)('blocks completion for authoritative %s', async (field, blockedBy) => {
+    const context = await setup();
+    await attest(context);
+    await context.journal.projectCompletionBlockers(context.blocker, {
+      event_id: `blockers-${field}`, objective_id: 'objective-1',
+      pending_ids: field === 'pending_ids' ? ['pending-1'] : [],
+      uncertain_ids: field === 'uncertain_ids' ? ['uncertain-1'] : [],
+      approval_required_ids: field === 'approval_required_ids' ? ['approval-1'] : [],
+    });
+    expect(new CompletionGate(context.journal).evaluate('objective-1').blocked_by).toEqual([blockedBy]);
+  });
+
+  it('fails closed for delivery evidence before wrong binding can be accepted', async () => {
+    const delivery: CompletionRequirementV1 = {
+      requirement_id: 'delivery', kind: 'delivery_receipt', subject: SUBJECT,
+      minimum_source_revision: 3, trusted_issuers: ['verification'], expected_state: 'sent',
+    };
+    const context = await setup([delivery], {
+      mode: 'reply', delivery_binding_ref: 'binding-live',
+      resolved_kind: 'delivery_receipt', resolved_delivery_binding_ref: 'binding-wrong',
+    });
+    await expect(attest(context, 'delivery', 'delivery-evidence'))
+      .rejects.toThrow('durable delivery.receipt_committed');
+  });
+
+  it('invalidates an older decision cursor and contract fingerprint after new admission', async () => {
+    const context = await setup();
+    await attest(context);
+    await clearBlockers(context);
+    const before = new CompletionGate(context.journal).evaluate('objective-1');
+    await context.journal.admit({
+      version: 1, delivery_dedupe_key: 'delivery-2', canonical_subject: SUBJECT, source_revision: 4,
+      completion_contract: { version: 1, mode: 'task', requirements: [verificationRequirement('verification-2')] },
+    });
+    const after = new CompletionGate(context.journal).evaluate('objective-1');
+    expect(after.evaluated_journal_seq).toBeGreaterThan(before.evaluated_journal_seq);
+    expect(after.evaluated_journal_hash).not.toBe(before.evaluated_journal_hash);
+    expect(after.contract_fingerprint_sha256).not.toBe(before.contract_fingerprint_sha256);
+    expect(after).toMatchObject({
+      satisfied: false,
+      missing_requirement_ids: ['verification-2'],
+      blocked_by: ['blocker_authority_unavailable'],
+    });
+  });
+
   it('binds a real Journal and reads only current committed evidence/blockers', async () => {
     const context = await setup();
     await attest(context);

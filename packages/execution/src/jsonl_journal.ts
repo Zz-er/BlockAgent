@@ -30,13 +30,16 @@ import {
 } from './observation_authority.js';
 import {
   createEvidenceAttestationAuthority,
+  evidenceVerifierMatchesAuthority,
   type EvidenceAttestationAuthority,
+  type EvidenceVerifierHandle,
 } from './evidence_authority.js';
 import {
   createKernelExecutionAuthority,
-  kernelHandleAuthority,
+  kernelHandleMatchesAuthority,
   type KernelBlockerProjectionHandle,
   type KernelExecutionAuthority,
+  type KernelProgressFinalizerHandle,
   type KernelTurnFinishHandle,
 } from './kernel_authority.js';
 import type {
@@ -338,49 +341,22 @@ export class JsonlExecutionJournal {
     ));
   }
 
-  append_evidence_authoritative(
-    authority: EvidenceAttestationAuthority,
-    event: UnhashedExecutionEventEnvelopeV1,
-  ): Promise<ExecutionEventEnvelopeV1> {
-    let eventSnapshot: UnhashedExecutionEventEnvelopeV1;
-    try {
-      this.assertAuthoritative();
-      if (authority !== this.#evidenceAuthority) {
-        throw new Error('invalid evidence attestation capability');
-      }
-      eventSnapshot = immutableClone(event);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-    return this.enqueue(() => this.#journal.appendAuthoritativeEvidenceEvent(
-      this.#evidenceAuthority,
-      eventSnapshot,
-    ));
-  }
-
-  appendAuthoritativeEvidenceEvent(
-    authority: EvidenceAttestationAuthority,
-    event: UnhashedExecutionEventEnvelopeV1,
-  ): Promise<ExecutionEventEnvelopeV1> {
-    return this.append_evidence_authoritative(authority, event);
-  }
-
   commitAuthoritativeEvidenceEvent(
-    authority: EvidenceAttestationAuthority,
+    verifier: EvidenceVerifierHandle,
     draft: AuthoritativeEvidenceEventDraftV1,
   ): Promise<ExecutionEventEnvelopeV1> {
     let snapshot: AuthoritativeEvidenceEventDraftV1;
     try {
       this.assertAuthoritative();
-      if (authority !== this.#evidenceAuthority) {
-        throw new Error('invalid evidence attestation capability');
+      if (!evidenceVerifierMatchesAuthority(verifier, this.#evidenceAuthority)) {
+        throw new Error('verifier handle does not belong to this Journal evidence authority');
       }
       snapshot = immutableClone(draft);
     } catch (error) {
       return Promise.reject(error);
     }
     return this.enqueue(() => this.#journal.commitAuthoritativeEvidenceEvent(
-      this.#evidenceAuthority,
+      verifier,
       snapshot,
     ));
   }
@@ -392,13 +368,29 @@ export class JsonlExecutionJournal {
     let snapshot: typeof input;
     try {
       this.assertAuthoritative();
-      if (kernelHandleAuthority(handle, 'turn') !== this.#kernelAuthority) {
+      if (!kernelHandleMatchesAuthority(handle, this.#kernelAuthority, 'turn')) {
         throw new Error('turn handle does not belong to this Journal Kernel authority');
       }
       assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn finish input');
       snapshot = immutableClone(input);
     } catch (error) { return Promise.reject(error); }
     return this.enqueue(() => this.#journal.commitTurnFinished(handle, snapshot));
+  }
+
+  commitTurnProgressFinished(
+    handle: KernelProgressFinalizerHandle,
+    input: Parameters<ExecutionJournal['commitTurnProgressFinished']>[1],
+  ): Promise<ExecutionEventEnvelopeV1> {
+    let snapshot: typeof input;
+    try {
+      this.assertAuthoritative();
+      if (!kernelHandleMatchesAuthority(handle, this.#kernelAuthority, 'progress')) {
+        throw new Error('progress finalizer handle does not belong to this Journal Kernel authority');
+      }
+      assertExactDataObject(input, ['event_id', 'objective_id', 'run_id', 'turn_id'], 'turn progress input');
+      snapshot = immutableClone(input);
+    } catch (error) { return Promise.reject(error); }
+    return this.enqueue(() => this.#journal.commitTurnProgressFinished(handle, snapshot));
   }
 
   projectCompletionBlockers(
@@ -408,7 +400,7 @@ export class JsonlExecutionJournal {
     let snapshot: typeof input;
     try {
       this.assertAuthoritative();
-      if (kernelHandleAuthority(handle, 'blocker') !== this.#kernelAuthority) {
+      if (!kernelHandleMatchesAuthority(handle, this.#kernelAuthority, 'blocker')) {
         throw new Error('blocker handle does not belong to this Journal Kernel authority');
       }
       assertExactDataObject(input, [

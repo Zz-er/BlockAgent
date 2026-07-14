@@ -7,6 +7,7 @@ import {
   createEvidenceAttestationAuthority,
   issueEvidenceVerifierHandle,
 } from '../src/evidence_authority.js';
+import * as evidenceApi from '../src/evidence_authority.js';
 import {
   EXECUTION_FORMAT_VERSION,
   progressEvidenceNoveltyKey,
@@ -16,8 +17,11 @@ import {
 import {
   createKernelExecutionAuthority,
   issueKernelBlockerProjectionHandle,
+  issueKernelProgressFinalizerHandle,
   issueKernelTurnFinishHandle,
+  kernelHandleScope,
 } from '../src/kernel_authority.js';
+import * as kernelApi from '../src/kernel_authority.js';
 import { JsonlExecutionJournal, createNodeJournalIo } from '../src/jsonl_journal.js';
 
 const SHA = 'a'.repeat(64);
@@ -42,13 +46,24 @@ function root() {
 }
 
 describe('Task 7 authority corrections', () => {
+  it('does not expose scoped-handle helpers that return root authorities', () => {
+    expect(evidenceApi).not.toHaveProperty('evidenceVerifierHandleSnapshot');
+    expect(kernelApi).not.toHaveProperty('kernelHandleAuthority');
+  });
+
   it('issues distinct scoped Kernel handles and rejects a forged Kernel root', () => {
     const kernel = createKernelExecutionAuthority({
       authority_id: 'kernel', authority_version: 1, semantics_sha256: 'e'.repeat(64),
     });
     const turn = issueKernelTurnFinishHandle(kernel);
     const blockers = issueKernelBlockerProjectionHandle(kernel);
+    const progress = issueKernelProgressFinalizerHandle(kernel);
     expect(turn).not.toBe(blockers);
+    expect(new Set([
+      kernelHandleScope(turn, 'turn').authority_fingerprint_sha256,
+      kernelHandleScope(blockers, 'blocker').authority_fingerprint_sha256,
+      kernelHandleScope(progress, 'progress').authority_fingerprint_sha256,
+    ]).size).toBe(3);
     expect(() => issueKernelTurnFinishHandle({} as never)).toThrow('Kernel authority');
     expect(() => JSON.stringify(turn)).toThrow();
   });
