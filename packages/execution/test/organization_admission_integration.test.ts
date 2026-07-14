@@ -113,7 +113,7 @@ describe('Organization Node execution integration', () => {
     await active.journal.close(); service.close();
   });
 
-  test('turns a higher-revision Organization cancellation into a terminal control for the active canonical Objective', async () => {
+  test('drives a higher-revision Organization cancellation through durable Kernel control for the active canonical Objective', async () => {
     const path = await root();
     const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-cancel-control' }) });
     const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
@@ -122,14 +122,65 @@ describe('Organization Node execution integration', () => {
     await crashed.journal.close();
     const active = await runtime(path, client);
     const objective = Object.values(active.journal.state.objectives)[0]!;
-    await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(active.journal, {
+    const cancellation = await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(active.journal, {
       source: 'scheduled_scan', delivery_dedupe_key: 'cancel-active-objective', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
     });
     expect(Object.keys(active.journal.state.objectives)).toHaveLength(1);
     expect(active.journal.state.objectives[objective.objective_id]!.completion.requirements[0]!.expected_state).toBe('complete');
-    await expect(active.kernel.complete_if_satisfied(objective.active_run_id!)).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    await expect(active.kernel.execute_admission(cancellation.admission_id, active.port)).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    const control = Object.values(active.journal.state.kernel_controls_by_request_id).find((item) => item.action === 'cancel')!;
+    expect(control).toMatchObject({
+      action: 'cancel', run_id: objective.active_run_id, authorization_epoch: 1,
+    });
+    expect(active.journal.events.filter((event) => event.seq > control.journal_seq && event.payload.type.startsWith('command.'))).toHaveLength(0);
     expect(active.journal.state.objectives[objective.objective_id]!.state).toBe('cancelled');
     await active.journal.close(); service.close();
+  });
+
+  test('reconciles an unresolved Organization external mutation before cancellation terminalization', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-unresolved-cancel' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const initial = await runtime(path, client, async (point) => { if (point === 'after_command_send') throw new Error('crash after external send'); });
+    await expect(initial.kernel.execute_admission(initial.admitted.admission_id, initial.port)).rejects.toThrow('crash after external send');
+    await initial.journal.close();
+    const recovered = await runtime(path, client);
+    const objective = Object.values(recovered.journal.state.objectives)[0]!;
+    const cancellation = await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(recovered.journal, {
+      source: 'task_event', delivery_dedupe_key: 'cancel-unresolved', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
+    });
+    const runId = objective.active_run_id!;
+    await expect(recovered.kernel.execute_admission(cancellation.admission_id, recovered.port)).resolves.toMatchObject({ stop_reason: 'command_uncertain' });
+    expect(recovered.journal.state.runs[runId]!.termination_intent).toMatchObject({ action: 'cancel' });
+    await recovered.kernel.reconcile({ version: 1, run_id: runId, request_id: 'reconcile-organization-cancel' }, recovered.port);
+    expect(recovered.journal.state.runs[runId]!.state).toBe('cancelled');
+    const control = Object.values(recovered.journal.state.kernel_controls_by_request_id).find((item) => item.action === 'cancel');
+    const reconcile = recovered.journal.state.kernel_controls_by_request_id['reconcile-organization-cancel']!;
+    expect(control!.journal_seq).toBeLessThan(reconcile.journal_seq);
+    await recovered.journal.close(); service.close();
+  });
+
+  test('reopens after durable Organization cancellation control before terminal publication without reordering it', async () => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-control-reopen' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const initial = await runtime(path, client, async (point) => { if (point === 'after_receipt_sync') throw new Error('crash after receipt'); });
+    await expect(initial.kernel.execute_admission(initial.admitted.admission_id, initial.port)).rejects.toThrow('crash after receipt');
+    await initial.journal.close();
+    const interrupted = await runtime(path, client, async (point) => { if (point === 'after_journal_sync:kernel.control_committed') throw new Error('crash after cancellation control'); });
+    const cancellation = await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(interrupted.journal, {
+      source: 'scheduled_scan', delivery_dedupe_key: 'cancel-reopen-order', object_ref: 'opaque-task-a', source_revision: 8, terminal_operation: 'cancel',
+    });
+    await expect(interrupted.kernel.execute_admission(cancellation.admission_id, interrupted.port)).rejects.toThrow('crash after cancellation control');
+    const control = Object.values(interrupted.journal.state.kernel_controls_by_request_id).find((item) => item.action === 'cancel')!;
+    await interrupted.journal.close();
+    const recovered = await runtime(path, client);
+    await expect(recovered.kernel.execute_admission(cancellation.admission_id, recovered.port)).resolves.toMatchObject({ stop_reason: 'cancelled' });
+    const controls = Object.values(recovered.journal.state.kernel_controls_by_request_id).filter((item) => item.action === 'cancel');
+    expect(controls).toHaveLength(1);
+    const terminal = recovered.journal.events.find((event) => event.payload.type === 'run.terminal')!;
+    expect(control.journal_seq).toBeLessThan(terminal.seq);
+    await recovered.journal.close(); service.close();
   });
 
   test('reopens Kernel after remote commit before local receipt and reconciles without redispatch', async () => {

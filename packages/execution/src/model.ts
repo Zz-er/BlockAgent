@@ -59,8 +59,6 @@ export interface ObjectiveRecord {
   state: ObjectiveState;
   active_run_id?: string;
   terminal_run_id?: string;
-  /** A higher-revision source control that must prevent a later completion. */
-  termination_intent?: { readonly action: 'cancel'; readonly trigger_id: string; readonly source_revision: number };
 }
 
 export interface TriggerRecord {
@@ -70,6 +68,7 @@ export interface TriggerRecord {
   source_revision: number;
   status: 'accepted' | 'stale';
   delivery_binding_ref?: string;
+  termination_intent?: 'cancel';
 }
 
 export interface RunRecord {
@@ -1053,7 +1052,6 @@ function reduceObjectiveAdmitted(
       'state',
       'active_run_id',
       'terminal_run_id',
-      'termination_intent',
     ],
     'Objective record',
   );
@@ -1066,6 +1064,7 @@ function reduceObjectiveAdmitted(
       'source_revision',
       'status',
       'delivery_binding_ref',
+      'termination_intent',
     ],
     'Trigger record',
   );
@@ -1099,7 +1098,8 @@ function reduceObjectiveAdmitted(
       || trigger.delivery_dedupe_key !== admission.delivery_dedupe_key
       || trigger.source_revision !== admission.source_revision
       || trigger.status !== 'accepted'
-      || trigger.delivery_binding_ref !== admission.delivery_binding_ref) {
+      || trigger.delivery_binding_ref !== admission.delivery_binding_ref
+      || trigger.termination_intent !== admission.termination_intent) {
     throw new Error('objective.admitted Trigger does not match its admission');
   }
   if (event.aggregate_id !== objective.objective_id || event.causation_id !== trigger.trigger_id) {
@@ -1145,6 +1145,7 @@ function reduceTriggerAccepted(
       'source_revision',
       'status',
       'delivery_binding_ref',
+      'termination_intent',
     ],
     'Trigger record',
   );
@@ -1183,6 +1184,7 @@ function reduceTriggerAccepted(
       || trigger.source_revision !== admission.source_revision
       || trigger.status !== expectedStatus
       || trigger.delivery_binding_ref !== admission.delivery_binding_ref
+      || trigger.termination_intent !== admission.termination_intent
       || !sameValue(payload.completion, completion)) {
     throw new Error('trigger.accepted payload does not match its admission');
   }
@@ -1196,11 +1198,6 @@ function reduceTriggerAccepted(
       trigger.source_revision,
     ),
     completion,
-    ...(expectedStatus === 'accepted' && admission.termination_intent === 'cancel'
-      ? objective.active_run_id === undefined
-        ? { state: 'cancelled' as const }
-        : { termination_intent: { action: 'cancel' as const, trigger_id: trigger.trigger_id, source_revision: trigger.source_revision } }
-      : {}),
   };
   return {
     ...state,

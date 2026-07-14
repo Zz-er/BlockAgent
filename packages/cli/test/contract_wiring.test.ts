@@ -165,9 +165,10 @@ describe('contract-model launch wiring', () => {
       expect(Object.keys(journal.state.objectives)).toHaveLength(1);
       expect(Object.keys(journal.state.triggers)).toHaveLength(3);
       expect(journal.state.objectives[Object.keys(journal.state.objectives)[0]!]!).toMatchObject({
-        state: 'cancelled', admitted_source_revision: 3,
+        state: 'accepted', admitted_source_revision: 3,
         completion: { requirements: [expect.objectContaining({ expected_state: 'complete', minimum_source_revision: 2 })] },
       });
+      expect(journal.state.triggers[Object.keys(journal.state.triggers).find((id) => journal.state.triggers[id]!.source_revision === 3)!]!.termination_intent).toBe('cancel');
       await journal.close();
     } finally {
       if (previousOrganization === undefined) delete process.env['ORGANIZATION_NODE_ORGANIZATION_ID']; else process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = previousOrganization;

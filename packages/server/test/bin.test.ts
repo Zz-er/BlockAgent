@@ -8,11 +8,16 @@
  * Pure: no socket bind here (the live serve()+/health path is covered by health.test.ts).
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { resolveServeConfig } from '@block-agent/server/bin.js';
+import { launchServeInstance, resolveServeConfig } from '@block-agent/server/bin.js';
+
+const roots: string[] = [];
+afterEach(async () => Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true }))));
 
 describe('resolveServeConfig — headless serve instance keying', () => {
   it('requires --name (it keys the data dir + endpoint)', () => {
@@ -52,5 +57,28 @@ describe('resolveServeConfig — headless serve instance keying', () => {
     const serialized = JSON.stringify(config);
     expect(serialized).not.toContain('sk-should-not-leak');
     expect(serialized).not.toContain('sk-also-not');
+  });
+
+  it.each([
+    ['missing authority credential', {}],
+    ['invalid domain mutator URL', {
+      ORGANIZATION_NODE_EVIDENCE_KEY: Buffer.alloc(32, 1).toString('base64'), ORGANIZATION_NODE_TASK_AUTH_TOKEN: 'route-token', ORGANIZATION_NODE_TASK_MUTATOR_TOKEN: 'mutator-token',
+      ORGANIZATION_NODE_TASK_ORGANIZATION_ID: 'org-a', ORGANIZATION_NODE_TASK_SCOPE: 'kernel', ORGANIZATION_NODE_TASK_MUTATOR_URL: 'not-a-url', ORGANIZATION_NODE_TASK_RECONCILER_URL: 'http://127.0.0.1/reconcile',
+    }],
+  ])('fails closed when enabled Organization authority has %s', async (_name, values) => {
+    const dir = await mkdtemp(join(tmpdir(), 'blockagent-bin-authority-')); roots.push(dir);
+    await expect(launchServeInstance(['--name', 'authority', '--provider', 'mock', '--storage-dir', dir, '--port', '0'], {
+      ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED: '1', ...values,
+    })).rejects.toThrow(/Organization Node/);
+  });
+
+  it('fails closed when enabled Organization authority storage is not writable as a directory', async () => {
+    const file = join(await mkdtemp(join(tmpdir(), 'blockagent-bin-authority-file-')), 'not-a-directory'); roots.push(join(file, '..'));
+    await writeFile(file, 'not a storage directory');
+    await expect(launchServeInstance(['--name', 'authority', '--provider', 'mock', '--storage-dir', file, '--port', '0'], {
+      ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED: '1', ORGANIZATION_NODE_EVIDENCE_KEY: Buffer.alloc(32, 1).toString('base64'),
+      ORGANIZATION_NODE_TASK_AUTH_TOKEN: 'route-token', ORGANIZATION_NODE_TASK_MUTATOR_TOKEN: 'mutator-token', ORGANIZATION_NODE_TASK_ORGANIZATION_ID: 'org-a', ORGANIZATION_NODE_TASK_SCOPE: 'kernel',
+      ORGANIZATION_NODE_TASK_MUTATOR_URL: 'http://127.0.0.1/mutate', ORGANIZATION_NODE_TASK_RECONCILER_URL: 'http://127.0.0.1/reconcile',
+    })).rejects.toThrow();
   });
 });

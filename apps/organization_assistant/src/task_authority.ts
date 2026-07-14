@@ -356,6 +356,7 @@ export class OrganizationTaskNodeComposition {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     await this.#inFlight;
   }
+  get authority(): DurableOrganizationTaskAuthority { return this.#authority; }
   #schedule(): void {
     if (this.#closed || this.#inFlight !== undefined) return;
     this.#inFlight = this.#authority.drain_once().catch(() => undefined).then(() => undefined).finally(() => { this.#inFlight = undefined; });
@@ -364,6 +365,55 @@ export class OrganizationTaskNodeComposition {
 
 export function createOrganizationTaskNodeComposition(options: ConstructorParameters<typeof OrganizationTaskNodeComposition>[0]): OrganizationTaskNodeComposition {
   return new OrganizationTaskNodeComposition(options);
+}
+
+/** Build the shipped Organization Node authority only from an explicit enabled configuration. */
+export function createOrganizationTaskNodeCompositionFromEnv(options: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly dir: string;
+  readonly fetch?: typeof fetch;
+}): OrganizationTaskNodeComposition | undefined {
+  const enabled = options.env['ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED'];
+  if (enabled === undefined || enabled === '0') return undefined;
+  if (enabled !== '1') throw new Error('Organization Node task authority enabled flag is invalid');
+  required(options.dir, 'Organization Node task authority storage');
+  const evidence = decodeEvidenceKey(options.env['ORGANIZATION_NODE_EVIDENCE_KEY']);
+  const requestToken = requiredEnv(options.env, 'ORGANIZATION_NODE_TASK_AUTH_TOKEN');
+  const mutatorToken = requiredEnv(options.env, 'ORGANIZATION_NODE_TASK_MUTATOR_TOKEN');
+  const organizationId = requiredEnv(options.env, 'ORGANIZATION_NODE_TASK_ORGANIZATION_ID');
+  const scope = requiredEnv(options.env, 'ORGANIZATION_NODE_TASK_SCOPE');
+  opaque(organizationId, 'Organization Node task organization_id'); opaque(scope, 'Organization Node task scope');
+  const mutateUrl = configuredHttpUrl(options.env, 'ORGANIZATION_NODE_TASK_MUTATOR_URL');
+  const reconcileUrl = configuredHttpUrl(options.env, 'ORGANIZATION_NODE_TASK_RECONCILER_URL');
+  const request = options.fetch ?? fetch;
+  const invoke = async (
+    url: string,
+    input: Readonly<{ authentication: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>; request: ManagedExternalDispatch; signal: AbortSignal }>,
+  ): Promise<OrganizationTaskMutationResult> => {
+    const response = await request(url, {
+      method: 'POST', signal: input.signal,
+      headers: { authorization: `Bearer ${mutatorToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ organization_id: input.authentication.organization_id, scope: input.authentication.scope, request: input.request }),
+    });
+    if (!response.ok) throw new Error('Organization Node task domain mutator rejected request');
+    const result = await response.json() as OrganizationTaskMutationResult;
+    validateMutationResult(result);
+    return freeze({ receipt_id: result.receipt_id, source_revision: result.source_revision });
+  };
+  const authority = new DurableOrganizationTaskAuthority({
+    dir: options.dir, evidence_key: evidence,
+    remote_timeout_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_REMOTE_TIMEOUT_MS', 10_000),
+    recovery_timeout_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_TIMEOUT_MS', 60_000),
+    mutate: (input) => invoke(mutateUrl, input),
+    reconcile: async (input) => invoke(reconcileUrl, input),
+  });
+  return new OrganizationTaskNodeComposition({
+    authority,
+    recovery_poll_ms: configuredPositiveInteger(options.env, 'ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS', 1_000),
+    authenticate: async (request) => safeEqualText(request.headers.authorization, `Bearer ${requestToken}`)
+      ? { organization_id: organizationId, scope, session_id: 'organization-node-http' }
+      : undefined,
+  });
 }
 
 interface StoredRow {
@@ -452,7 +502,7 @@ export class HttpOrganizationTaskTransport implements OrganizationTaskTransport 
 export function organizationTaskAuthorityFromEnv(): OrganizationTaskAuthority | null {
   const base_url = process.env['ORGANIZATION_NODE_URL']; const session = process.env['ORGANIZATION_NODE_SESSION']; const encoded = process.env['ORGANIZATION_NODE_EVIDENCE_KEY'];
   if (base_url === undefined || session === undefined || encoded === undefined) return null;
-  const evidence_key = Buffer.from(encoded, 'base64'); if (evidence_key.byteLength !== 32) throw new Error('ORGANIZATION_NODE_EVIDENCE_KEY must decode to 32 bytes');
+  const evidence_key = decodeEvidenceKey(encoded);
   return new OrganizationTaskAuthority({ transport: new HttpOrganizationTaskTransport({ base_url, session }), evidence_key });
 }
 
@@ -502,6 +552,11 @@ function opaqueValue(value: unknown): value is string { return typeof value === 
 function sha(value: unknown): value is string { return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value); }
 function freeze<T>(value: T): T { return Object.freeze(value); }
 function safeEqual(left: string, right: string): boolean { const a = Buffer.from(left, 'hex'); const b = Buffer.from(right, 'hex'); return a.byteLength === b.byteLength && timingSafeEqual(a, b); }
+function safeEqualText(left: string | string[] | undefined, right: string): boolean { if (typeof left !== 'string') return false; const a = Buffer.from(left); const b = Buffer.from(right); return a.byteLength === b.byteLength && timingSafeEqual(a, b); }
+function decodeEvidenceKey(encoded: string | undefined): Buffer { if (encoded === undefined) throw new Error('Organization Node evidence key is required'); const key = Buffer.from(encoded, 'base64'); if (key.byteLength !== 32) throw new Error('Organization Node evidence key is invalid'); return key; }
+function requiredEnv(env: NodeJS.ProcessEnv, name: string): string { const value = env[name]; if (value === undefined || value.trim() === '') throw new Error(`Organization Node ${name} is required`); return value; }
+function configuredHttpUrl(env: NodeJS.ProcessEnv, name: string): string { const value = requiredEnv(env, name); try { const url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || url.username !== '' || url.password !== '') throw new Error('invalid'); return url.toString(); } catch { throw new Error(`Organization Node ${name} is invalid`); } }
+function configuredPositiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: number): number { const value = env[name]; if (value === undefined) return fallback; const parsed = Number(value); if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Organization Node ${name} is invalid`); return parsed; }
 function rollback(db: DatabaseSyncType): void { try { db.exec('ROLLBACK'); } catch { /* no transaction */ } }
 class TimeoutError extends Error {}
 class BodyTooLargeError extends Error {}

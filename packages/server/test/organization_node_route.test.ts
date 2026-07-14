@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +10,7 @@ import {
   createOrganizationTaskNodeComposition,
   DurableOrganizationTaskAuthority,
 } from '@block-agent/app-organization_assistant/task_authority.js';
+import { launchServeInstance } from '@block-agent/server/bin.js';
 import { serve } from '@block-agent/server/serve.js';
 import { mockConfig } from './_support.js';
 
@@ -56,5 +58,47 @@ test('mounts the authenticated Organization Node route and recovers a persisted 
     await running.close();
     await composition.close();
     authority.close();
+  }
+});
+
+test('entrypoint configuration owns the Organization authority route and restart recovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'blockagent-server-entry-org-node-')); roots.push(dir);
+  const key = Buffer.alloc(32, 5).toString('base64');
+  let phase: 'timeout' | 'reconcile' = 'timeout';
+  let domainRequests = 0;
+  const domain = await new Promise<Server>((resolve) => {
+    const server = createServer((request, response) => {
+      domainRequests += 1;
+      if (phase === 'timeout') return;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ receipt_id: phase === 'reconcile' ? 'opaque-entry-recovered' : 'opaque-entry', source_revision: 7 }));
+    });
+    server.listen(0, '127.0.0.1', () => resolve(server));
+  });
+  const domainPort = (domain.address() as import('node:net').AddressInfo).port;
+  const env = {
+    ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED: '1', ORGANIZATION_NODE_EVIDENCE_KEY: key,
+    ORGANIZATION_NODE_TASK_AUTH_TOKEN: 'entry-token', ORGANIZATION_NODE_TASK_MUTATOR_TOKEN: 'domain-token', ORGANIZATION_NODE_TASK_ORGANIZATION_ID: 'org-a', ORGANIZATION_NODE_TASK_SCOPE: 'kernel',
+    ORGANIZATION_NODE_TASK_MUTATOR_URL: `http://127.0.0.1:${domainPort}/mutate`, ORGANIZATION_NODE_TASK_RECONCILER_URL: `http://127.0.0.1:${domainPort}/reconcile`,
+    ORGANIZATION_NODE_TASK_REMOTE_TIMEOUT_MS: '10', ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS: '5',
+  };
+  const argv = ['--name', 'entry-org', '--provider', 'mock', '--storage-dir', dir, '--port', '0'];
+  const first = await launchServeInstance(argv, env);
+  try {
+    const reserve = `http://127.0.0.1:${first.port}/api/org/v1/agent-svc/tasks/keyed-mutations/reserve`;
+    await expect(fetch(reserve, { method: 'POST', headers: { authorization: 'Bearer entry-token', 'content-type': 'application/json' }, body: JSON.stringify(mutation) }).then((response) => response.status)).resolves.toBe(400);
+    await expect(fetch(reserve, { method: 'POST', headers: { authorization: 'Bearer wrong', 'content-type': 'application/json' }, body: JSON.stringify(mutation) }).then((response) => response.status)).resolves.toBe(401);
+  } finally { await first.close(); }
+  const requestsAfterShutdown = domainRequests;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  expect(domainRequests).toBe(requestsAfterShutdown);
+  phase = 'reconcile';
+  const second = await launchServeInstance(argv, env);
+  try {
+    const status = `http://127.0.0.1:${second.port}/api/org/v1/agent-svc/tasks/keyed-mutations/status?call_id=call-1&idempotency_key=key-1&request_sha256=${mutation.request_sha256}`;
+    await expect.poll(async () => (await fetch(status, { headers: { authorization: 'Bearer entry-token' } })).json(), { timeout: 2_000 }).toMatchObject({ kind: 'receipt', receipt: { kind: 'succeeded', call_id: 'call-1' } });
+  } finally {
+    await second.close();
+    await new Promise<void>((resolve, reject) => domain.close((error) => error === undefined ? resolve() : reject(error)));
   }
 });

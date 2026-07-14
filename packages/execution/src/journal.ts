@@ -569,6 +569,7 @@ export class ExecutionJournal {
       ...(admission.delivery_binding_ref === undefined
         ? {}
         : { delivery_binding_ref: admission.delivery_binding_ref }),
+      ...(admission.termination_intent === undefined ? {} : { termination_intent: admission.termination_intent }),
     };
     const unhashed: UnhashedExecutionEventEnvelopeV1 = {
       format_version: EXECUTION_FORMAT_VERSION,
@@ -617,6 +618,7 @@ export class ExecutionJournal {
       ...(admission.delivery_binding_ref === undefined
         ? {}
         : { delivery_binding_ref: admission.delivery_binding_ref }),
+      ...(admission.termination_intent === undefined ? {} : { termination_intent: admission.termination_intent }),
     };
     const unhashed: UnhashedExecutionEventEnvelopeV1 = {
       format_version: EXECUTION_FORMAT_VERSION,

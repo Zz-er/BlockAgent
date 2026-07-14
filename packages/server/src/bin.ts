@@ -36,6 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig, parseFlags } from '@block-agent/cli/config.js';
 import { bootstrap, BootstrapError } from '@block-agent/cli/bootstrap.js';
 import type { LauncherConfig } from '@block-agent/cli/types.js';
+import { createOrganizationTaskNodeCompositionFromEnv } from '@block-agent/app-organization_assistant/task_authority.js';
 
 import { serve, type RunningServer } from './serve.js';
 
@@ -86,6 +87,41 @@ export function resolveServeConfig(
   return { config, name, port, host };
 }
 
+/** Construct the actual headless instance, including the optional Organization Node authority. */
+export async function launchServeInstance(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv,
+  opts?: { rootDir?: string; rootExplicit?: boolean },
+): Promise<RunningServer> {
+  const { config, port, host } = resolveServeConfig(argv, env, opts);
+  const composition = createOrganizationTaskNodeCompositionFromEnv({
+    env,
+    dir: join(config.storage_dir!, 'organization_task_authority'),
+  });
+  try {
+    const running = await serve(config, {
+      port, host,
+      ...(env['BLOCK_AGENT_CONTROL_TOKEN'] ? { controlToken: env['BLOCK_AGENT_CONTROL_TOKEN'] } : {}),
+      ...(composition === undefined ? {} : { http_handler: composition.http_handler }),
+    });
+    if (composition === undefined) return running;
+    return {
+      ...running,
+      close: async () => {
+        await running.close();
+        await composition.close();
+        composition.authority.close();
+      },
+    };
+  } catch (error) {
+    if (composition !== undefined) {
+      await composition.close();
+      composition.authority.close();
+    }
+    throw error;
+  }
+}
+
 /**
  * main — boot the instance and block until a termination signal, then shut down cleanly.
  * stdout/stderr are the only UI (no Ink). The §8 "干净的生命周期(drain/stop)": on SIGINT/SIGTERM
@@ -112,14 +148,14 @@ export async function main(
     return;
   }
 
-  const { config, name, port, host } = resolveServeConfig(argv, env, {
+  const { name, host } = resolveServeConfig(argv, env, {
     rootDir: boot.root,
     rootExplicit: boot.rootExplicit,
   });
 
   let server: RunningServer;
   try {
-    server = await serve(config, { port, host, ...(env['BLOCK_AGENT_CONTROL_TOKEN'] ? { controlToken: env['BLOCK_AGENT_CONTROL_TOKEN'] } : {}) });
+    server = await launchServeInstance(argv, env, { rootDir: boot.root, rootExplicit: boot.rootExplicit });
   } catch (err) {
     // A missing provider key (or a non-loopback bind without auth) surfaces here. Print
     // actionable guidance to stderr and exit non-zero — never a key value.

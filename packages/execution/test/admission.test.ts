@@ -201,7 +201,7 @@ describe('ExecutionJournal admission', () => {
     expect(journal.events).toHaveLength(1);
   });
 
-  it('accepts a higher-revision cancellation without mutating the canonical completion contract', async () => {
+  it('records a higher-revision cancellation control without mutating the canonical completion contract', async () => {
     const journal = deterministicJournal();
     const completion = [requirement('terminal', 'complete')];
     await journal.admit(admission({ requirements: completion, revision: 7 }));
@@ -214,11 +214,11 @@ describe('ExecutionJournal admission', () => {
 
     expect(Object.keys(journal.state.objectives)).toEqual(['objective-1']);
     expect(journal.state.objectives['objective-1']).toMatchObject({
-      state: 'cancelled',
+      state: 'accepted',
       admitted_source_revision: 8,
       completion: { requirements: completion },
     });
-    expect(journal.state.triggers['trigger-2']).toMatchObject({ objective_id: 'objective-1', status: 'accepted' });
+    expect(journal.state.triggers['trigger-2']).toMatchObject({ objective_id: 'objective-1', status: 'accepted', termination_intent: 'cancel' });
   });
 
   it('rejects a later trigger that changes the Objective delivery binding', async () => {
