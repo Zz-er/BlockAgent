@@ -137,11 +137,12 @@ describe('Organization Node admission and task authority', () => {
     const dir = await root();
     const service = new DurableOrganizationTaskAuthority({
       dir, evidence_key: evidenceKey, remote_timeout_ms: 5, now: () => '2026-07-14T00:00:00.000Z',
-      mutate: async () => await new Promise(() => undefined),
+      mutate: async ({ signal }) => await new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })),
     });
     await expect(service.reserve(auth, mutation)).rejects.toThrow('Organization Node task mutation timed out');
     await expect(service.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 }))
       .resolves.toMatchObject({ kind: 'pending' });
+    await service.abort_and_wait_for_quiescence();
     service.close();
 
     const authority = new OrganizationTaskAuthority({ transport: {
@@ -442,6 +443,71 @@ describe('Organization Node admission and task authority', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 5));
       expect(calls).toBe(1);
       authority.close();
+    }
+  });
+
+  test('fences a foreground claim during close and recovers its durable reservation after reopening', async () => {
+    const dir = await root();
+    let enterHook!: () => void; const enteredHook = new Promise<void>((resolve) => { enterHook = resolve; });
+    let releaseHook!: () => void; const heldHook = new Promise<void>((resolve) => { releaseHook = resolve; });
+    let mutations = 0;
+    const authority = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      fault_hook: async (point) => {
+        if (point === 'after_claim_before_invoke') {
+          enterHook();
+          await heldHook;
+        }
+      },
+      mutate: async () => {
+        mutations += 1;
+        return { source_revision: 7, receipt_id: 'opaque-foreground' };
+      },
+    });
+    const composition = createOrganizationTaskNodeComposition({ authority, recovery_poll_ms: 1_000, authenticate: async () => auth });
+    const foreground = authority.reserve(auth, mutation);
+    await enteredHook;
+
+    const closing = composition.close();
+    const concurrentEnvelope = { ...mutation.envelope, call_id: 'call-closing', idempotency_key: 'key-closing' };
+    const concurrent: ManagedExternalDispatch = {
+      ...mutation,
+      call_id: concurrentEnvelope.call_id,
+      idempotency_key: concurrentEnvelope.idempotency_key,
+      envelope: concurrentEnvelope,
+      request_sha256: managedRequestDigest('organization_assistant.task_mutate', mutation.args, concurrentEnvelope),
+    };
+    let closed = false;
+    void closing.then(() => { closed = true; });
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(closed).toBe(false);
+      await expect(authority.reserve(auth, concurrent)).rejects.toThrow('Organization Node task authority is closed');
+      releaseHook();
+      await expect(foreground).rejects.toThrow('Organization Node task authority is closed');
+      await closing;
+      expect(mutations).toBe(0);
+    } finally {
+      releaseHook();
+      await Promise.allSettled([foreground, closing]);
+      authority.close();
+    }
+
+    const reopened = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      mutate: async () => {
+        mutations += 1;
+        return { source_revision: 7, receipt_id: 'opaque-recovered-foreground' };
+      },
+    });
+    const recovery = createOrganizationTaskNodeComposition({ authority: reopened, recovery_poll_ms: 1_000, authenticate: async () => auth });
+    try {
+      await expect.poll(() => reopened.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 }), { timeout: 1_000 })
+        .toMatchObject({ kind: 'receipt', receipt: { kind: 'succeeded', call_id: mutation.call_id } });
+      expect(mutations).toBe(1);
+    } finally {
+      await recovery.close();
+      reopened.close();
     }
   });
 });

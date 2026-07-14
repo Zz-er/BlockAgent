@@ -106,6 +106,9 @@ export class DurableOrganizationTaskAuthority {
   readonly #faultHook: ((point: 'after_reservation' | 'after_claim_before_invoke' | 'after_invocation_started') => Promise<void>) | undefined;
   readonly #activeControllers = new Set<AbortController>();
   readonly #activeRemoteCalls = new Set<Promise<unknown>>();
+  readonly #activeOperationControllers = new Set<AbortController>();
+  readonly #activeOperations = new Set<Promise<unknown>>();
+  #closing = false;
   constructor(options: {
     readonly dir: string; readonly evidence_key: Uint8Array; readonly remote_timeout_ms?: number; readonly recovery_timeout_ms?: number; readonly lease_ms?: number; readonly owner_id?: string; readonly now?: () => string;
     readonly fault_hook?: (point: 'after_reservation' | 'after_claim_before_invoke' | 'after_invocation_started') => Promise<void>;
@@ -150,47 +153,65 @@ export class DurableOrganizationTaskAuthority {
       throw error;
     }
   }
-  close(): void { this.#db.close(); }
+  close(): void {
+    if (this.#activeOperations.size !== 0 || this.#activeRemoteCalls.size !== 0 || this.#activeControllers.size !== 0) {
+      throw new Error('Organization Node task authority close requires quiescence');
+    }
+    this.#closing = true;
+    this.#db.close();
+  }
   inspect(authentication: OrganizationTaskAuthentication, idempotency_key: string): Readonly<{ state: 'pending' | 'receipt'; call_id: string; request_sha256: string }> | undefined {
+    this.#assertAccepting();
     validateAuthentication(authentication); opaque(idempotency_key, 'Organization Node idempotency_key');
     const row = this.#select(authentication, idempotency_key);
     return row === undefined ? undefined : freeze({ state: row.state, call_id: row.call_id, request_sha256: row.request_sha256 });
   }
 
   async reserve(authentication: OrganizationTaskAuthentication, request: ManagedExternalDispatch): Promise<ManagedAdapterDispatchOutcome> {
-    validateAuthentication(authentication); validateDispatch(request, this.#now());
-    const binding = bindingDigest(authentication, request); const current = this.#reserve(authentication, request, binding);
-    if (current !== undefined) return current;
-    await this.#faultHook?.('after_reservation');
-    const outcome = await this.#drain(authentication.organization_id, authentication.scope, request.idempotency_key);
-    return outcome ?? pending(request);
+    return await this.#operate(async (stop) => {
+      validateAuthentication(authentication); validateDispatch(request, this.#now());
+      this.#fence(stop);
+      const binding = bindingDigest(authentication, request); const current = this.#reserve(authentication, request, binding);
+      if (current !== undefined) return current;
+      await this.#faultHook?.('after_reservation');
+      this.#fence(stop);
+      const outcome = await this.#drain(authentication.organization_id, authentication.scope, request.idempotency_key, stop);
+      return outcome ?? pending(request);
+    });
   }
 
   /** Process one durable reservation. Safe for concurrent workers and crash recovery. */
   async drain_once(stop?: AbortSignal): Promise<boolean> {
     if (stop?.aborted) return false;
-    const claim = this.#claim();
-    if (claim === undefined) return false;
-    await this.#executeClaim(claim, stop);
-    return true;
+    return await this.#operate(async (operationStop) => {
+      this.#fence(operationStop);
+      const claim = this.#claim();
+      if (claim === undefined) return false;
+      await this.#executeClaim(claim, operationStop);
+      return true;
+    }, stop);
   }
 
   /** Abort and join active domain transports before their SQLite owner is closed. */
   async abort_and_wait_for_quiescence(): Promise<void> {
+    this.#closing = true;
     for (;;) {
+      for (const controller of this.#activeOperationControllers) controller.abort();
       for (const controller of this.#activeControllers) controller.abort();
-      const calls = [...this.#activeRemoteCalls];
-      if (calls.length === 0) return;
-      await Promise.allSettled(calls);
+      const pending = [...this.#activeOperations, ...this.#activeRemoteCalls];
+      if (pending.length === 0) return;
+      await Promise.allSettled(pending);
     }
   }
 
   async status(authentication: OrganizationTaskAuthentication, request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome> {
-    validateAuthentication(authentication); validateStatus(request);
-    const row = this.#select(authentication, request.idempotency_key);
-    if (row === undefined) return { kind: 'not_found', call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256 };
-    if (row.call_id !== request.call_id || row.request_sha256 !== request.request_sha256) return conflict(row, request);
-    return row.state === 'pending' ? pending(request) : receiptOutcome(request, row.receipt_json!);
+    return await this.#operate(async (stop) => {
+      validateAuthentication(authentication); validateStatus(request); this.#fence(stop);
+      const row = this.#select(authentication, request.idempotency_key);
+      if (row === undefined) return { kind: 'not_found', call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256 };
+      if (row.call_id !== request.call_id || row.request_sha256 !== request.request_sha256) return conflict(row, request);
+      return row.state === 'pending' ? pending(request) : receiptOutcome(request, row.receipt_json!);
+    });
   }
 
   #reserve(authentication: OrganizationTaskAuthentication, request: ManagedExternalDispatch, digest: string): ManagedAdapterDispatchOutcome | undefined {
@@ -239,9 +260,10 @@ export class DurableOrganizationTaskAuthority {
     return row.receipt_json === null ? base : { ...base, receipt_json: String(row.receipt_json) };
   }
 
-  async #drain(organizationId: string, scope: string, idempotencyKey: string): Promise<ManagedAdapterDispatchOutcome | undefined> {
+  async #drain(organizationId: string, scope: string, idempotencyKey: string, stop: AbortSignal): Promise<ManagedAdapterDispatchOutcome | undefined> {
+    this.#fence(stop);
     const claim = this.#claim(organizationId, scope, idempotencyKey);
-    return claim === undefined ? undefined : await this.#executeClaim(claim);
+    return claim === undefined ? undefined : await this.#executeClaim(claim, stop);
   }
   #claim(organizationId?: string, scope?: string, idempotencyKey?: string): StoredRow | undefined {
     const now = Date.parse(this.#now()); if (!Number.isFinite(now)) throw new Error('Organization Node clock is invalid');
@@ -271,7 +293,7 @@ export class DurableOrganizationTaskAuthority {
     this.#activeControllers.add(controller);
     stop?.addEventListener('abort', abortForStop, { once: true });
     try {
-      if (stop?.aborted) throw new ShutdownError();
+      this.#fence(stop);
       if (row.phase === 'invocation_may_have_committed') {
         if (row.recovery_deadline_at === null || Date.parse(row.recovery_deadline_at) < Date.parse(this.#now())) {
           return this.#commitRejected({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, 'Organization Node task mutation recovery deadline exceeded');
@@ -280,6 +302,7 @@ export class DurableOrganizationTaskAuthority {
           this.#release(row);
           throw new Error('Organization Node pending task mutation requires domain reconciliation');
         }
+        this.#fence(stop);
         const recovered = await timeout(this.#timeoutMs, () => this.#trackRemote(() => this.#reconcile!({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal })), controller, stop);
         if (recovered === undefined) {
           this.#release(row);
@@ -290,10 +313,10 @@ export class DurableOrganizationTaskAuthority {
       }
       if (Date.parse(request.envelope.deadline_at) <= Date.parse(this.#now())) return this.#commitRejected({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256);
       await this.#faultHook?.('after_claim_before_invoke');
-      if (stop?.aborted) throw new ShutdownError();
+      this.#fence(stop);
       this.#markInvocation(row);
       await this.#faultHook?.('after_invocation_started');
-      if (stop?.aborted) throw new ShutdownError();
+      this.#fence(stop);
       const result = await timeout(this.#timeoutMs, () => this.#trackRemote(() => this.#mutate({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal })), controller, stop);
       validateMutationResult(result);
       return this.#commitSucceeded({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, result);
@@ -315,6 +338,26 @@ export class DurableOrganizationTaskAuthority {
       () => { this.#activeRemoteCalls.delete(call); },
     );
     return call;
+  }
+  async #operate<T>(task: (stop: AbortSignal) => Promise<T>, inheritedStop?: AbortSignal): Promise<T> {
+    this.#assertAccepting();
+    const controller = new AbortController();
+    const abortInherited = () => controller.abort();
+    inheritedStop?.addEventListener('abort', abortInherited, { once: true });
+    this.#activeOperationControllers.add(controller);
+    const operation = Promise.resolve().then(() => task(controller.signal));
+    this.#activeOperations.add(operation);
+    try {
+      return await operation;
+    } finally {
+      inheritedStop?.removeEventListener('abort', abortInherited);
+      this.#activeOperationControllers.delete(controller);
+      this.#activeOperations.delete(operation);
+    }
+  }
+  #assertAccepting(): void { if (this.#closing) throw new Error('Organization Node task authority is closed'); }
+  #fence(stop?: AbortSignal): void {
+    if (this.#closing || stop?.aborted) throw new ShutdownError('Organization Node task authority is closed');
   }
   #release(row: StoredRow): void {
     this.#db.prepare(`UPDATE organization_task_mutations_v1 SET claim_owner=NULL,claim_until_ms=NULL WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND claim_owner=?`).run(row.organization_id, row.scope, row.idempotency_key, this.#ownerId);
@@ -396,9 +439,10 @@ export class OrganizationTaskNodeComposition {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     this.#workerAbort?.abort();
     const inFlight = this.#inFlight;
+    const quiescing = this.#authority.abort_and_wait_for_quiescence();
     this.#closePromise = (async () => {
       await inFlight;
-      await this.#authority.abort_and_wait_for_quiescence();
+      await quiescing;
     })();
     return await this.#closePromise;
   }
