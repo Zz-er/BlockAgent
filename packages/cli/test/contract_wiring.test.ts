@@ -119,6 +119,24 @@ describe('contract-model launch wiring', () => {
     expect(agent.registry.get('stats')).toBeNull();
     expect(agent.registry.get('task')).not.toBeNull();
   });
+  it('registers the Organization Node keyed task authority only when the assistant is configured', async () => {
+    const previousUrl = process.env['ORGANIZATION_NODE_URL'];
+    const previousSession = process.env['ORGANIZATION_NODE_SESSION'];
+    process.env['ORGANIZATION_NODE_URL'] = 'http://127.0.0.1:1';
+    process.env['ORGANIZATION_NODE_SESSION'] = 'test-session';
+    try {
+      const config = fourAppConfig(dir);
+      config.apps.organization_assistant = { enabled: true };
+      const agent = await launch(config);
+      expect(agent.registry.get('organization_assistant')).not.toBeNull();
+      expect(agent.registry.resolve_managed('organization_assistant.task_mutate')).toEqual({
+        effect: 'external', idempotency: 'keyed', reconciliation: 'status_lookup',
+      });
+    } finally {
+      if (previousUrl === undefined) delete process.env['ORGANIZATION_NODE_URL']; else process.env['ORGANIZATION_NODE_URL'] = previousUrl;
+      if (previousSession === undefined) delete process.env['ORGANIZATION_NODE_SESSION']; else process.env['ORGANIZATION_NODE_SESSION'] = previousSession;
+    }
+  });
 });
 
 describe('ExternalTaskAdapter', () => {

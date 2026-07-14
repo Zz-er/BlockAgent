@@ -429,75 +429,76 @@ describe('command forwarding', () => {
     manifest = new TaskProxyApp({ client }).manifest();
   });
 
-  it('add → client.create + upsert', async () => {
+  it('add is a stable read-only migration error and never creates a task', async () => {
     const ctx = makeCtx(emptyState());
     const res = await getCommand(manifest, 'add').invoke({ title: 'new task', estimate: 8 }, ctx, makeInvoker());
-    expect(res.ok).toBe(true);
-    expect(client.calls.find((c) => c.op === 'create')).toBeTruthy();
-    expect(ctx.state.tasks).toHaveLength(1);
-    expect(ctx.state.tasks[0]!.title).toBe('new task');
+    expect(res).toEqual({ ok: false, error: 'task_proxy.add: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'create')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
   it('split → create with parent', async () => {
     const ctx = makeCtx(emptyState());
     const res = await getCommand(manifest, 'split').invoke({ parent: 't_99', title: 'sub' }, ctx, makeInvoker());
-    expect(res.ok).toBe(true);
-    const call = client.calls.find((c) => c.op === 'create')!;
-    expect((call.args as TaskCreateRequest).parent).toBe('t_99');
-    expect(ctx.state.tasks[0]!.parent).toBe('t_99');
+    expect(res).toEqual({ ok: false, error: 'task_proxy.split: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'create')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
   it('claim → assign to client.self (not agent content)', async () => {
     client.tasks.set('t_1', makeTask({ id: 't_1', title: 'x', status: 'open' }));
     const ctx = makeCtx(emptyState());
     const res = await getCommand(manifest, 'claim').invoke({ id: 't_1' }, ctx, makeInvoker());
-    expect(res.ok).toBe(true);
-    const call = client.calls.find((c) => c.op === 'assign')!;
-    expect((call.args as { assignee: string }).assignee).toBe('p_self');
-    expect(ctx.state.tasks[0]!.owner).toBe('p_self');
+    expect(res).toEqual({ ok: false, error: 'task_proxy.claim: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'assign')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
-  it('assign → assign to a named principal', async () => {
+  it('assign is a stable read-only migration error and never mutates a task', async () => {
     client.tasks.set('t_1', makeTask({ id: 't_1', title: 'x', status: 'open' }));
     const ctx = makeCtx(emptyState());
-    await getCommand(manifest, 'assign').invoke({ id: 't_1', assignee: 'p_zr' }, ctx, makeInvoker());
-    expect((client.calls.find((c) => c.op === 'assign')!.args as { assignee: string }).assignee).toBe('p_zr');
-    expect(ctx.state.tasks[0]!.owner).toBe('p_zr');
+    await expect(getCommand(manifest, 'assign').invoke({ id: 't_1', assignee: 'p_zr' }, ctx, makeInvoker()))
+      .resolves.toEqual({ ok: false, error: 'task_proxy.assign: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'assign')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
   it('start → open becomes in_progress', async () => {
     client.tasks.set('t_1', makeTask({ id: 't_1', title: 'x', status: 'open' }));
     const ctx = makeCtx(emptyState());
     const res = await getCommand(manifest, 'start').invoke({ id: 't_1' }, ctx, makeInvoker());
-    expect(res.ok).toBe(true);
-    expect(ctx.state.tasks[0]!.status).toBe('in_progress');
+    expect(res).toEqual({ ok: false, error: 'task_proxy.start: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'start')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
-  it('update → forwards 工时 patch', async () => {
+  it('update is a stable read-only migration error and never mutates a task', async () => {
     client.tasks.set('t_1', makeTask({ id: 't_1', title: 'x', status: 'in_progress' }));
     const ctx = makeCtx(emptyState());
-    await getCommand(manifest, 'update').invoke({ id: 't_1', patch: { spent: 5, left: 3 } }, ctx, makeInvoker());
-    const call = client.calls.find((c) => c.op === 'update')!;
-    expect(call.args as TaskUpdateRequest).toMatchObject({ id: 't_1', spent: 5, left: 3 });
-    expect(ctx.state.tasks[0]!.spent).toBe(5);
+    await expect(getCommand(manifest, 'update').invoke({ id: 't_1', patch: { spent: 5, left: 3 } }, ctx, makeInvoker()))
+      .resolves.toEqual({ ok: false, error: 'task_proxy.update: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'update')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
-  it('complete → done; complete{cancelled} → cancelled (5-state)', async () => {
+  it('complete is a stable read-only migration error and never mutates a task', async () => {
     client.tasks.set('t_1', makeTask({ id: 't_1', title: 'a', status: 'in_progress' }));
     client.tasks.set('t_2', makeTask({ id: 't_2', title: 'b', status: 'open' }));
     const ctx = makeCtx(emptyState());
-    await getCommand(manifest, 'complete').invoke({ id: 't_1' }, ctx, makeInvoker());
-    await getCommand(manifest, 'complete').invoke({ id: 't_2', cancelled: true }, ctx, makeInvoker());
-    expect(ctx.state.tasks.find((t) => t.id === 't_1')!.status).toBe('done');
-    expect(ctx.state.tasks.find((t) => t.id === 't_2')!.status).toBe('cancelled');
+    await expect(getCommand(manifest, 'complete').invoke({ id: 't_1' }, ctx, makeInvoker()))
+      .resolves.toEqual({ ok: false, error: 'task_proxy.complete: read-only migration; use organization_assistant.task_mutate' });
+    await expect(getCommand(manifest, 'complete').invoke({ id: 't_2', cancelled: true }, ctx, makeInvoker()))
+      .resolves.toEqual({ ok: false, error: 'task_proxy.complete: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'close')).toBeUndefined();
+    expect(ctx.state.tasks).toHaveLength(0);
   });
 
   it('forwards a clear error when the service throws (degrades, no crash)', async () => {
     const ctx = makeCtx(emptyState());
     // t_missing not in the fake → require() throws
     const res = await getCommand(manifest, 'start').invoke({ id: 't_missing' }, ctx, makeInvoker());
-    expect(res.ok).toBe(false);
-    expect(res.error).toContain('Task service unavailable');
+    expect(res).toEqual({ ok: false, error: 'task_proxy.start: read-only migration; use organization_assistant.task_mutate' });
+    expect(client.calls.find((c) => c.op === 'start')).toBeUndefined();
   });
 });
 

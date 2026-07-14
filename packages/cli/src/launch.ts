@@ -54,6 +54,7 @@ import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
 import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
+import { organizationTaskAuthorityFromEnv, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -156,7 +157,8 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    factory. installEnabledApps keeps the MessagesApp handle so the CLI can
   //    subscribe to onReply (reply=Option B, §6). The boot path and any future hot
   //    install share this ONE mapping (no second wiring path to drift, design §6.3).
-  const registry = new AppRegistry();
+  const organizationTaskAuthority = organizationTaskAuthorityFromEnv();
+  const registry = new AppRegistry({ managed_catalog: organizationTaskAuthority === null ? [] : [organizationTaskPolicyCatalogEntry(organizationTaskAuthority)] });
 
   // 2-ceiling) Inject the REAL capability ceiling (UH-2 §3.8 — prerequisite-2). The
   //   resolver maps an authorship trust LEVEL to the capability NAMES that level may
@@ -206,7 +208,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   // P1#1: hand the elastic byte budget `E` (= budget.E_hard, the same value the Renderer
   // clips the `base` stream to) into installEnabledApps so the BaseApp's byte-bounded
   // window + context_pressure ratio share the Renderer's denominator (one source of truth).
-  const { messages } = installEnabledApps(config, registry, base, budget.E_hard);
+  const { messages } = installEnabledApps(config, registry, base, budget.E_hard, organizationTaskAuthority);
 
   // 2b) turn_log — the persistent per-turn telemetry ledger (D1 §4). A presence-only app
   //     (no agent commands, no render builders — two-cadence rule §2.5): it exists so the
@@ -556,6 +558,7 @@ function installEnabledApps(
   registry: AppRegistry,
   base: string,
   elasticBudgetBytes: number,
+  organizationTaskAuthority: OrganizationTaskAuthority | null,
 ): { messages: MessagesApp | null } {
   let messages: MessagesApp | null = null;
 
@@ -673,7 +676,7 @@ function installEnabledApps(
     registry.install(new ProjectProxyApp().manifest() as Parameters<typeof registry.install>[0]);
   }
   if (config.apps.organization_assistant?.enabled) {
-    registry.install(new OrganizationAssistantApp().manifest() as Parameters<typeof registry.install>[0]);
+    registry.install(new OrganizationAssistantApp(undefined, organizationTaskAuthority).manifest() as Parameters<typeof registry.install>[0]);
   }
 
   return { messages };

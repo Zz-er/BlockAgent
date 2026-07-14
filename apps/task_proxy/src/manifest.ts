@@ -425,6 +425,13 @@ function backendError(op: string, err: unknown): CommandResult {
   return { ok: false, error: `task_proxy.${op}: Task service unavailable (${detail})` };
 }
 
+function migrationError(op: string): CommandResult {
+  return { ok: false, error: `task_proxy.${op}: read-only migration; use organization_assistant.task_mutate` };
+}
+function migrationCommand(op: 'add' | 'split' | 'claim' | 'assign' | 'start' | 'update' | 'complete'): CommandManifest<TaskProxyState> {
+  return { name: op, description: 'Read-only migration command. Task mutations moved to Organization Node.', capabilities: [CAP_BLOCK_WRITE, CAP_NET_HTTP], args_schema: { type: 'object', properties: {} }, invoke: async () => migrationError(op) };
+}
+
 // ============================================================================
 // Commands — add / split / claim / assign / start / update / complete /
 //            ingest / list / count / remove_physical / set_config
@@ -921,13 +928,13 @@ export class TaskProxyApp {
     // builder-only tests / offline boot without throwing.
     const netCommands: Array<() => CommandManifest<TaskProxyState>> = client
       ? [
-          () => addCommand(client),
-          () => splitCommand(client),
-          () => claimCommand(client),
-          () => assignCommand(client),
-          () => startCommand(client),
-          () => updateCommand(client),
-          () => completeCommand(client),
+          () => migrationCommand('add'),
+          () => migrationCommand('split'),
+          () => migrationCommand('claim'),
+          () => migrationCommand('assign'),
+          () => migrationCommand('start'),
+          () => migrationCommand('update'),
+          () => migrationCommand('complete'),
         ]
       : [];
 
