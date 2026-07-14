@@ -682,7 +682,7 @@ describe('on_install / on_uninstall', () => {
 // ============================================================================
 
 describe('degraded shell (no client configured)', () => {
-  it('installs render + read-only commands, omits net commands', () => {
+  it('installs render, reads, and stable read-only migration commands', async () => {
     const manifest = new TaskProxyApp({}).manifest(); // no client, env unset in test
     // builders still present
     expect(manifest.builders).toHaveLength(2);
@@ -690,8 +690,15 @@ describe('degraded shell (no client configured)', () => {
     for (const name of ['ingest', 'list', 'detail', 'count', 'remove_physical', 'set_config']) {
       expect(hasCommand(manifest, name)).toBe(true);
     }
-    // net commands absent
-    for (const name of ['add', 'claim', 'assign', 'start', 'update', 'complete', 'split']) {
+    for (const name of ['add', 'assign', 'update', 'complete']) {
+      expect(hasCommand(manifest, name)).toBe(true);
+      const command = getCommand(manifest, name);
+      await expect(command.invoke({}, makeCtx(emptyState()), { invoker: 'agent' })).resolves.toEqual({
+        ok: false,
+        error: `task_proxy.${name}: read-only migration; use organization_assistant.task_mutate`,
+      });
+    }
+    for (const name of ['claim', 'start', 'split']) {
       expect(hasCommand(manifest, name)).toBe(false);
     }
   });

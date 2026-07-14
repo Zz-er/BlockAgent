@@ -122,8 +122,10 @@ describe('contract-model launch wiring', () => {
   it('registers the Organization Node keyed task authority only when the assistant is configured', async () => {
     const previousUrl = process.env['ORGANIZATION_NODE_URL'];
     const previousSession = process.env['ORGANIZATION_NODE_SESSION'];
+    const previousEvidenceKey = process.env['ORGANIZATION_NODE_EVIDENCE_KEY'];
     process.env['ORGANIZATION_NODE_URL'] = 'http://127.0.0.1:1';
     process.env['ORGANIZATION_NODE_SESSION'] = 'test-session';
+    process.env['ORGANIZATION_NODE_EVIDENCE_KEY'] = Buffer.alloc(32, 1).toString('base64');
     try {
       const config = fourAppConfig(dir);
       config.apps.organization_assistant = { enabled: true };
@@ -135,6 +137,7 @@ describe('contract-model launch wiring', () => {
     } finally {
       if (previousUrl === undefined) delete process.env['ORGANIZATION_NODE_URL']; else process.env['ORGANIZATION_NODE_URL'] = previousUrl;
       if (previousSession === undefined) delete process.env['ORGANIZATION_NODE_SESSION']; else process.env['ORGANIZATION_NODE_SESSION'] = previousSession;
+      if (previousEvidenceKey === undefined) delete process.env['ORGANIZATION_NODE_EVIDENCE_KEY']; else process.env['ORGANIZATION_NODE_EVIDENCE_KEY'] = previousEvidenceKey;
     }
   });
 });

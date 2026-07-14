@@ -923,9 +923,8 @@ export class TaskProxyApp {
       config: { list_limit: DEFAULT_CONFIG.list_limit, show_columns: [...DEFAULT_CONFIG.show_columns] },
     };
 
-    // When no client is configured, install a degraded shell: render-only builders +
-    // read-only list/count/set_config (no net commands). Keeps the app installable for
-    // builder-only tests / offline boot without throwing.
+    // Mutations remain visible even in a degraded deployment so callers receive the stable
+    // migration error instead of an ambiguous command-not-found. Reads stay available.
     const netCommands: Array<() => CommandManifest<TaskProxyState>> = client
       ? [
           () => migrationCommand('add'),
@@ -936,7 +935,12 @@ export class TaskProxyApp {
           () => migrationCommand('update'),
           () => migrationCommand('complete'),
         ]
-      : [];
+      : [
+          () => migrationCommand('add'),
+          () => migrationCommand('assign'),
+          () => migrationCommand('update'),
+          () => migrationCommand('complete'),
+        ];
 
     const manifest: AppManifest<TaskProxyState> = {
       id: APP_ID,

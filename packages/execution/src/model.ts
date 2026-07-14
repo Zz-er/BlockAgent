@@ -755,10 +755,18 @@ export function unionCompletionContracts(
     if (existing === undefined) {
       requirements.push(requirement);
       byId.set(requirement.requirement_id, requirement);
+    } else if (existing.kind === 'task_terminal' && requirement.kind === 'task_terminal'
+        && JSON.stringify(canonicalize({ ...existing, minimum_source_revision: 0 }))
+          === JSON.stringify(canonicalize({ ...requirement, minimum_source_revision: 0 }))) {
+      const revised = {
+        ...existing,
+        minimum_source_revision: Math.max(existing.minimum_source_revision, requirement.minimum_source_revision),
+      };
+      const index = requirements.findIndex((item) => item.requirement_id === requirement.requirement_id);
+      requirements[index] = revised;
+      byId.set(requirement.requirement_id, revised);
     } else if (JSON.stringify(canonicalize(existing)) !== JSON.stringify(canonicalize(requirement))) {
-      throw new Error(
-        `requirement ${requirement.requirement_id} conflicts with the existing contract`,
-      );
+      throw new Error(`requirement ${requirement.requirement_id} conflicts with the existing contract`);
     }
   }
   return {

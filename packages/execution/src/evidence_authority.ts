@@ -351,7 +351,7 @@ function assertResolvedDurableSource(
     || resolved.kind === 'required_delivery_receipt'
     ? 'delivery.receipt_committed'
     : resolved.kind === 'task_terminal'
-      ? 'task.receipt_committed'
+      ? 'command.receipt_committed'
       : resolved.kind === 'verification_receipt'
         ? 'command.receipt_committed'
         : 'command.receipt_committed';

@@ -1508,6 +1508,41 @@ export interface ImProxyAppOptions {
    * omits it (a real CursorStore is created at `dir`).
    */
   cursors?: CursorStore;
+  /** Trusted Organization Node composition sink for normalized inbound objective triggers. */
+  objective_admission?: {
+    readonly im_trigger: (input: {
+      readonly delivery_dedupe_key: string;
+      readonly object_ref: string;
+      readonly source_revision: number;
+      readonly delivery_binding_ref?: string;
+    }) => Promise<unknown>;
+  };
+}
+
+/** Trusted Organization Node correlation boundary; peer IM content is never used as authority. */
+function admitObjectiveTriggerCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
+  return {
+    name: 'admit_objective_trigger',
+    description: 'Admit a normalized Organization Node objective trigger from IM correlation.',
+    args_schema: { type: 'object', required: ['delivery_dedupe_key', 'object_ref', 'source_revision'], properties: {
+      delivery_dedupe_key: { type: 'string' }, object_ref: { type: 'string' }, source_revision: { type: 'number' }, delivery_binding_ref: { type: 'string' },
+    } },
+    capabilities: [CAP_BLOCK_WRITE], allowed_invokers: ['app'],
+    invoke: async (args): Promise<CommandResult> => {
+      const value = args as Record<string, unknown>;
+      if (typeof value.delivery_dedupe_key !== 'string' || typeof value.object_ref !== 'string'
+          || !Number.isSafeInteger(value.source_revision) || (value.delivery_binding_ref !== undefined && typeof value.delivery_binding_ref !== 'string')) {
+        return { ok: false, error: 'admit_objective_trigger requires normalized Organization Node trigger fields' };
+      }
+      try {
+        await app.admitObjectiveTrigger({ delivery_dedupe_key: value.delivery_dedupe_key, object_ref: value.object_ref,
+          source_revision: value.source_revision as number, ...(value.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: value.delivery_binding_ref }) });
+        return { ok: true, data: { admitted: true } };
+      } catch {
+        return { ok: false, error: 'admit_objective_trigger: Organization admission failed' };
+      }
+    },
+  };
 }
 
 /**
@@ -1540,8 +1575,10 @@ export class ImProxyApp {
   readonly cursors: CursorStore;
   /** Cursors restored from disk at construction → seeded into conv shells in bootstrap. */
   private readonly restoredCursors: Map<string, number>;
+  private readonly objectiveAdmission: ImProxyAppOptions['objective_admission'];
 
   constructor(opts: ImProxyAppOptions = {}) {
+    this.objectiveAdmission = opts.objective_admission;
     this.fileRoot = opts.fileRoot ?? process.env['BLOCKAI_FILE_ROOT'];
     this.organizationUrl = opts.organizationUrl ?? process.env['ORGANIZATION_NODE_URL'];
     this.organizationSession = opts.organizationSession ?? process.env['ORGANIZATION_NODE_SESSION'];
@@ -1591,6 +1628,16 @@ export class ImProxyApp {
       restored = new Map(); // belt-and-suspenders: never block boot on a cursor read.
     }
     this.restoredCursors = restored;
+  }
+
+  async admitObjectiveTrigger(input: {
+    readonly delivery_dedupe_key: string;
+    readonly object_ref: string;
+    readonly source_revision: number;
+    readonly delivery_binding_ref?: string;
+  }): Promise<void> {
+    if (this.objectiveAdmission === undefined) throw new Error('Organization admission composition is unavailable');
+    await this.objectiveAdmission.im_trigger(input);
   }
 
   /**
@@ -1643,6 +1690,7 @@ export class ImProxyApp {
         () => replyCommand(app),
         () => kernelReplyPolicyCommand(),
         () => ingestCommand(app),
+        () => admitObjectiveTriggerCommand(app),
         () => openCommand(),
         () => listCommand(),
         () => historyCommand(app),
