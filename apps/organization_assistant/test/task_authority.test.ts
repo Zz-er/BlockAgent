@@ -14,6 +14,7 @@ import {
   OrganizationAdmissionAdapter,
   OrganizationAdmissionComposition,
   OrganizationTaskAuthority,
+  createOrganizationTaskNodeComposition,
   createOrganizationTaskNodeCompositionFromEnv,
   createOrganizationTaskHttpHandler,
   type OrganizationTaskAuthentication,
@@ -399,5 +400,48 @@ describe('Organization Node admission and task authority', () => {
     expect(slowStatus).toBe(408);
     await new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
     authority.close();
+  });
+
+  test('waits for an aborted in-flight recovery callback before shutdown exposes a quiescent authority', async () => {
+    const dir = await root();
+    const crashed = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      fault_hook: async (point) => { if (point === 'after_reservation') throw new Error('seed recovery'); },
+      mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-never' }),
+    });
+    await expect(crashed.reserve(auth, mutation)).rejects.toThrow('seed recovery');
+    crashed.close();
+
+    let begin!: () => void; const began = new Promise<void>((resolve) => { begin = resolve; });
+    let release!: () => void; const held = new Promise<void>((resolve) => { release = resolve; });
+    let calls = 0; let aborted = false;
+    const authority = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, remote_timeout_ms: 10, now: () => '2026-07-14T00:00:00.000Z',
+      mutate: async ({ signal }) => {
+        signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+        begin();
+        await held;
+        calls += 1;
+        return { source_revision: 7, receipt_id: 'opaque-after-shutdown' };
+      },
+    });
+    const composition = createOrganizationTaskNodeComposition({
+      authority, recovery_poll_ms: 1_000, authenticate: async () => auth,
+    });
+    await began;
+
+    let closed = false;
+    const closing = composition.close().then(() => { closed = true; });
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      expect(aborted).toBe(true);
+      expect(closed).toBe(false);
+    } finally {
+      release();
+      await closing;
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      expect(calls).toBe(1);
+      authority.close();
+    }
   });
 });

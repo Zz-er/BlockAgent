@@ -108,9 +108,13 @@ export async function launchServeInstance(
     return {
       ...running,
       close: async () => {
-        await running.close();
-        await composition.close();
-        composition.authority.close();
+        const quiescing = composition.close();
+        try {
+          await running.close();
+        } finally {
+          await quiescing;
+          composition.authority.close();
+        }
       },
     };
   } catch (error) {

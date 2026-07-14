@@ -104,6 +104,8 @@ export class DurableOrganizationTaskAuthority {
   readonly #ownerId: string;
   readonly #now: () => string;
   readonly #faultHook: ((point: 'after_reservation' | 'after_claim_before_invoke' | 'after_invocation_started') => Promise<void>) | undefined;
+  readonly #activeControllers = new Set<AbortController>();
+  readonly #activeRemoteCalls = new Set<Promise<unknown>>();
   constructor(options: {
     readonly dir: string; readonly evidence_key: Uint8Array; readonly remote_timeout_ms?: number; readonly recovery_timeout_ms?: number; readonly lease_ms?: number; readonly owner_id?: string; readonly now?: () => string;
     readonly fault_hook?: (point: 'after_reservation' | 'after_claim_before_invoke' | 'after_invocation_started') => Promise<void>;
@@ -165,11 +167,22 @@ export class DurableOrganizationTaskAuthority {
   }
 
   /** Process one durable reservation. Safe for concurrent workers and crash recovery. */
-  async drain_once(): Promise<boolean> {
+  async drain_once(stop?: AbortSignal): Promise<boolean> {
+    if (stop?.aborted) return false;
     const claim = this.#claim();
     if (claim === undefined) return false;
-    await this.#executeClaim(claim);
+    await this.#executeClaim(claim, stop);
     return true;
+  }
+
+  /** Abort and join active domain transports before their SQLite owner is closed. */
+  async abort_and_wait_for_quiescence(): Promise<void> {
+    for (;;) {
+      for (const controller of this.#activeControllers) controller.abort();
+      const calls = [...this.#activeRemoteCalls];
+      if (calls.length === 0) return;
+      await Promise.allSettled(calls);
+    }
   }
 
   async status(authentication: OrganizationTaskAuthentication, request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome> {
@@ -246,7 +259,7 @@ export class DurableOrganizationTaskAuthority {
       this.#db.exec('COMMIT'); return row?.claim_owner === this.#ownerId ? row : undefined;
     } catch (error) { rollback(this.#db); throw error; }
   }
-  async #executeClaim(row: StoredRow): Promise<ManagedAdapterDispatchOutcome> {
+  async #executeClaim(row: StoredRow, stop?: AbortSignal): Promise<ManagedAdapterDispatchOutcome> {
     if (row.request_json === null) throw new Error('Organization Node legacy pending mutation cannot be recovered');
     const request = parseStoredRequest(row.request_json);
     if (managedRequestDigest('organization_assistant.task_mutate', request.args, request.envelope) !== row.request_sha256
@@ -254,7 +267,11 @@ export class DurableOrganizationTaskAuthority {
       this.#release(row); throw new Error('Organization Node durable request binding is invalid');
     }
     const controller = new AbortController();
+    const abortForStop = () => controller.abort();
+    this.#activeControllers.add(controller);
+    stop?.addEventListener('abort', abortForStop, { once: true });
     try {
+      if (stop?.aborted) throw new ShutdownError();
       if (row.phase === 'invocation_may_have_committed') {
         if (row.recovery_deadline_at === null || Date.parse(row.recovery_deadline_at) < Date.parse(this.#now())) {
           return this.#commitRejected({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, 'Organization Node task mutation recovery deadline exceeded');
@@ -263,7 +280,7 @@ export class DurableOrganizationTaskAuthority {
           this.#release(row);
           throw new Error('Organization Node pending task mutation requires domain reconciliation');
         }
-        const recovered = await timeout(this.#timeoutMs, () => this.#reconcile!({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal }), controller);
+        const recovered = await timeout(this.#timeoutMs, () => this.#trackRemote(() => this.#reconcile!({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal })), controller, stop);
         if (recovered === undefined) {
           this.#release(row);
           return pending(request);
@@ -273,16 +290,31 @@ export class DurableOrganizationTaskAuthority {
       }
       if (Date.parse(request.envelope.deadline_at) <= Date.parse(this.#now())) return this.#commitRejected({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256);
       await this.#faultHook?.('after_claim_before_invoke');
+      if (stop?.aborted) throw new ShutdownError();
       this.#markInvocation(row);
       await this.#faultHook?.('after_invocation_started');
-      const result = await timeout(this.#timeoutMs, () => this.#mutate({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal }), controller);
+      if (stop?.aborted) throw new ShutdownError();
+      const result = await timeout(this.#timeoutMs, () => this.#trackRemote(() => this.#mutate({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal })), controller, stop);
       validateMutationResult(result);
       return this.#commitSucceeded({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, result);
     } catch (error) {
-      controller.abort(); this.#release(row);
+      controller.abort();
       if (error instanceof TimeoutError) throw new Error('Organization Node task mutation timed out');
+      this.#release(row);
       throw error;
+    } finally {
+      stop?.removeEventListener('abort', abortForStop);
+      this.#activeControllers.delete(controller);
     }
+  }
+  #trackRemote<T>(task: () => Promise<T>): Promise<T> {
+    const call = Promise.resolve().then(task);
+    this.#activeRemoteCalls.add(call);
+    void call.then(
+      () => { this.#activeRemoteCalls.delete(call); },
+      () => { this.#activeRemoteCalls.delete(call); },
+    );
+    return call;
   }
   #release(row: StoredRow): void {
     this.#db.prepare(`UPDATE organization_task_mutations_v1 SET claim_owner=NULL,claim_until_ms=NULL WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND claim_owner=?`).run(row.organization_id, row.scope, row.idempotency_key, this.#ownerId);
@@ -340,6 +372,8 @@ export class OrganizationTaskNodeComposition {
   readonly #pollMs: number;
   #timer: ReturnType<typeof setInterval> | undefined;
   #inFlight: Promise<void> | undefined;
+  #workerAbort: AbortController | undefined;
+  #closePromise: Promise<void> | undefined;
   #closed = false;
   constructor(options: {
     readonly authority: DurableOrganizationTaskAuthority;
@@ -357,14 +391,30 @@ export class OrganizationTaskNodeComposition {
     this.#timer = setInterval(() => this.#schedule(), this.#pollMs);
   }
   async close(): Promise<void> {
+    if (this.#closePromise !== undefined) return await this.#closePromise;
     this.#closed = true;
     if (this.#timer !== undefined) clearInterval(this.#timer);
-    await this.#inFlight;
+    this.#workerAbort?.abort();
+    const inFlight = this.#inFlight;
+    this.#closePromise = (async () => {
+      await inFlight;
+      await this.#authority.abort_and_wait_for_quiescence();
+    })();
+    return await this.#closePromise;
   }
   get authority(): DurableOrganizationTaskAuthority { return this.#authority; }
   #schedule(): void {
     if (this.#closed || this.#inFlight !== undefined) return;
-    this.#inFlight = this.#authority.drain_once().catch(() => undefined).then(() => undefined).finally(() => { this.#inFlight = undefined; });
+    const controller = new AbortController();
+    this.#workerAbort = controller;
+    const inFlight = this.#authority.drain_once(controller.signal).catch(() => undefined).then(() => undefined);
+    this.#inFlight = inFlight;
+    void inFlight.then(() => {
+      if (this.#inFlight === inFlight) {
+        this.#inFlight = undefined;
+        this.#workerAbort = undefined;
+      }
+    });
   }
 }
 
@@ -572,12 +622,29 @@ function configuredHttpUrl(env: NodeJS.ProcessEnv, name: string): string { const
 function configuredPositiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: number): number { const value = env[name]; if (value === undefined) return fallback; const parsed = Number(value); if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Organization Node ${name} is invalid`); return parsed; }
 function rollback(db: DatabaseSyncType): void { try { db.exec('ROLLBACK'); } catch { /* no transaction */ } }
 class TimeoutError extends Error {}
+class ShutdownError extends Error {}
 class BodyTooLargeError extends Error {}
-async function timeout<T>(milliseconds: number, task: () => Promise<T>, controller?: AbortController): Promise<T> {
+async function timeout<T>(milliseconds: number, task: () => Promise<T>, controller?: AbortController, stop?: AbortSignal): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let removeStop: (() => void) | undefined;
   try {
-    return await Promise.race([task(), new Promise<T>((_resolve, reject) => { timer = setTimeout(() => { controller?.abort(); reject(new TimeoutError()); }, milliseconds); })]);
-  } finally { if (timer !== undefined) clearTimeout(timer); }
+    const stopped = stop === undefined ? undefined : new Promise<T>((_resolve, reject) => {
+      const abort = () => { controller?.abort(); reject(new ShutdownError()); };
+      if (stop.aborted) abort();
+      else {
+        stop.addEventListener('abort', abort, { once: true });
+        removeStop = () => stop.removeEventListener('abort', abort);
+      }
+    });
+    return await Promise.race([
+      task(),
+      new Promise<T>((_resolve, reject) => { timer = setTimeout(() => { controller?.abort(); reject(new TimeoutError()); }, milliseconds); }),
+      ...(stopped === undefined ? [] : [stopped]),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    removeStop?.();
+  }
 }
 function parseStoredRequest(value: string): ManagedExternalDispatch {
   const parsed = JSON.parse(value) as ManagedExternalDispatch;
