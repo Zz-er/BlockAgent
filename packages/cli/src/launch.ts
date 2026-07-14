@@ -54,7 +54,8 @@ import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
 import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
-import { organizationTaskAuthorityFromEnv, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
+import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskAuthorityFromEnv, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
+import { CompletionEvidenceAttestor, CompletionGate, JsonlExecutionJournal, createEvidenceAttestationAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle } from '@block-agent/execution/index.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -99,6 +100,19 @@ const DEFAULT_DASHBOARD_CEILING = 4 * 1024;
  * the CLI a precise "turn settled" signal — without widening the LaunchedAgent type.
  */
 const turnBarriers = new WeakMap<AgentRuntime, () => Promise<void>>();
+const organizationAdmissionRuntimes = new WeakMap<AgentRuntime, OrganizationAdmissionRuntime>();
+
+export interface OrganizationAdmissionRuntime {
+  readonly admission: OrganizationAdmissionComposition;
+  readonly journal: JsonlExecutionJournal;
+  readonly completion_attestor: CompletionEvidenceAttestor;
+  readonly completion_gate: CompletionGate;
+}
+
+/** The production-owned Organization Node admission/evidence composition for a launched agent. */
+export function organizationAdmissionRuntime(runtime: AgentRuntime): OrganizationAdmissionRuntime | undefined {
+  return organizationAdmissionRuntimes.get(runtime);
+}
 
 /** The "all queued turns settled" promise for a runtime, or a resolved promise if none. */
 export function awaitTurnsSettled(runtime: AgentRuntime): Promise<void> {
@@ -208,7 +222,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   // P1#1: hand the elastic byte budget `E` (= budget.E_hard, the same value the Renderer
   // clips the `base` stream to) into installEnabledApps so the BaseApp's byte-bounded
   // window + context_pressure ratio share the Renderer's denominator (one source of truth).
-  const { messages } = installEnabledApps(config, registry, base, budget.E_hard, organizationTaskAuthority);
+  const { messages, organization_admission } = await installEnabledApps(config, registry, base, budget.E_hard, organizationTaskAuthority);
 
   // 2b) turn_log — the persistent per-turn telemetry ledger (D1 §4). A presence-only app
   //     (no agent commands, no render builders — two-cadence rule §2.5): it exists so the
@@ -415,6 +429,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       'base.record', { kind: 'input', ...d }, { invoker: 'app' },
     ));
   });
+  if (organization_admission !== undefined) organizationAdmissionRuntimes.set(runtime, organization_admission);
 
   // 6) Wake seam: a messages.ingest → ctx.wake → on_wake runs the turn loop. We chain
   //    each wake into a serialized tail so the CLI can await "all turns settled" after a
@@ -553,14 +568,17 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
  * widening cast all live in exactly one place. `base` is the apps storage root
  * (`.block-agent/apps`).
  */
-function installEnabledApps(
+async function installEnabledApps(
   config: LauncherConfig,
   registry: AppRegistry,
   base: string,
   elasticBudgetBytes: number,
   organizationTaskAuthority: OrganizationTaskAuthority | null,
-): { messages: MessagesApp | null } {
+): Promise<{ messages: MessagesApp | null; organization_admission?: OrganizationAdmissionRuntime }> {
   let messages: MessagesApp | null = null;
+  const organizationAdmission = (config.apps.im_proxy.enabled || config.apps.organization_assistant?.enabled === true)
+    ? await createOrganizationAdmissionRuntime(base)
+    : undefined;
 
   if (config.apps.agent_identity.enabled) {
     registry.install(makeAgentIdentityApp(identityState(config)));
@@ -661,7 +679,7 @@ function installEnabledApps(
     // repo) AND two co-located fleet instances would share ONE cursor file → cross-instance
     // cursor bleed. The endpoint/token still come from ENV inside the app's client.
     registry.install(
-      new ImProxyApp({ dir: join(base, 'im_proxy') }).manifest() as Parameters<
+      new ImProxyApp({ dir: join(base, 'im_proxy'), ...(organizationAdmission === undefined ? {} : { objective_admission: organizationAdmission.admission }) }).manifest() as Parameters<
         typeof registry.install
       >[0],
     );
@@ -676,10 +694,30 @@ function installEnabledApps(
     registry.install(new ProjectProxyApp().manifest() as Parameters<typeof registry.install>[0]);
   }
   if (config.apps.organization_assistant?.enabled) {
-    registry.install(new OrganizationAssistantApp(undefined, organizationTaskAuthority).manifest() as Parameters<typeof registry.install>[0]);
+    registry.install(new OrganizationAssistantApp(undefined, organizationTaskAuthority, organizationAdmission?.admission ?? null).manifest() as Parameters<typeof registry.install>[0]);
   }
 
-  return { messages };
+  return { messages, ...(organizationAdmission === undefined ? {} : { organization_admission: organizationAdmission }) };
+}
+
+async function createOrganizationAdmissionRuntime(base: string): Promise<OrganizationAdmissionRuntime> {
+  let next = 0;
+  const create_id = (kind: 'objective' | 'trigger' | 'event') => `organization-${kind}-${++next}`;
+  const observation = createObservationAppendAuthority({ managed_declarations: {} });
+  const evidence = createEvidenceAttestationAuthority({
+    authority_id: ORGANIZATION_NODE_ISSUER, authority_version: 1, semantics_sha256: 'a'.repeat(64), accepted_history: [],
+    verifiers: { [ORGANIZATION_NODE_ISSUER]: organizationTaskEvidencePolicy() },
+  });
+  const io = createNodeJournalIo();
+  const journal = await JsonlExecutionJournal.open(join(base, 'organization_execution'), {
+    journal_id: 'organization-admission-v1', create_id, observation_authority: observation, evidence_authority: evidence,
+    io: { ...io, syncDirectory: async (directory) => { try { await io.syncDirectory(directory); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error; } } },
+  });
+  const organization_id = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] ?? 'organization-default';
+  const admission = new OrganizationAdmissionComposition({
+    adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: journal,
+  });
+  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate: new CompletionGate(journal) });
 }
 
 /**

@@ -288,6 +288,25 @@ export class ExecutionKernel implements ExecutionDriver {
     }
   }
 
+  /** Finalize an active task run only after durable evidence satisfies its completion contract. */
+  async complete_if_satisfied(run_id: string): Promise<ExecutionResult | undefined> {
+    this.#assertUsable();
+    if (this.#active) throw new Error('ExecutionKernel already has an active driver');
+    const run = this.#journal.state.runs[run_id];
+    if (run === undefined) throw new Error(`unknown execution run ${run_id}`);
+    if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) return this.#recoverObjectiveTerminal(run);
+    const objective = this.#journal.state.objectives[run.objective_id];
+    if (objective?.active_run_id !== run_id) throw new Error('completion run is not the active Objective run');
+    this.#active = true;
+    try {
+      await this.#projectBlockers(run.objective_id, run.run_id);
+      const completion = this.#gate.evaluate(run.objective_id);
+      return completion.satisfied && completion.mode === 'task'
+        ? await this.#terminalResult(this.#journal.state.runs[run_id]!, 'completed', run.turn_count)
+        : undefined;
+    } finally { this.#active = false; }
+  }
+
   async #driveTurn(
     initialRun: RunRecord,
     initialTurn: KernelTurnRecordV1,

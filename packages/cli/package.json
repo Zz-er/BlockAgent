@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@block-agent/core": "*",
+    "@block-agent/execution": "*",
     "@block-agent/app-agent_identity": "*",
     "@block-agent/app-messages": "*",
     "@block-agent/app-memory": "*",

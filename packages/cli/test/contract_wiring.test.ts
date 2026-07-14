@@ -26,7 +26,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { MockProvider } from '@block-agent/core/provider/mock.js';
 
-import { launch } from '../src/launch.js';
+import { launch, organizationAdmissionRuntime } from '../src/launch.js';
 import { makeCliChannel } from '../src/cli_channel.js';
 import { makeExternalTaskAdapter } from '../src/external_task_adapter.js';
 import { loadConfig, DEFAULTS } from '../src/config.js';
@@ -134,10 +134,40 @@ describe('contract-model launch wiring', () => {
       expect(agent.registry.resolve_managed('organization_assistant.task_mutate')).toEqual({
         effect: 'external', idempotency: 'keyed', reconciliation: 'status_lookup',
       });
+      await organizationAdmissionRuntime(agent.runtime)?.journal.close();
     } finally {
       if (previousUrl === undefined) delete process.env['ORGANIZATION_NODE_URL']; else process.env['ORGANIZATION_NODE_URL'] = previousUrl;
       if (previousSession === undefined) delete process.env['ORGANIZATION_NODE_SESSION']; else process.env['ORGANIZATION_NODE_SESSION'] = previousSession;
       if (previousEvidenceKey === undefined) delete process.env['ORGANIZATION_NODE_EVIDENCE_KEY']; else process.env['ORGANIZATION_NODE_EVIDENCE_KEY'] = previousEvidenceKey;
+    }
+  });
+
+  it('wires IM, Organization Node task events, and scans through one production admission composition', async () => {
+    const previousOrganization = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'];
+    process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = 'org-cli-a';
+    try {
+      const config = fourAppConfig(dir);
+      config.apps.im_proxy.enabled = true;
+      config.apps.organization_assistant = { enabled: true };
+      const agent = await launch(config);
+      expect(organizationAdmissionRuntime(agent.runtime)).toBeDefined();
+      await expect(agent.operations.invoke_command('im_proxy.admit_objective_trigger', {
+        delivery_dedupe_key: 'im-cli-1', object_ref: 'opaque-task-cli', source_revision: 1,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      const taskEvent = await agent.operations.invoke_command('organization_assistant.admit_task_event', {
+        delivery_dedupe_key: 'event-cli-2', object_ref: 'opaque-task-cli', source_revision: 2,
+      }, { invoker: 'app' });
+      expect(taskEvent).toEqual({ ok: true, data: { admitted: true } });
+      await expect(agent.operations.invoke_command('organization_assistant.admit_scheduled_scan', {
+        delivery_dedupe_key: 'scan-cli-3', object_ref: 'opaque-task-cli', source_revision: 3,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      const journal = organizationAdmissionRuntime(agent.runtime)!.journal;
+      expect(Object.keys(journal.state.objectives)).toHaveLength(1);
+      expect(Object.keys(journal.state.triggers)).toHaveLength(3);
+      expect(journal.state.objectives[Object.keys(journal.state.objectives)[0]!]!.completion.requirements[0]!.minimum_source_revision).toBe(3);
+      await journal.close();
+    } finally {
+      if (previousOrganization === undefined) delete process.env['ORGANIZATION_NODE_ORGANIZATION_ID']; else process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = previousOrganization;
     }
   });
 });

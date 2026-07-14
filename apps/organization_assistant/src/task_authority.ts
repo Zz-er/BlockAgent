@@ -12,6 +12,7 @@ import type {
 import type {
   CommandReceipt, ObjectiveAdmissionPort, ObjectiveAdmissionReceipt, ObjectiveAdmissionV1,
 } from '@block-agent/core/runtime/execution_contract.js';
+import { managedRequestDigest } from '@block-agent/core/app/managed.js';
 import type { EvidenceVerifierPolicyV1 } from '@block-agent/execution/evidence_authority.js';
 
 const require = createRequire(import.meta.url);
@@ -87,26 +88,41 @@ export interface OrganizationTaskEvidence {
 export class DurableOrganizationTaskAuthority {
   readonly #db: DatabaseSyncType;
   readonly #evidenceKey: Buffer;
-  readonly #mutate: (input: Readonly<{ authentication: OrganizationTaskAuthentication; request: ManagedExternalDispatch }>) => Promise<OrganizationTaskMutationResult>;
+  readonly #mutate: (input: Readonly<{ authentication: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>; request: ManagedExternalDispatch; signal: AbortSignal }>) => Promise<OrganizationTaskMutationResult>;
+  readonly #reconcile: ((input: Readonly<{ authentication: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>; request: ManagedExternalDispatch; signal: AbortSignal }>) => Promise<OrganizationTaskMutationResult | undefined>) | undefined;
   readonly #timeoutMs: number;
+  readonly #leaseMs: number;
+  readonly #ownerId: string;
   readonly #now: () => string;
+  readonly #faultHook: ((point: 'after_reservation') => Promise<void>) | undefined;
   constructor(options: {
-    readonly dir: string; readonly evidence_key: Uint8Array; readonly remote_timeout_ms?: number; readonly now?: () => string;
-    readonly mutate: (input: Readonly<{ authentication: OrganizationTaskAuthentication; request: ManagedExternalDispatch }>) => Promise<OrganizationTaskMutationResult>;
+    readonly dir: string; readonly evidence_key: Uint8Array; readonly remote_timeout_ms?: number; readonly lease_ms?: number; readonly owner_id?: string; readonly now?: () => string;
+    readonly fault_hook?: (point: 'after_reservation') => Promise<void>;
+    readonly mutate: (input: Readonly<{ authentication: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>; request: ManagedExternalDispatch; signal: AbortSignal }>) => Promise<OrganizationTaskMutationResult>;
+    readonly reconcile?: (input: Readonly<{ authentication: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>; request: ManagedExternalDispatch; signal: AbortSignal }>) => Promise<OrganizationTaskMutationResult | undefined>;
   }) {
     required(options.dir, 'Organization Node authority dir');
     if (options.evidence_key.byteLength !== 32) throw new Error('Organization Node evidence_key must be 32 bytes');
     this.#timeoutMs = options.remote_timeout_ms ?? 10_000;
     if (!Number.isSafeInteger(this.#timeoutMs) || this.#timeoutMs < 1) throw new Error('Organization Node remote_timeout_ms must be positive');
-    this.#evidenceKey = Buffer.from(options.evidence_key); this.#mutate = options.mutate; this.#now = options.now ?? (() => new Date().toISOString());
+    this.#leaseMs = options.lease_ms ?? Math.max(this.#timeoutMs * 2, 1_000);
+    if (!Number.isSafeInteger(this.#leaseMs) || this.#leaseMs < this.#timeoutMs) throw new Error('Organization Node lease_ms must cover remote_timeout_ms');
+    this.#ownerId = options.owner_id ?? `worker-${randomId()}`; opaque(this.#ownerId, 'Organization Node owner_id');
+    this.#evidenceKey = Buffer.from(options.evidence_key); this.#mutate = options.mutate; this.#reconcile = options.reconcile; this.#now = options.now ?? (() => new Date().toISOString()); this.#faultHook = options.fault_hook;
     mkdirSync(options.dir, { recursive: true }); this.#db = new DatabaseSync(join(options.dir, 'organization-task-authority-v1.db'));
     this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS organization_task_mutations_v1 (
         organization_id TEXT NOT NULL, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
         call_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('pending','receipt')), receipt_json TEXT,
+        request_json TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL CHECK(state IN ('pending','receipt')), receipt_json TEXT,
+        claim_owner TEXT, claim_until_ms INTEGER,
         PRIMARY KEY(organization_id,scope,idempotency_key)
       ) STRICT;`);
+    const columns = new Set((this.#db.prepare('PRAGMA table_info(organization_task_mutations_v1)').all() as Record<string, unknown>[]).map((row) => String(row.name)));
+    if (!columns.has('request_json')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN request_json TEXT');
+    if (!columns.has('attempt_count')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('claim_owner')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_owner TEXT');
+    if (!columns.has('claim_until_ms')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_until_ms INTEGER');
   }
   close(): void { this.#db.close(); }
   inspect(authentication: OrganizationTaskAuthentication, idempotency_key: string): Readonly<{ state: 'pending' | 'receipt'; call_id: string; request_sha256: string }> | undefined {
@@ -119,14 +135,17 @@ export class DurableOrganizationTaskAuthority {
     validateAuthentication(authentication); validateDispatch(request, this.#now());
     const binding = bindingDigest(authentication, request); const current = this.#reserve(authentication, request, binding);
     if (current !== undefined) return current;
-    let result: OrganizationTaskMutationResult;
-    try { result = await timeout(this.#timeoutMs, () => this.#mutate({ authentication: freeze(authentication), request: freeze(request) })); }
-    catch (error) {
-      if (error instanceof TimeoutError) throw new Error('Organization Node task mutation timed out');
-      return this.#commitRejected(authentication, request, binding);
-    }
-    validateMutationResult(result);
-    return this.#commitSucceeded(authentication, request, binding, result);
+    await this.#faultHook?.('after_reservation');
+    const outcome = await this.#drain(authentication.organization_id, authentication.scope, request.idempotency_key);
+    return outcome ?? pending(request);
+  }
+
+  /** Process one durable reservation. Safe for concurrent workers and crash recovery. */
+  async drain_once(): Promise<boolean> {
+    const claim = this.#claim();
+    if (claim === undefined) return false;
+    await this.#executeClaim(claim);
+    return true;
   }
 
   async status(authentication: OrganizationTaskAuthentication, request: ManagedExternalStatus): Promise<ManagedAdapterStatusOutcome> {
@@ -142,8 +161,8 @@ export class DurableOrganizationTaskAuthority {
     try {
       const current = this.#select(authentication, request.idempotency_key);
       if (current !== undefined) { this.#db.exec('COMMIT'); return current.binding_sha256 === digest ? (current.state === 'pending' ? pending(request) : receiptOutcome(request, current.receipt_json!)) : conflict(current, request); }
-      this.#db.prepare(`INSERT INTO organization_task_mutations_v1(organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,state)
-        VALUES(?,?,?,?,?,?, 'pending')`).run(authentication.organization_id, authentication.scope, request.idempotency_key, request.call_id, request.request_sha256, digest);
+      this.#db.prepare(`INSERT INTO organization_task_mutations_v1(organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,request_json,state)
+        VALUES(?,?,?,?,?,?,?, 'pending')`).run(authentication.organization_id, authentication.scope, request.idempotency_key, request.call_id, request.request_sha256, digest, JSON.stringify(freeze(request)));
       this.#db.exec('COMMIT'); return undefined;
     } catch (error) { rollback(this.#db); throw error; }
   }
@@ -168,17 +187,71 @@ export class DurableOrganizationTaskAuthority {
       const current = this.#select(authentication, request.idempotency_key);
       if (current === undefined) throw new Error('Organization Node reservation disappeared');
       if (current.state === 'receipt') { this.#db.exec('COMMIT'); return receiptOutcome(request, current.receipt_json!); }
-      this.#db.prepare(`UPDATE organization_task_mutations_v1 SET state='receipt', receipt_json=?
+      this.#db.prepare(`UPDATE organization_task_mutations_v1 SET state='receipt', receipt_json=?, claim_owner=NULL, claim_until_ms=NULL
         WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending'`).run(serialized, authentication.organization_id, authentication.scope, request.idempotency_key);
       this.#db.exec('COMMIT'); return receiptOutcome(request, serialized);
     } catch (error) { rollback(this.#db); throw error; }
   }
   #select(authentication: OrganizationTaskAuthentication, idempotencyKey: string): StoredRow | undefined {
-    const row = this.#db.prepare(`SELECT call_id,request_sha256,binding_sha256,state,receipt_json FROM organization_task_mutations_v1
+    const row = this.#db.prepare(`SELECT organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,request_json,attempt_count,state,receipt_json,claim_owner,claim_until_ms FROM organization_task_mutations_v1
       WHERE organization_id=? AND scope=? AND idempotency_key=?`).get(authentication.organization_id, authentication.scope, idempotencyKey) as Record<string, unknown> | undefined;
     if (row === undefined) return undefined;
-    const base = { call_id: String(row.call_id), request_sha256: String(row.request_sha256), binding_sha256: String(row.binding_sha256), state: String(row.state) as 'pending' | 'receipt' };
+    const base = { organization_id: String(row.organization_id), scope: String(row.scope), idempotency_key: String(row.idempotency_key), call_id: String(row.call_id), request_sha256: String(row.request_sha256), binding_sha256: String(row.binding_sha256), request_json: String(row.request_json), attempt_count: Number(row.attempt_count), state: String(row.state) as 'pending' | 'receipt', ...(row.claim_owner === null ? {} : { claim_owner: String(row.claim_owner) }), ...(row.claim_until_ms === null ? {} : { claim_until_ms: Number(row.claim_until_ms) }) };
     return row.receipt_json === null ? base : { ...base, receipt_json: String(row.receipt_json) };
+  }
+
+  async #drain(organizationId: string, scope: string, idempotencyKey: string): Promise<ManagedAdapterDispatchOutcome | undefined> {
+    const claim = this.#claim(organizationId, scope, idempotencyKey);
+    return claim === undefined ? undefined : await this.#executeClaim(claim);
+  }
+  #claim(organizationId?: string, scope?: string, idempotencyKey?: string): StoredRow | undefined {
+    const now = Date.parse(this.#now()); if (!Number.isFinite(now)) throw new Error('Organization Node clock is invalid');
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const scoped = organizationId !== undefined && scope !== undefined && idempotencyKey !== undefined;
+      const query = !scoped
+        ? `SELECT organization_id,scope,idempotency_key FROM organization_task_mutations_v1 WHERE state='pending' AND (claim_until_ms IS NULL OR claim_until_ms<=?) ORDER BY rowid LIMIT 1`
+        : `SELECT organization_id,scope,idempotency_key FROM organization_task_mutations_v1 WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND (claim_until_ms IS NULL OR claim_until_ms<=?)`;
+      const selected = (!scoped ? this.#db.prepare(query).get(now) : this.#db.prepare(query).get(organizationId, scope, idempotencyKey, now)) as Record<string, unknown> | undefined;
+      if (selected === undefined) { this.#db.exec('COMMIT'); return undefined; }
+      const selectedOrganization = String(selected.organization_id); const selectedScope = String(selected.scope); const selectedKey = String(selected.idempotency_key);
+      this.#db.prepare(`UPDATE organization_task_mutations_v1 SET claim_owner=?,claim_until_ms=?,attempt_count=attempt_count+1 WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND (claim_until_ms IS NULL OR claim_until_ms<=?)`).run(this.#ownerId, now + this.#leaseMs, selectedOrganization, selectedScope, selectedKey, now);
+      const row = this.#select({ organization_id: selectedOrganization, scope: selectedScope, session_id: 'recovery' }, selectedKey);
+      this.#db.exec('COMMIT'); return row?.claim_owner === this.#ownerId ? row : undefined;
+    } catch (error) { rollback(this.#db); throw error; }
+  }
+  async #executeClaim(row: StoredRow): Promise<ManagedAdapterDispatchOutcome> {
+    const request = parseStoredRequest(row.request_json, this.#now());
+    if (managedRequestDigest('organization_assistant.task_mutate', request.args, request.envelope) !== row.request_sha256
+        || bindingDigest({ organization_id: row.organization_id, scope: row.scope }, request) !== row.binding_sha256) {
+      this.#release(row); throw new Error('Organization Node durable request binding is invalid');
+    }
+    const controller = new AbortController();
+    try {
+      if (row.attempt_count > 1) {
+        if (this.#reconcile === undefined) {
+          this.#release(row);
+          throw new Error('Organization Node pending task mutation requires domain reconciliation');
+        }
+        const recovered = await timeout(this.#timeoutMs, () => this.#reconcile!({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal }), controller);
+        if (recovered === undefined) {
+          this.#release(row);
+          return pending(request);
+        }
+        validateMutationResult(recovered);
+        return this.#commitSucceeded({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, recovered);
+      }
+      const result = await timeout(this.#timeoutMs, () => this.#mutate({ authentication: freeze({ organization_id: row.organization_id, scope: row.scope }), request: freeze(request), signal: controller.signal }), controller);
+      validateMutationResult(result);
+      return this.#commitSucceeded({ organization_id: row.organization_id, scope: row.scope, session_id: 'recovery' }, request, row.binding_sha256, result);
+    } catch (error) {
+      controller.abort(); this.#release(row);
+      if (error instanceof TimeoutError) throw new Error('Organization Node task mutation timed out');
+      throw error;
+    }
+  }
+  #release(row: StoredRow): void {
+    this.#db.prepare(`UPDATE organization_task_mutations_v1 SET claim_owner=NULL,claim_until_ms=NULL WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND claim_owner=?`).run(row.organization_id, row.scope, row.idempotency_key, this.#ownerId);
   }
 }
 
@@ -186,12 +259,15 @@ export class DurableOrganizationTaskAuthority {
 export function createOrganizationTaskHttpHandler(options: {
   readonly authority: DurableOrganizationTaskAuthority;
   readonly authenticate: (request: IncomingMessage) => Promise<OrganizationTaskAuthentication | undefined>;
+  readonly authentication_timeout_ms?: number;
   readonly max_body_bytes?: number;
 }): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
   const limit = options.max_body_bytes ?? 64 * 1024;
+  const authTimeout = options.authentication_timeout_ms ?? 5_000;
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Organization Node max_body_bytes must be positive');
+  if (!Number.isSafeInteger(authTimeout) || authTimeout < 1) throw new Error('Organization Node authentication_timeout_ms must be positive');
   return async (request, response) => {
-    const authentication = await options.authenticate(request).catch(() => undefined);
+    const authentication = await timeout(authTimeout, () => options.authenticate(request)).catch(() => undefined);
     if (authentication === undefined) return void writeHttp(response, 401, { code: 'authentication_failed' });
     try {
       const url = new URL(request.url ?? '/', 'http://organization-node.local');
@@ -208,7 +284,11 @@ export function createOrganizationTaskHttpHandler(options: {
   };
 }
 
-interface StoredRow { readonly call_id: string; readonly request_sha256: string; readonly binding_sha256: string; readonly state: 'pending' | 'receipt'; readonly receipt_json?: string }
+interface StoredRow {
+  readonly organization_id: string; readonly scope: string; readonly idempotency_key: string;
+  readonly call_id: string; readonly request_sha256: string; readonly binding_sha256: string; readonly request_json: string; readonly attempt_count: number;
+  readonly state: 'pending' | 'receipt'; readonly receipt_json?: string; readonly claim_owner?: string; readonly claim_until_ms?: number;
+}
 
 /** Kernel-facing client. It accepts only authenticated Organization Node attestations and stores an opaque projection. */
 export class OrganizationTaskAuthority implements ManagedExternalAdapter {
@@ -227,6 +307,8 @@ export function organizationTaskPolicyCatalogEntry(authority: OrganizationTaskAu
 }
 
 /** Evidence policy for receipts already authenticated at the Organization Node boundary. */
+export const ORGANIZATION_NODE_ISSUER = 'organization-node';
+
 export function organizationTaskEvidencePolicy(): EvidenceVerifierPolicyV1 {
   return {
     completion_kinds: ['task_terminal'], progress_kinds: [],
@@ -238,18 +320,23 @@ export function organizationTaskEvidencePolicy(): EvidenceVerifierPolicyV1 {
       if (receipt === undefined || provenance.receipt_id !== receipt.command_receipt_event_id
           || receipt.command.name !== 'organization_assistant.task_mutate' || receipt.receipt.kind !== 'succeeded') return undefined;
       const result = receipt.receipt.result;
-      if (!plain(result) || !exact(result, ['kind', 'authority', 'organization_id', 'object_ref', 'terminal_state', 'source_revision', 'receipt_id', 'request_sha256', 'objective_id', 'run_id', 'call_id', 'provenance'])
-          || result.kind !== 'organization_task_terminal' || result.authority !== 'organization-node'
+      if (!plain(result) || !exact(result, ['kind', 'authority', 'organization_id', 'scope', 'object_ref', 'terminal_state', 'source_revision', 'receipt_id', 'request_sha256', 'binding_sha256', 'objective_id', 'run_id', 'call_id', 'provenance'])
+          || result.kind !== 'organization_task_terminal' || result.authority !== ORGANIZATION_NODE_ISSUER
           || result.provenance !== 'authenticated_organization_node' || result.objective_id !== receipt.envelope.objective_id
           || result.run_id !== receipt.envelope.run_id || result.call_id !== receipt.envelope.call_id
-          || !opaqueValue(result.organization_id) || !opaqueValue(result.object_ref) || !opaqueValue(result.terminal_state)
-          || !opaqueValue(result.receipt_id) || !sha(result.request_sha256) || !Number.isSafeInteger(result.source_revision) || result.source_revision < 1) return undefined;
+          || !opaqueValue(result.organization_id) || !opaqueValue(result.scope) || !opaqueValue(result.object_ref) || !opaqueValue(result.terminal_state)
+          || !opaqueValue(result.receipt_id) || !sha(result.request_sha256) || !sha(result.binding_sha256) || !Number.isSafeInteger(result.source_revision) || result.source_revision < 1) return undefined;
+      if (managedRequestDigest(receipt.command.name, receipt.command.args, receipt.envelope) !== result.request_sha256
+          || bindingDigest({ organization_id: result.organization_id, scope: result.scope }, {
+            call_id: receipt.envelope.call_id, idempotency_key: receipt.envelope.idempotency_key,
+            request_sha256: result.request_sha256, args: receipt.command.args, envelope: receipt.envelope,
+          }) !== result.binding_sha256) return undefined;
       const objective = state.objectives[receipt.envelope.objective_id];
       if (objective === undefined || objective.subject.authority !== result.authority
           || objective.subject.object_type !== 'task' || objective.subject.object_id !== result.object_ref
           || objective.subject.organization_id !== result.organization_id
           || result.source_revision < objective.admitted_source_revision) return undefined;
-      const fingerprint_sha256 = createHash('sha256').update(stable({ receipt_id: result.receipt_id, request_sha256: result.request_sha256, objective_id: result.objective_id, run_id: result.run_id, call_id: result.call_id }), 'utf8').digest('hex');
+      const fingerprint_sha256 = createHash('sha256').update(stable({ receipt_id: result.receipt_id, request_sha256: result.request_sha256, binding_sha256: result.binding_sha256, objective_id: result.objective_id, run_id: result.run_id, call_id: result.call_id }), 'utf8').digest('hex');
       return {
         version: 1, resolver_id: 'organization-node-task-receipt', resolver_version: 1,
         resolver_semantics_sha256: '9'.repeat(64), event_id: provenance.event_id, journal_seq: provenance.journal_seq,
@@ -298,7 +385,7 @@ function normalizeReceipt(value: unknown, request: ManagedExternalDispatch | Man
   if (value.kind === 'rejected' && exact(value, ['kind', 'call_id', 'error']) && value.error === 'Organization Node task mutation rejected') return { kind: 'rejected', call_id: request.call_id, error: value.error };
   if (value.kind !== 'succeeded' || !exact(value, ['kind', 'call_id', 'result'])) throw new Error('Organization Node keyed mutation response is malformed');
   const evidence = value.result; if (!validEvidence(evidence, request, key)) throw new Error('Organization Node keyed mutation response is malformed');
-  return { kind: 'succeeded', call_id: request.call_id, result: freeze({ kind: 'organization_task_terminal', authority: evidence.authority, organization_id: evidence.organization_id, object_ref: evidence.object_ref, terminal_state: evidence.terminal_state, source_revision: evidence.source_revision, receipt_id: evidence.receipt_id, request_sha256: evidence.request_sha256, objective_id: evidence.objective_id, run_id: evidence.run_id, call_id: evidence.call_id, provenance: 'authenticated_organization_node' }) };
+  return { kind: 'succeeded', call_id: request.call_id, result: freeze({ kind: 'organization_task_terminal', authority: evidence.authority, organization_id: evidence.organization_id, scope: evidence.scope, object_ref: evidence.object_ref, terminal_state: evidence.terminal_state, source_revision: evidence.source_revision, receipt_id: evidence.receipt_id, request_sha256: evidence.request_sha256, binding_sha256: evidence.binding_sha256, objective_id: evidence.objective_id, run_id: evidence.run_id, call_id: evidence.call_id, provenance: 'authenticated_organization_node' }) };
 }
 function validEvidence(value: unknown, request: ManagedExternalDispatch | ManagedExternalStatus, key: Buffer): value is OrganizationTaskEvidence {
   if (!plain(value) || !exact(value, ['authority', 'organization_id', 'scope', 'object_ref', 'terminal_state', 'source_revision', 'receipt_id', 'objective_id', 'run_id', 'call_id', 'request_sha256', 'binding_sha256', 'attestation_sha256']) || value.authority !== 'organization-node' || !opaqueValue(value.organization_id) || !opaqueValue(value.scope) || !opaqueValue(value.object_ref) || !opaqueValue(value.terminal_state) || !Number.isSafeInteger(value.source_revision) || value.source_revision < 0 || !opaqueValue(value.receipt_id) || !opaqueValue(value.objective_id) || !opaqueValue(value.run_id) || value.call_id !== request.call_id || value.request_sha256 !== request.request_sha256 || !sha(value.binding_sha256) || !sha(value.attestation_sha256)) return false;
@@ -311,11 +398,11 @@ function conflict(row: StoredRow, request: ManagedExternalStatus | ManagedExtern
 
 function validateAdmission(input: OrganizationAdmissionInput): void { if (!['im_trigger', 'task_event', 'scheduled_scan'].includes(input.source)) throw new Error('Organization admission source is invalid'); required(input.delivery_dedupe_key, 'Organization admission delivery_dedupe_key'); opaque(input.object_ref, 'Organization admission object_ref'); if (!Number.isSafeInteger(input.source_revision) || input.source_revision < 0) throw new Error('Organization admission source_revision is invalid'); if (input.delivery_binding_ref !== undefined) required(input.delivery_binding_ref, 'Organization admission delivery_binding_ref'); }
 function validateAuthentication(value: OrganizationTaskAuthentication): void { opaque(value.organization_id, 'Organization Node organization_id'); opaque(value.scope, 'Organization Node scope'); opaque(value.session_id, 'Organization Node session_id'); }
-function validateDispatch(value: ManagedExternalDispatch, now: string): void { validateStatus(value); validateMutationArgs(value.args); if (!plain(value.envelope) || value.envelope.call_id !== value.call_id || value.envelope.idempotency_key !== value.idempotency_key || !opaqueValue(value.envelope.objective_id) || !opaqueValue(value.envelope.run_id) || !opaqueValue(value.envelope.turn_id) || !opaqueValue(value.envelope.fence_token) || !Number.isSafeInteger(value.envelope.attempt) || value.envelope.attempt < 1 || new Date(value.envelope.deadline_at).toISOString() !== value.envelope.deadline_at || Date.parse(value.envelope.deadline_at) <= Date.parse(now)) throw new Error('Organization Node keyed task request is invalid or expired'); }
+function validateDispatch(value: ManagedExternalDispatch, now: string): void { validateStatus(value); validateMutationArgs(value.args); if (!plain(value.envelope) || value.envelope.call_id !== value.call_id || value.envelope.idempotency_key !== value.idempotency_key || !opaqueValue(value.envelope.objective_id) || !opaqueValue(value.envelope.run_id) || !opaqueValue(value.envelope.turn_id) || !opaqueValue(value.envelope.fence_token) || !Number.isSafeInteger(value.envelope.attempt) || value.envelope.attempt < 1 || new Date(value.envelope.deadline_at).toISOString() !== value.envelope.deadline_at || Date.parse(value.envelope.deadline_at) <= Date.parse(now) || managedRequestDigest('organization_assistant.task_mutate', value.args, value.envelope) !== value.request_sha256) throw new Error('Organization Node keyed task request is invalid or expired'); }
 function validateStatus(value: ManagedExternalStatus): void { if (!opaqueValue(value.call_id) || !opaqueValue(value.idempotency_key) || !sha(value.request_sha256)) throw new Error('Organization Node keyed task binding is invalid'); }
 function validateMutationArgs(value: unknown): void { if (!plain(value)) throw new Error('Organization Node task mutation must be a normalized object'); const allowed = new Set(['operation', 'task_ref', 'mutation_ref', 'terminal_state']); const operations = new Set(['add', 'assign', 'update', 'complete', 'cancel']); const terminalStates = new Set(['open', 'assigned', 'updated', 'done', 'completed', 'cancelled']); if (!Object.keys(value).every((key) => allowed.has(key)) || !operations.has(value.operation) || !opaqueValue(value.task_ref) || !terminalStates.has(value.terminal_state)) throw new Error('Organization Node task mutation must contain only normalized opaque references'); for (const key of ['mutation_ref'] as const) if (value[key] !== undefined && !opaqueValue(value[key])) throw new Error('Organization Node task mutation must contain only normalized opaque references'); }
 function validateMutationResult(value: OrganizationTaskMutationResult): void { if (!plain(value) || !opaqueValue(value.receipt_id) || !Number.isSafeInteger(value.source_revision) || value.source_revision < 0) throw new Error('Organization Node task mutation result is invalid'); }
-function bindingDigest(auth: OrganizationTaskAuthentication, request: ManagedExternalDispatch): string { return digest({ version: 1, organization_id: auth.organization_id, scope: auth.scope, call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256, args: request.args, envelope: request.envelope }); }
+function bindingDigest(auth: Pick<OrganizationTaskAuthentication, 'organization_id' | 'scope'>, request: ManagedExternalDispatch): string { return digest({ version: 1, organization_id: auth.organization_id, scope: auth.scope, call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256, args: request.args, envelope: request.envelope }); }
 function attest(key: Buffer, value: Omit<OrganizationTaskEvidence, 'attestation_sha256'> | OrganizationTaskEvidence): string { return createHmac('sha256', key).update(stable(value), 'utf8').digest('hex'); }
 function digest(value: unknown): string { return createHmac('sha256', 'organization-node-binding-v1').update(stable(value), 'utf8').digest('hex'); }
 function stable(value: unknown): string { if (value === null || typeof value !== 'object') return JSON.stringify(value); if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`; const record = value as Record<string, unknown>; return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stable(record[key])}`).join(',')}}`; }
@@ -331,7 +418,18 @@ function freeze<T>(value: T): T { return Object.freeze(value); }
 function safeEqual(left: string, right: string): boolean { const a = Buffer.from(left, 'hex'); const b = Buffer.from(right, 'hex'); return a.byteLength === b.byteLength && timingSafeEqual(a, b); }
 function rollback(db: DatabaseSyncType): void { try { db.exec('ROLLBACK'); } catch { /* no transaction */ } }
 class TimeoutError extends Error {}
-async function timeout<T>(milliseconds: number, task: () => Promise<T>): Promise<T> { return await Promise.race([task(), new Promise<T>((_resolve, reject) => setTimeout(() => reject(new TimeoutError()), milliseconds))]); }
+async function timeout<T>(milliseconds: number, task: () => Promise<T>, controller?: AbortController): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([task(), new Promise<T>((_resolve, reject) => { timer = setTimeout(() => { controller?.abort(); reject(new TimeoutError()); }, milliseconds); })]);
+  } finally { if (timer !== undefined) clearTimeout(timer); }
+}
+function parseStoredRequest(value: string, now: string): ManagedExternalDispatch {
+  const parsed = JSON.parse(value) as ManagedExternalDispatch;
+  validateDispatch(parsed, now);
+  return parsed;
+}
+function randomId(): string { return createHash('sha256').update(`${process.pid}:${Date.now()}:${Math.random()}`).digest('hex').slice(0, 24); }
 async function readJson(request: IncomingMessage, limit: number): Promise<unknown> {
   const chunks: Buffer[] = []; let size = 0;
   for await (const chunk of request) { const bytes = Buffer.from(chunk); size += bytes.byteLength; if (size > limit) throw new Error('request body too large'); chunks.push(bytes); }

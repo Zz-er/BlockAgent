@@ -111,7 +111,7 @@ export async function executeManagedCommand(
 
   const adapter = record.external_adapter;
   if (!adapter) throw new Error(`managed adapter unavailable: ${record.full_name}`);
-  const request_sha256 = requestDigest(record.full_name, args, envelope);
+  const request_sha256 = managedRequestDigest(record.full_name, args, envelope);
   const request = cloneFrozen({
     call_id: envelope.call_id,
     idempotency_key: envelope.idempotency_key,
@@ -158,7 +158,7 @@ export async function reconcileManagedCommand(
   const request = cloneFrozen({
     call_id: envelope.call_id,
     idempotency_key: envelope.idempotency_key,
-    request_sha256: requestDigest(record.full_name, args, envelope),
+    request_sha256: managedRequestDigest(record.full_name, args, envelope),
   }, 'managed status request') as ManagedExternalBinding;
   let raw: ManagedAdapterStatusOutcome;
   try {
@@ -244,7 +244,8 @@ function cloneEnvelope(value: InvocationEnvelopeV1): InvocationEnvelopeV1 {
   return cloneFrozen(value, 'InvocationEnvelopeV1') as InvocationEnvelopeV1;
 }
 
-function requestDigest(full_name: string, args: unknown, envelope: InvocationEnvelopeV1): string {
+/** Stable keyed-adapter digest over the durable managed command and invocation binding. */
+export function managedRequestDigest(full_name: string, args: unknown, envelope: InvocationEnvelopeV1): string {
   // attempt is transport metadata. The durable call binding remains stable across redispatch.
   const request = {
     version: 1,

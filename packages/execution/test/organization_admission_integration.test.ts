@@ -17,7 +17,7 @@ import {
   DurableOrganizationTaskAuthority, OrganizationAdmissionAdapter, OrganizationAdmissionComposition,
   OrganizationTaskAuthority, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry,
 } from '@block-agent/app-organization_assistant/task_authority.js';
-import { CompletionGate } from '../src/completion.js';
+import { CompletionEvidenceAttestor, CompletionGate } from '../src/completion.js';
 import { createEvidenceAttestationAuthority, issueEvidenceVerifierHandle, resolveVerifierSource } from '../src/evidence_authority.js';
 import { ExecutionJournal } from '../src/journal.js';
 import { createNodeJournalIo, JsonlExecutionJournal } from '../src/jsonl_journal.js';
@@ -50,6 +50,7 @@ class OrganizationKernelPort implements ExecutionPort {
   ) { this.managed = snapshotManagedCatalogEntry(organizationTaskPolicyCatalogEntry(authority)); }
   async generate_turn(input: GenerateTurnInput): Promise<ProposedTurn> {
     await input.commit_context?.({ version: 1, run_id: input.run_id, turn_id: input.turn_id, content_sha256: 'a'.repeat(64), content_bytes: 1, projection_sha256: 'b'.repeat(64), storage: 'deferred_blob_v1' });
+    if (input.turn_id.endsWith('turn-2')) return { kind: 'calls', turn_id: input.turn_id, calls: [], telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
     return { kind: 'calls', turn_id: input.turn_id, calls: [{ id: 'call-1', name: 'organization_assistant.task_mutate', args: { operation: 'complete', task_ref: 'opaque-task-a', terminal_state: 'done' } }], telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
   }
   async describe_command(): Promise<ManagedCommandDeclaration> { return EXTERNAL; }
@@ -64,7 +65,7 @@ async function runtime(path: string, client: OrganizationTaskAuthority, fault_ho
   let id = 0; const instance = randomUUID(); const next = (kind = 'id') => `${kind}-${instance}-${++id}`;
   const observation = createObservationAppendAuthority({ managed_declarations: { 'organization_assistant.task_mutate': EXTERNAL } });
   const authority = createKernelExecutionAuthority({ authority_id: 'kernel', authority_version: 1, semantics_sha256: '8'.repeat(64) });
-  const evidence = createEvidenceAttestationAuthority({ authority_id: 'evidence', authority_version: 1, semantics_sha256: '7'.repeat(64), accepted_history: [], verifiers: { organization: organizationTaskEvidencePolicy() } });
+  const evidence = createEvidenceAttestationAuthority({ authority_id: 'evidence', authority_version: 1, semantics_sha256: '7'.repeat(64), accepted_history: [], verifiers: { 'organization-node': organizationTaskEvidencePolicy() } });
   const baseIo = createNodeJournalIo();
   const journal = await JsonlExecutionJournal.open(path, { journal_id: 'org-kernel-journal', create_id: next, io: { ...baseIo, syncDirectory: async (directory) => { try { await baseIo.syncDirectory(directory); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error; } } }, observation_authority: observation, kernel_authority: authority, evidence_authority: evidence });
   const trigger = Object.values(journal.state.triggers)[0];
@@ -72,7 +73,8 @@ async function runtime(path: string, client: OrganizationTaskAuthority, fault_ho
   const committer = new DurableObservationCommitter({ journal, authority: observation, create_event_id: () => next('receipt') });
   const port = new OrganizationKernelPort(client, committer);
   const kernel = new ExecutionKernel({ journal, outcome_handle: issueKernelOutcomeHandle(authority), command_handle: issueKernelCommandHandle(authority), control_handle: issueKernelControlHandle(authority), recovery_handle: issueKernelRecoveryHandle(authority), terminal_handle: issueKernelTerminalHandle(authority), turn_handle: issueKernelTurnFinishHandle(authority), blocker_handle: issueKernelBlockerProjectionHandle(authority), progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(authority), create_event_id: () => next('progress') }), completion_gate: new CompletionGate(journal), create_id: next, now: () => '2026-07-14T00:00:00.000Z', limits: { max_turns: 2, max_commands: 2, deadline_ms: 60_000 }, ...(fault_hook === undefined ? {} : { fault_hook }) });
-  return { journal, kernel, port, admitted, evidence };
+  const completion_attestor = new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, 'organization-node'), create_event_id: () => next('evidence') });
+  return { journal, kernel, port, admitted, evidence, completion_attestor };
 }
 
 describe('Organization Node execution integration', () => {
@@ -101,12 +103,15 @@ describe('Organization Node execution integration', () => {
     const reopenedService = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => { throw new Error('remote mutation must not be repeated'); } });
     const remote = reopenedService.inspect({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, key)!;
     expect(remote).toMatchObject({ state: 'receipt' });
-    const reopenedClient = new OrganizationTaskAuthority({ transport: { mutate: (request) => reopenedService.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => reopenedService.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    let reopenedMutate = 0; let reopenedStatus = 0;
+    const reopenedClient = new OrganizationTaskAuthority({ transport: { mutate: (request) => { reopenedMutate += 1; return reopenedService.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request); }, status: (request) => { reopenedStatus += 1; return reopenedService.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request); } }, evidence_key: evidenceKey });
     const recovered = await runtime(path, reopenedClient);
     await expect(reopenedClient.status({ call_id: remote.call_id, idempotency_key: key, request_sha256: remote.request_sha256 })).resolves.toMatchObject({ kind: 'receipt' });
     const runId = Object.values(recovered.journal.state.objectives)[0]!.active_run_id!;
     await recovered.kernel.reconcile({ version: 1, run_id: runId, request_id: 'reconcile-remote-task' }, recovered.port);
     expect(mutations).toBe(1);
+    expect(reopenedMutate).toBe(0);
+    expect(reopenedStatus).toBeGreaterThan(0);
     expect(Object.keys(recovered.journal.state.command_receipts_by_call_id)).toContain('call-1');
     const committed = recovered.journal.state.command_receipts_by_call_id['call-1']!;
     expect(committed.receipt).toEqual({ kind: 'succeeded', call_id: 'call-1', result: expect.objectContaining({ kind: 'organization_task_terminal', receipt_id: 'opaque-r-1' }) });
@@ -114,14 +119,24 @@ describe('Organization Node execution integration', () => {
     expect(JSON.stringify(committed.receipt.result)).not.toContain('explicit-secret');
     expect(JSON.stringify(committed.receipt.result)).not.toContain('authority.internal');
     expect(JSON.stringify(committed.receipt.result)).not.toContain('nested-secret');
-    const source = resolveVerifierSource(issueEvidenceVerifierHandle(recovered.evidence, 'organization'), recovered.journal.state, { event_id: committed.command_receipt_event_id, journal_seq: committed.journal_seq, event_family: 'command.receipt_committed', receipt_id: committed.command_receipt_event_id });
+    const provenance = { event_id: committed.command_receipt_event_id, journal_seq: committed.journal_seq, event_family: 'command.receipt_committed', receipt_id: committed.command_receipt_event_id } as const;
+    const source = resolveVerifierSource(issueEvidenceVerifierHandle(recovered.evidence, 'organization-node'), recovered.journal.state, provenance);
     expect(source.source_revision).toBe(7);
+    await recovered.completion_attestor.attest({ version: 1, evidence_id: 'attested-org-terminal', objective_id: source.objective_id, run_id: source.run_id, requirement_id: 'organization-task-terminal', source: provenance });
+    await expect(recovered.kernel.complete_if_satisfied(runId)).resolves.toMatchObject({ stop_reason: 'completed' });
+    expect(recovered.journal.state.objectives[source.objective_id]!.state).toBe('completed');
     const tampered = structuredClone(recovered.journal.state);
     const tamperedResult = (tampered.command_receipts_by_call_id['call-1']!.receipt as { result: Record<string, unknown> }).result;
     tamperedResult.object_ref = 'opaque-other-task';
     expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
     tamperedResult.object_ref = 'opaque-task-a';
     tamperedResult.source_revision = 6;
+    expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
+    tamperedResult.source_revision = 7;
+    tamperedResult.request_sha256 = 'f'.repeat(64);
+    expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
+    tamperedResult.request_sha256 = (committed.receipt as { result: Record<string, unknown> }).result.request_sha256;
+    tamperedResult.binding_sha256 = 'e'.repeat(64);
     expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
     await recovered.journal.close();
     reopenedService.close();
