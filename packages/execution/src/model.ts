@@ -7,6 +7,7 @@ import type {
   InvocationEnvelopeV1,
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
+import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 
 export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 4 } as const;
 
@@ -1714,13 +1715,7 @@ function reduceCompletionEvidenceAttested(
   const requirement = objective.completion.requirements.find(
     (entry) => entry.requirement_id === evidence.requirement_id,
   );
-  if (requirement === undefined || requirement.kind !== evidence.kind
-      || !sameValue(requirement.subject, subject)
-      || evidence.source_revision < requirement.minimum_source_revision
-      || evidence.source_revision > objective.admitted_source_revision
-      || !requirement.trusted_issuers.includes(evidence.verifier_id as string)) {
-    throw new Error('completion evidence does not match live requirement');
-  }
+  if (requirement === undefined) throw new Error('completion evidence does not match live requirement');
   assertStrictKeys(
     evidence.attested_state,
     evidence.kind === 'delivery_receipt'
@@ -1743,13 +1738,19 @@ function reduceCompletionEvidenceAttested(
   }
   if (evidence.kind === 'delivery_receipt') {
     assertNonEmpty(evidence.attested_state.delivery_binding_ref, 'delivery binding');
-    const activeRun = ownRecordValue(state.runs, evidence.run_id as string)!;
-    if (objective.completion.delivery_binding_ref === undefined
-        || activeRun.delivery_binding_ref === undefined
-        || objective.completion.delivery_binding_ref !== activeRun.delivery_binding_ref
-        || evidence.attested_state.delivery_binding_ref !== activeRun.delivery_binding_ref) {
-      throw new Error('delivery evidence binding does not match live contract and active Run');
-    }
+  }
+  const activeRun = ownRecordValue(state.runs, evidence.run_id as string)!;
+  const normalizedEvidence = immutableClone(evidence as unknown as AttestedEvidenceV1);
+  if (!matchesCompletionRequirementMechanically({
+    evidence: normalizedEvidence,
+    requirement,
+    objective_subject: objective.subject,
+    admitted_source_revision: objective.admitted_source_revision,
+    active_run_id: objective.active_run_id,
+    contract_delivery_binding_ref: objective.completion.delivery_binding_ref,
+    run_delivery_binding_ref: activeRun.delivery_binding_ref,
+  })) {
+    throw new Error('completion evidence does not match live requirement and active Run binding');
   }
   assertNewId(state.completion_evidence_by_id, evidence.evidence_id as string, 'evidence_id');
   const proofOwner = ownRecordValue(state.completion_evidence_id_by_proof_key, evidence.proof_key as string);
@@ -1761,7 +1762,7 @@ function reduceCompletionEvidenceAttested(
     ...applyCursor(state, event),
     completion_evidence_by_id: {
       ...state.completion_evidence_by_id,
-      [evidence.evidence_id as string]: evidence as unknown as AttestedEvidenceV1,
+      [evidence.evidence_id as string]: normalizedEvidence,
     },
     completion_evidence_id_by_proof_key: {
       ...state.completion_evidence_id_by_proof_key,

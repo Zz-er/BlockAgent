@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
-import type { CompletionRequirementV1, ObjectiveSubjectV1 } from '@block-agent/core/runtime/execution_contract.js';
+import type { ObjectiveSubjectV1 } from '@block-agent/core/runtime/execution_contract.js';
+import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 import {
   evidenceVerifierScope,
   resolveVerifierSource,
@@ -160,13 +161,17 @@ export class CompletionGate {
     const missing: string[] = [];
     for (const requirement of objective.completion.requirements) {
       const match = evidence.find((entry) => !used.has(entry.evidence_id)
-        && matchesRequirement(
-          entry, requirement, objective.subject, objective.admitted_source_revision,
-          objective.completion.delivery_binding_ref,
-          objective.active_run_id === undefined
+        && matchesCompletionRequirementMechanically({
+          evidence: entry,
+          requirement,
+          objective_subject: objective.subject,
+          admitted_source_revision: objective.admitted_source_revision,
+          active_run_id: objective.active_run_id,
+          contract_delivery_binding_ref: objective.completion.delivery_binding_ref,
+          run_delivery_binding_ref: objective.active_run_id === undefined
             ? undefined
             : state.runs[objective.active_run_id]?.delivery_binding_ref,
-        ));
+        }));
       if (match === undefined) missing.push(requirement.requirement_id);
       else used.add(match.evidence_id);
     }
@@ -211,32 +216,6 @@ function normalizeCandidate(value: unknown): CompletionEvidenceCandidateV1 {
   ]) assertNonEmpty(value[field], field);
   normalizeSource(value.source);
   return immutableClone(value as unknown as CompletionEvidenceCandidateV1);
-}
-
-function matchesRequirement(
-  evidence: AttestedEvidenceV1,
-  requirement: CompletionRequirementV1,
-  subject: ObjectiveSubjectV1,
-  admittedRevision: number,
-  contractDeliveryBinding: string | undefined,
-  runDeliveryBinding: string | undefined,
-): boolean {
-  const deliveryMatches = requirement.kind !== 'delivery_receipt'
-    || (contractDeliveryBinding !== undefined
-      && runDeliveryBinding !== undefined
-      && contractDeliveryBinding === runDeliveryBinding
-      && evidence.attested_state.kind === 'delivered'
-      && evidence.attested_state.delivery_binding_ref === contractDeliveryBinding);
-  return deliveryMatches
-    && evidence.requirement_id === requirement.requirement_id
-    && evidence.kind === requirement.kind
-    && sameSubject(evidence.subject, subject)
-    && sameSubject(evidence.subject, requirement.subject)
-    && evidence.source_revision >= requirement.minimum_source_revision
-    && evidence.source_revision <= admittedRevision
-    && requirement.trusted_issuers.includes(evidence.verifier_id)
-    && (requirement.expected_state === undefined
-      || evidence.attested_state.state === requirement.expected_state);
 }
 
 function normalizeBlockers(value: CompletionBlockerV1 | undefined): CompletionBlockerV1 | undefined {
@@ -292,10 +271,6 @@ function sameCandidate(evidence: AttestedEvidenceV1, candidate: CompletionEviden
     && evidence.run_id === candidate.run_id
     && evidence.requirement_id === candidate.requirement_id
     && JSON.stringify(evidence.source) === JSON.stringify(candidate.source);
-}
-function sameSubject(left: ObjectiveSubjectV1, right: ObjectiveSubjectV1): boolean {
-  return left.authority === right.authority && left.organization_id === right.organization_id
-    && left.object_type === right.object_type && left.object_id === right.object_id;
 }
 function assertRecord(value: unknown, field: string): asserts value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`${field} must be an object`);

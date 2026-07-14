@@ -1,5 +1,6 @@
 export * from './blob_store.js';
 export * from './completion.js';
+export * from './completion_matcher.js';
 export * from './evidence_authority.js';
 export * from './journal.js';
 export * from './kernel_authority.js';
