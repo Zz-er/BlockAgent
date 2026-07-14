@@ -292,18 +292,39 @@ export class ExecutionKernel implements ExecutionDriver {
   async complete_if_satisfied(run_id: string): Promise<ExecutionResult | undefined> {
     this.#assertUsable();
     if (this.#active) throw new Error('ExecutionKernel already has an active driver');
-    const run = this.#journal.state.runs[run_id];
+    let run = this.#journal.state.runs[run_id];
     if (run === undefined) throw new Error(`unknown execution run ${run_id}`);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) return this.#recoverObjectiveTerminal(run);
     const objective = this.#journal.state.objectives[run.objective_id];
     if (objective?.active_run_id !== run_id) throw new Error('completion run is not the active Objective run');
     this.#active = true;
     try {
+      if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+        await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
+        run = this.#journal.state.runs[run_id]!;
+      }
+      if (run.termination_intent !== undefined) return this.#terminalResult(run, this.#terminationReason(run), run.turn_count);
+      const epoch = run.authorization_epoch;
       await this.#projectBlockers(run.objective_id, run.run_id);
+      run = this.#journal.state.runs[run_id]!;
+      if (this.#deadlineReached(run) && run.termination_intent === undefined) {
+        await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
+        run = this.#journal.state.runs[run_id]!;
+      }
+      if (run.termination_intent !== undefined) return this.#terminalResult(run, this.#terminationReason(run), run.turn_count);
+      if (run.authorization_epoch !== epoch || run.state !== 'running') return undefined;
       const completion = this.#gate.evaluate(run.objective_id);
-      return completion.satisfied && completion.mode === 'task'
-        ? await this.#terminalResult(this.#journal.state.runs[run_id]!, 'completed', run.turn_count)
-        : undefined;
+      if (!completion.satisfied || completion.mode !== 'task') return undefined;
+      return this.#serializeAuthority(async () => {
+        const current = this.#journal.state.runs[run_id]!;
+        if (this.#deadlineReached(current) && current.termination_intent === undefined) {
+          await this.#commitDeadlineNow(current);
+        }
+        const fenced = this.#journal.state.runs[run_id]!;
+        if (fenced.termination_intent !== undefined) return this.#terminalResultNow(fenced, this.#terminationReason(fenced), fenced.turn_count);
+        if (fenced.authorization_epoch !== epoch || fenced.state !== 'running') return undefined;
+        return this.#terminalResultNow(fenced, 'completed', fenced.turn_count);
+      });
     } finally { this.#active = false; }
   }
 

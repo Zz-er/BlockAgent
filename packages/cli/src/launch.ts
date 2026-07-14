@@ -713,6 +713,10 @@ async function createOrganizationAdmissionRuntime(base: string): Promise<Organiz
     journal_id: 'organization-admission-v1', create_id, observation_authority: observation, evidence_authority: evidence,
     io: { ...io, syncDirectory: async (directory) => { try { await io.syncDirectory(directory); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error; } } },
   });
+  for (const id of [...Object.keys(journal.state.objectives), ...Object.keys(journal.state.triggers), ...journal.events.map((event) => event.event_id)]) {
+    const match = /^organization-(?:objective|trigger|event)-(\d+)$/.exec(id);
+    if (match !== null) next = Math.max(next, Number(match[1]));
+  }
   const organization_id = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] ?? 'organization-default';
   const admission = new OrganizationAdmissionComposition({
     adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: journal,

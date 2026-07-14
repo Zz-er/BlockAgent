@@ -1514,6 +1514,7 @@ export interface ImProxyAppOptions {
       readonly delivery_dedupe_key: string;
       readonly object_ref: string;
       readonly source_revision: number;
+      readonly terminal_operation?: 'complete' | 'cancel';
       readonly delivery_binding_ref?: string;
     }) => Promise<unknown>;
   };
@@ -1525,18 +1526,18 @@ function admitObjectiveTriggerCommand(app: ImProxyApp): CommandManifest<ImProxyS
     name: 'admit_objective_trigger',
     description: 'Admit a normalized Organization Node objective trigger from IM correlation.',
     args_schema: { type: 'object', required: ['delivery_dedupe_key', 'object_ref', 'source_revision'], properties: {
-      delivery_dedupe_key: { type: 'string' }, object_ref: { type: 'string' }, source_revision: { type: 'number' }, delivery_binding_ref: { type: 'string' },
+      delivery_dedupe_key: { type: 'string' }, object_ref: { type: 'string' }, source_revision: { type: 'number' }, terminal_operation: { type: 'string', enum: ['complete', 'cancel'] }, delivery_binding_ref: { type: 'string' },
     } },
     capabilities: [CAP_BLOCK_WRITE], allowed_invokers: ['app'],
     invoke: async (args): Promise<CommandResult> => {
       const value = args as Record<string, unknown>;
       if (typeof value.delivery_dedupe_key !== 'string' || typeof value.object_ref !== 'string'
-          || !Number.isSafeInteger(value.source_revision) || (value.delivery_binding_ref !== undefined && typeof value.delivery_binding_ref !== 'string')) {
+          || typeof value.source_revision !== 'number' || !Number.isSafeInteger(value.source_revision) || value.source_revision < 1 || (value.terminal_operation !== undefined && value.terminal_operation !== 'complete' && value.terminal_operation !== 'cancel') || (value.delivery_binding_ref !== undefined && typeof value.delivery_binding_ref !== 'string')) {
         return { ok: false, error: 'admit_objective_trigger requires normalized Organization Node trigger fields' };
       }
       try {
         await app.admitObjectiveTrigger({ delivery_dedupe_key: value.delivery_dedupe_key, object_ref: value.object_ref,
-          source_revision: value.source_revision as number, ...(value.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: value.delivery_binding_ref }) });
+          source_revision: value.source_revision as number, ...(value.terminal_operation === undefined ? {} : { terminal_operation: value.terminal_operation as 'complete' | 'cancel' }), ...(value.delivery_binding_ref === undefined ? {} : { delivery_binding_ref: value.delivery_binding_ref }) });
         return { ok: true, data: { admitted: true } };
       } catch {
         return { ok: false, error: 'admit_objective_trigger: Organization admission failed' };
@@ -1634,6 +1635,7 @@ export class ImProxyApp {
     readonly delivery_dedupe_key: string;
     readonly object_ref: string;
     readonly source_revision: number;
+    readonly terminal_operation?: 'complete' | 'cancel';
     readonly delivery_binding_ref?: string;
   }): Promise<void> {
     if (this.objectiveAdmission === undefined) throw new Error('Organization admission composition is unavailable');

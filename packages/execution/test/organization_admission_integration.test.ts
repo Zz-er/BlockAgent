@@ -61,7 +61,7 @@ class OrganizationKernelPort implements ExecutionPort {
   commit_observation(request: ObservationCommitRequestV1) { return this.committer.commit_observation(request); }
 }
 
-async function runtime(path: string, client: OrganizationTaskAuthority, fault_hook?: ConstructorParameters<typeof ExecutionKernel>[0]['fault_hook']) {
+async function runtime(path: string, client: OrganizationTaskAuthority, fault_hook?: ConstructorParameters<typeof ExecutionKernel>[0]['fault_hook'], now: () => string = () => '2026-07-14T00:00:00.000Z') {
   let id = 0; const instance = randomUUID(); const next = (kind = 'id') => `${kind}-${instance}-${++id}`;
   const observation = createObservationAppendAuthority({ managed_declarations: { 'organization_assistant.task_mutate': EXTERNAL } });
   const authority = createKernelExecutionAuthority({ authority_id: 'kernel', authority_version: 1, semantics_sha256: '8'.repeat(64) });
@@ -72,7 +72,7 @@ async function runtime(path: string, client: OrganizationTaskAuthority, fault_ho
   const admitted = trigger === undefined ? await new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }).admit(journal, { source: 'task_event', delivery_dedupe_key: 'task-event-1', object_ref: 'opaque-task-a', source_revision: 7 }) : { admission_id: trigger.trigger_id };
   const committer = new DurableObservationCommitter({ journal, authority: observation, create_event_id: () => next('receipt') });
   const port = new OrganizationKernelPort(client, committer);
-  const kernel = new ExecutionKernel({ journal, outcome_handle: issueKernelOutcomeHandle(authority), command_handle: issueKernelCommandHandle(authority), control_handle: issueKernelControlHandle(authority), recovery_handle: issueKernelRecoveryHandle(authority), terminal_handle: issueKernelTerminalHandle(authority), turn_handle: issueKernelTurnFinishHandle(authority), blocker_handle: issueKernelBlockerProjectionHandle(authority), progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(authority), create_event_id: () => next('progress') }), completion_gate: new CompletionGate(journal), create_id: next, now: () => '2026-07-14T00:00:00.000Z', limits: { max_turns: 2, max_commands: 2, deadline_ms: 60_000 }, ...(fault_hook === undefined ? {} : { fault_hook }) });
+  const kernel = new ExecutionKernel({ journal, outcome_handle: issueKernelOutcomeHandle(authority), command_handle: issueKernelCommandHandle(authority), control_handle: issueKernelControlHandle(authority), recovery_handle: issueKernelRecoveryHandle(authority), terminal_handle: issueKernelTerminalHandle(authority), turn_handle: issueKernelTurnFinishHandle(authority), blocker_handle: issueKernelBlockerProjectionHandle(authority), progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(authority), create_event_id: () => next('progress') }), completion_gate: new CompletionGate(journal), create_id: next, now, limits: { max_turns: 2, max_commands: 2, deadline_ms: 60_000 }, ...(fault_hook === undefined ? {} : { fault_hook }) });
   const completion_attestor = new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, 'organization-node'), create_event_id: () => next('evidence') });
   return { journal, kernel, port, admitted, evidence, completion_attestor };
 }
@@ -81,7 +81,7 @@ describe('Organization Node execution integration', () => {
   test('admission composition maps IM, task events, and scans for one object to one Objective', async () => {
     const journal = targetJournal();
     const composition = new OrganizationAdmissionComposition({ adapter: new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' }), port: journal });
-    await composition.im_trigger({ delivery_dedupe_key: 'im-1', object_ref: 'opaque-task-a', source_revision: 1, delivery_binding_ref: 'im-binding-a' });
+    await composition.im_trigger({ delivery_dedupe_key: 'im-1', object_ref: 'opaque-task-a', source_revision: 1, delivery_binding_ref: 'org-delivery:im-binding-a' });
     await composition.task_event({ delivery_dedupe_key: 'task-2', object_ref: 'opaque-task-a', source_revision: 2 });
     await composition.scheduled_scan({ delivery_dedupe_key: 'scan-3', object_ref: 'opaque-task-a', source_revision: 3 });
     expect(Object.keys(journal.state.objectives)).toHaveLength(1);
@@ -138,7 +138,55 @@ describe('Organization Node execution integration', () => {
     tamperedResult.request_sha256 = (committed.receipt as { result: Record<string, unknown> }).result.request_sha256;
     tamperedResult.binding_sha256 = 'e'.repeat(64);
     expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
+    tamperedResult.binding_sha256 = (committed.receipt as { result: Record<string, unknown> }).result.binding_sha256;
+    for (const field of ['organization_id', 'objective_id', 'run_id', 'call_id', 'receipt_id'] as const) {
+      const original = tamperedResult[field];
+      tamperedResult[field] = `tampered-${field}`;
+      expect(organizationTaskEvidencePolicy().resolve_source({ state: tampered, provenance: source })).toBeUndefined();
+      tamperedResult[field] = original;
+    }
     await recovered.journal.close();
     reopenedService.close();
+  });
+
+  test.each([
+    ['cancel', 'cancelled', (kernel: ExecutionKernel, run_id: string) => kernel.cancel({ version: 1, run_id, request_id: 'cancel-before-completion', reason: 'operator cancelled' })],
+    ['revocation', 'authorization_revoked', (kernel: ExecutionKernel, run_id: string) => kernel.revoke_authorization({ version: 1, run_id, request_id: 'revoke-before-completion', reason: 'authorization revoked' })],
+  ] as const)('fences %s control before committing an evidence-only completion', async (_name, expected, control) => {
+    const path = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-fence' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const crashed = await runtime(path, client, async (point) => { if (point === 'after_receipt_sync') throw new Error('crash after receipt'); });
+    await expect(crashed.kernel.execute_admission(crashed.admitted.admission_id, crashed.port)).rejects.toThrow('crash after receipt');
+    await crashed.journal.close();
+    const active = await runtime(path, client);
+    const run_id = Object.values(active.journal.state.objectives)[0]!.active_run_id!;
+    const committed = active.journal.state.command_receipts_by_call_id['call-1']!;
+    const provenance = { event_id: committed.command_receipt_event_id, journal_seq: committed.journal_seq, event_family: 'command.receipt_committed', receipt_id: committed.command_receipt_event_id } as const;
+    const source = resolveVerifierSource(issueEvidenceVerifierHandle(active.evidence, 'organization-node'), active.journal.state, provenance);
+    await active.completion_attestor.attest({ version: 1, evidence_id: `attested-${expected}`, objective_id: source.objective_id, run_id: source.run_id, requirement_id: 'organization-task-terminal', source: provenance });
+    await control(active.kernel, run_id);
+    await expect(active.kernel.complete_if_satisfied(run_id)).resolves.toMatchObject({ stop_reason: expected });
+    expect(active.journal.state.objectives[source.objective_id]!.state).not.toBe('completed');
+    await active.journal.close(); service.close();
+  });
+
+  test('fences an expired deadline before committing an evidence-only completion', async () => {
+    const path = await root(); let now = '2026-07-14T00:00:00.000Z';
+    const service = new DurableOrganizationTaskAuthority({ dir: join(path, 'organization-node'), evidence_key: evidenceKey, now: () => now, mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-deadline' }) });
+    const client = new OrganizationTaskAuthority({ transport: { mutate: (request) => service.reserve({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request), status: (request) => service.status({ organization_id: 'org-a', scope: 'kernel', session_id: 'session-a' }, request) }, evidence_key: evidenceKey });
+    const crashed = await runtime(path, client, async (point) => { if (point === 'after_receipt_sync') throw new Error('crash after receipt'); }, () => now);
+    await expect(crashed.kernel.execute_admission(crashed.admitted.admission_id, crashed.port)).rejects.toThrow('crash after receipt');
+    await crashed.journal.close();
+    const active = await runtime(path, client, undefined, () => now);
+    const run_id = Object.values(active.journal.state.objectives)[0]!.active_run_id!;
+    const committed = active.journal.state.command_receipts_by_call_id['call-1']!;
+    const provenance = { event_id: committed.command_receipt_event_id, journal_seq: committed.journal_seq, event_family: 'command.receipt_committed', receipt_id: committed.command_receipt_event_id } as const;
+    const source = resolveVerifierSource(issueEvidenceVerifierHandle(active.evidence, 'organization-node'), active.journal.state, provenance);
+    await active.completion_attestor.attest({ version: 1, evidence_id: 'attested-deadline', objective_id: source.objective_id, run_id: source.run_id, requirement_id: 'organization-task-terminal', source: provenance });
+    now = '2026-07-14T00:02:00.000Z';
+    await expect(active.kernel.complete_if_satisfied(run_id)).resolves.toMatchObject({ stop_reason: 'deadline_exceeded' });
+    expect(active.journal.state.objectives[source.objective_id]!.state).not.toBe('completed');
+    await active.journal.close(); service.close();
   });
 });

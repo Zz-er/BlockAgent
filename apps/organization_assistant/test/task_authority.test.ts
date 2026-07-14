@@ -1,6 +1,9 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { createServer, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
 
 import { afterEach, describe, expect, test } from 'vitest';
 import { ExecutionJournal } from '@block-agent/execution/journal.js';
@@ -11,6 +14,7 @@ import {
   OrganizationAdmissionAdapter,
   OrganizationAdmissionComposition,
   OrganizationTaskAuthority,
+  createOrganizationTaskHttpHandler,
   type OrganizationTaskAuthentication,
 } from '../src/task_authority.js';
 
@@ -39,6 +43,8 @@ const mutation: ManagedExternalDispatch = {
 };
 const auth: OrganizationTaskAuthentication = { organization_id: 'org-a', scope: 'execution-kernel', session_id: 'session-a' };
 const evidenceKey = Buffer.alloc(32, 7);
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as { DatabaseSync: new (path: string) => { exec(sql: string): void; prepare(sql: string): { run(...values: unknown[]): void }; close(): void } };
 
 describe('Organization Node admission and task authority', () => {
   test('routes IM, task-event, and scheduled-scan production boundaries through one canonical Objective', async () => {
@@ -48,13 +54,19 @@ describe('Organization Node admission and task authority', () => {
       port: target,
     });
 
-    await composition.im_trigger({ delivery_dedupe_key: 'im:conv-a:7', object_ref: 'opaque-task-a', source_revision: 7, delivery_binding_ref: 'im-binding-a' });
+    await composition.im_trigger({ delivery_dedupe_key: 'im:conv-a:7', object_ref: 'opaque-task-a', source_revision: 7, delivery_binding_ref: 'org-delivery:im-binding-a' });
     await composition.task_event({ delivery_dedupe_key: 'task:event:11', object_ref: 'opaque-task-a', source_revision: 8 });
     await composition.scheduled_scan({ delivery_dedupe_key: 'scan:2026-07-14', object_ref: 'opaque-task-a', source_revision: 9 });
 
     expect(Object.keys(target.state.objectives)).toHaveLength(1);
     expect(Object.keys(target.state.triggers)).toHaveLength(3);
     expect(target.state.objectives[Object.keys(target.state.objectives)[0]!]!.completion.requirements[0]!.minimum_source_revision).toBe(9);
+  });
+
+  test('rejects revision zero so an admitted completion contract never has a zero minimum revision', async () => {
+    const adapter = new OrganizationAdmissionAdapter({ authority: 'organization-node', organization_id: 'org-a' });
+    await expect(adapter.admit(journal(), { source: 'task_event', delivery_dedupe_key: 'event-zero', object_ref: 'opaque-task-a', source_revision: 0 }))
+      .rejects.toThrow('source_revision');
   });
 
   test('persists authenticated scoped reservations, immutable receipts, conflicts, cancellation, and recovery', async () => {
@@ -185,5 +197,125 @@ describe('Organization Node admission and task authority', () => {
     expect(claimed.filter(Boolean)).toHaveLength(1);
     expect(mutations).toBe(1);
     first.close(); second.close();
+  });
+
+  test('takes over a claim that crashed before invocation and performs the untouched mutation without reconciliation', async () => {
+    const dir = await root(); let mutations = 0;
+    const crashed = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z',
+      fault_hook: async (point) => { if (point === 'after_claim_before_invoke') throw new Error('crash before invoke'); },
+      mutate: async () => ({ source_revision: 7, receipt_id: `opaque-claim-${++mutations}` }),
+    });
+    await expect(crashed.reserve(auth, mutation)).rejects.toThrow('crash before invoke');
+    crashed.close();
+    const recovered = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:01.000Z', owner_id: 'takeover-worker',
+      mutate: async () => ({ source_revision: 7, receipt_id: `opaque-claim-${++mutations}` }),
+    });
+    await expect(recovered.drain_once()).resolves.toBe(true);
+    expect(mutations).toBe(1);
+    await expect(recovered.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 })).resolves.toMatchObject({ kind: 'receipt' });
+    recovered.close();
+  });
+
+  test('reconciles a possibly committed mutation after its live deadline but within its durable recovery window', async () => {
+    const dir = await root();
+    const beforeDeadline = '2026-07-14T11:59:00.000Z';
+    const crashed = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => beforeDeadline,
+      fault_hook: async (point) => { if (point === 'after_invocation_started') throw new Error('crash during invocation'); },
+      mutate: async () => ({ source_revision: 7, receipt_id: 'unused' }),
+    });
+    await expect(crashed.reserve(auth, mutation)).rejects.toThrow('crash during invocation');
+    crashed.close();
+    let reconciled = 0;
+    const recovered = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T12:01:00.000Z',
+      mutate: async () => { throw new Error('possibly committed mutation must reconcile first'); },
+      reconcile: async () => { reconciled += 1; return { source_revision: 7, receipt_id: 'opaque-after-deadline' }; },
+    });
+    await expect(recovered.drain_once()).resolves.toBe(true);
+    expect(reconciled).toBe(1);
+    await expect(recovered.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 })).resolves.toMatchObject({ kind: 'receipt' });
+    recovered.close();
+  });
+
+  test('fails closed after the durable recovery window instead of retrying a possibly committed mutation', async () => {
+    const dir = await root();
+    const crashed = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T11:59:00.000Z',
+      fault_hook: async (point) => { if (point === 'after_invocation_started') throw new Error('crash during invocation'); },
+      mutate: async () => ({ source_revision: 7, receipt_id: 'unused' }),
+    });
+    await expect(crashed.reserve(auth, mutation)).rejects.toThrow('crash during invocation');
+    crashed.close();
+    let reconciled = 0;
+    const expired = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey, now: () => '2026-07-14T12:20:00.000Z',
+      mutate: async () => { throw new Error('expired recovery must never mutate'); },
+      reconcile: async () => { reconciled += 1; return { source_revision: 7, receipt_id: 'must-not-reconcile' }; },
+    });
+    await expect(expired.drain_once()).resolves.toBe(true);
+    expect(reconciled).toBe(0);
+    await expect(expired.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 }))
+      .resolves.toMatchObject({ kind: 'receipt', receipt: { kind: 'rejected', error: 'Organization Node task mutation recovery deadline exceeded' } });
+    expired.close();
+  });
+
+  test('rejects nonterminal update/open mutations before they can become terminal evidence', async () => {
+    const dir = await root();
+    const service = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-update' }) });
+    const nonterminalArgs = { operation: 'update', task_ref: 'opaque-task-a', terminal_state: 'updated' } as const;
+    const nonterminalEnvelope = { ...mutation.envelope, call_id: 'call-update', idempotency_key: 'key-update' };
+    const nonterminal: ManagedExternalDispatch = { call_id: nonterminalEnvelope.call_id, idempotency_key: nonterminalEnvelope.idempotency_key, args: nonterminalArgs, envelope: nonterminalEnvelope, request_sha256: managedRequestDigest('organization_assistant.task_mutate', nonterminalArgs, nonterminalEnvelope) };
+    await expect(service.reserve(auth, nonterminal)).rejects.toThrow('terminal');
+    service.close();
+  });
+
+  test('upgrades a 347544e pending row with no request envelope into a stable fail-closed receipt', async () => {
+    const dir = await root(); const path = join(dir, 'organization-task-authority-v1.db');
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`CREATE TABLE organization_task_mutations_v1 (
+      organization_id TEXT NOT NULL, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+      call_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
+      state TEXT NOT NULL, receipt_json TEXT,
+      PRIMARY KEY(organization_id,scope,idempotency_key)
+    ) STRICT;`);
+    legacy.prepare(`INSERT INTO organization_task_mutations_v1(organization_id,scope,idempotency_key,call_id,request_sha256,binding_sha256,state) VALUES(?,?,?,?,?,?,?)`)
+      .run(auth.organization_id, auth.scope, mutation.idempotency_key, mutation.call_id, mutation.request_sha256, 'a'.repeat(64), 'pending');
+    legacy.close();
+    const upgraded = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => { throw new Error('legacy pending must not mutate'); } });
+    await expect(upgraded.status(auth, { call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 }))
+      .resolves.toMatchObject({ kind: 'receipt', receipt: { kind: 'rejected', error: 'Organization Node legacy pending mutation cannot be recovered' } });
+    upgraded.close();
+  });
+
+  test('HTTP handler bounds hung authentication and bodies while mapping authenticated organization scope', async () => {
+    const dir = await root();
+    const authority = new DurableOrganizationTaskAuthority({ dir, evidence_key: evidenceKey, now: () => '2026-07-14T00:00:00.000Z', mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-http' }) });
+    const handler = createOrganizationTaskHttpHandler({
+      authority, authentication_timeout_ms: 5, body_timeout_ms: 5, max_body_bytes: 16 * 1024,
+      authenticate: async (request) => {
+        if (request.headers.authorization === 'Bearer hang') return await new Promise<OrganizationTaskAuthentication>(() => undefined);
+        if (request.headers.authorization === 'Bearer other') return { organization_id: 'org-b', scope: 'execution-kernel', session_id: 'session-b' };
+        return request.headers.authorization === 'Bearer good' ? auth : undefined;
+      },
+    });
+    const server = createServer((request, response) => void handler(request, response));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const reserveUrl = `${base}/api/org/v1/agent-svc/tasks/keyed-mutations/reserve`;
+    const statusUrl = `${base}/api/org/v1/agent-svc/tasks/keyed-mutations/status?call_id=${mutation.call_id}&idempotency_key=${mutation.idempotency_key}&request_sha256=${mutation.request_sha256}`;
+    await expect(fetch(statusUrl, { headers: { authorization: 'Bearer hang' } }).then((response) => response.status)).resolves.toBe(401);
+    await expect(fetch(reserveUrl, { method: 'POST', headers: { authorization: 'Bearer good', 'content-type': 'application/json' }, body: JSON.stringify(mutation) }).then((response) => response.status)).resolves.toBe(200);
+    await expect(fetch(statusUrl, { headers: { authorization: 'Bearer other' } }).then(async (response) => ({ status: response.status, body: await response.json() }))).resolves.toEqual({ status: 200, body: { kind: 'not_found', call_id: mutation.call_id, idempotency_key: mutation.idempotency_key, request_sha256: mutation.request_sha256 } });
+    await expect(fetch(reserveUrl, { method: 'POST', headers: { authorization: 'Bearer good', 'content-type': 'application/json' }, body: 'x'.repeat(20 * 1024) }).then((response) => response.status)).resolves.toBe(413);
+    const slowStatus = await new Promise<number>((resolve, reject) => {
+      const request = httpRequest(reserveUrl, { method: 'POST', headers: { authorization: 'Bearer good', 'content-type': 'application/json' } }, (response) => { response.resume(); resolve(response.statusCode ?? 0); });
+      request.once('error', reject); request.write('{'); setTimeout(() => request.destroy(), 25);
+    });
+    expect(slowStatus).toBe(408);
+    await new Promise<void>((resolve, reject) => server.close((error) => error === undefined ? resolve() : reject(error)));
+    authority.close();
   });
 });

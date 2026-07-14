@@ -152,14 +152,16 @@ describe('contract-model launch wiring', () => {
       const agent = await launch(config);
       expect(organizationAdmissionRuntime(agent.runtime)).toBeDefined();
       await expect(agent.operations.invoke_command('im_proxy.admit_objective_trigger', {
-        delivery_dedupe_key: 'im-cli-1', object_ref: 'opaque-task-cli', source_revision: 1,
+        delivery_dedupe_key: 'im-cli-1', object_ref: 'opaque-task-cli', source_revision: 1, terminal_operation: 'cancel',
       }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
       const taskEvent = await agent.operations.invoke_command('organization_assistant.admit_task_event', {
-        delivery_dedupe_key: 'event-cli-2', object_ref: 'opaque-task-cli', source_revision: 2,
+        delivery_dedupe_key: 'event-cli-2', object_ref: 'opaque-task-cli', source_revision: 2, terminal_operation: 'cancel',
       }, { invoker: 'app' });
       expect(taskEvent).toEqual({ ok: true, data: { admitted: true } });
+      const afterCancellation = organizationAdmissionRuntime(agent.runtime)!.journal;
+      expect(afterCancellation.state.objectives[Object.keys(afterCancellation.state.objectives)[0]!]!.completion.requirements[0]!.expected_state).toBe('cancel');
       await expect(agent.operations.invoke_command('organization_assistant.admit_scheduled_scan', {
-        delivery_dedupe_key: 'scan-cli-3', object_ref: 'opaque-task-cli', source_revision: 3,
+        delivery_dedupe_key: 'scan-cli-3', object_ref: 'opaque-task-cli', source_revision: 3, terminal_operation: 'cancel',
       }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
       const journal = organizationAdmissionRuntime(agent.runtime)!.journal;
       expect(Object.keys(journal.state.objectives)).toHaveLength(1);
@@ -169,6 +171,53 @@ describe('contract-model launch wiring', () => {
     } finally {
       if (previousOrganization === undefined) delete process.env['ORGANIZATION_NODE_ORGANIZATION_ID']; else process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = previousOrganization;
     }
+  });
+
+  it('recovers admission IDs across a CLI restart without duplicating canonical Objectives', async () => {
+    const previousOrganization = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'];
+    process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = 'org-cli-restart';
+    try {
+      const config = fourAppConfig(dir);
+      config.apps.im_proxy.enabled = true;
+      config.apps.organization_assistant = { enabled: true };
+      const first = await launch(config);
+      await expect(first.operations.invoke_command('im_proxy.admit_objective_trigger', {
+        delivery_dedupe_key: 'restart-im-1', object_ref: 'opaque-task-existing', source_revision: 1,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      await expect(first.operations.invoke_command('organization_assistant.admit_task_event', {
+        delivery_dedupe_key: 'restart-event-before-close', object_ref: 'opaque-task-existing', source_revision: 2,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      await organizationAdmissionRuntime(first.runtime)!.journal.close();
+
+      const reopened = await launch(config);
+      await expect(reopened.operations.invoke_command('organization_assistant.admit_task_event', {
+        delivery_dedupe_key: 'restart-event-existing', object_ref: 'opaque-task-existing', source_revision: 3,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      await expect(reopened.operations.invoke_command('organization_assistant.admit_scheduled_scan', {
+        delivery_dedupe_key: 'restart-scan-new', object_ref: 'opaque-task-new', source_revision: 1,
+      }, { invoker: 'app' })).resolves.toMatchObject({ ok: true });
+      const journal = organizationAdmissionRuntime(reopened.runtime)!.journal;
+      expect(Object.keys(journal.state.objectives)).toHaveLength(2);
+      expect(new Set(journal.events.map((event) => event.event_id)).size).toBe(journal.events.length);
+      await journal.close();
+    } finally {
+      if (previousOrganization === undefined) delete process.env['ORGANIZATION_NODE_ORGANIZATION_ID']; else process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = previousOrganization;
+    }
+  });
+
+  it('does not persist raw delivery targets, credentials, or paths from Organization ingress', async () => {
+    const config = fourAppConfig(dir);
+    config.apps.im_proxy.enabled = true;
+    const agent = await launch(config);
+    await expect(agent.operations.invoke_command('im_proxy.admit_objective_trigger', {
+      delivery_dedupe_key: 'unsafe-delivery', object_ref: 'opaque-task-delivery', source_revision: 1,
+      delivery_binding_ref: 'https://token:secret@authority.internal/task/42',
+    }, { invoker: 'app' })).resolves.toMatchObject({ ok: false });
+    const journal = organizationAdmissionRuntime(agent.runtime)!.journal;
+    expect(JSON.stringify(journal.events)).not.toContain('authority.internal');
+    expect(JSON.stringify(journal.events)).not.toContain('secret');
+    expect(JSON.stringify(journal.events)).not.toContain('/task/42');
+    await journal.close();
   });
 });
 
