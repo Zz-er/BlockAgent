@@ -844,7 +844,7 @@ function upcastMinorZeroPayload(payload: unknown): unknown {
 
 /** 4e40afb encoded cancellation only in the normalized admission, not the Trigger record. */
 function upcastCancellationTriggerPayload(payload: unknown, minor: number): unknown {
-  if (minor > 7 || !isRecord(payload)
+  if (minor !== 7 || !isRecord(payload)
       || (payload.type !== 'objective.admitted' && payload.type !== 'trigger.accepted')) {
     return payload;
   }

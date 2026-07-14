@@ -121,27 +121,32 @@ export class DurableOrganizationTaskAuthority {
     this.#ownerId = options.owner_id ?? `worker-${randomId()}`; opaque(this.#ownerId, 'Organization Node owner_id');
     this.#evidenceKey = Buffer.from(options.evidence_key); this.#mutate = options.mutate; this.#reconcile = options.reconcile; this.#now = options.now ?? (() => new Date().toISOString()); this.#faultHook = options.fault_hook;
     mkdirSync(options.dir, { recursive: true }); this.#db = new DatabaseSync(join(options.dir, 'organization-task-authority-v1.db'));
-    this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS organization_task_mutations_v1 (
-        organization_id TEXT NOT NULL, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
-        call_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
-        request_json TEXT NOT NULL, recovery_deadline_at TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT 'reserved' CHECK(phase IN ('reserved','claimed_not_started','invocation_may_have_committed')), state TEXT NOT NULL CHECK(state IN ('pending','receipt')), receipt_json TEXT,
-        claim_owner TEXT, claim_until_ms INTEGER,
-        PRIMARY KEY(organization_id,scope,idempotency_key)
-      ) STRICT;`);
-    const columns = new Set((this.#db.prepare('PRAGMA table_info(organization_task_mutations_v1)').all() as Record<string, unknown>[]).map((row) => String(row.name)));
-    const hadPhase = columns.has('phase');
-    if (!columns.has('request_json')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN request_json TEXT');
-    if (!columns.has('recovery_deadline_at')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN recovery_deadline_at TEXT');
-    if (!columns.has('attempt_count')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0');
-    if (!columns.has('phase')) this.#db.exec("ALTER TABLE organization_task_mutations_v1 ADD COLUMN phase TEXT NOT NULL DEFAULT 'reserved'");
-    if (!columns.has('claim_owner')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_owner TEXT');
-    if (!columns.has('claim_until_ms')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_until_ms INTEGER');
-    const recoveryDeadline = new Date(Date.parse(this.#now()) + this.#recoveryTimeoutMs).toISOString();
-    if (!hadPhase) this.#db.exec("UPDATE organization_task_mutations_v1 SET phase=CASE WHEN attempt_count>0 THEN 'invocation_may_have_committed' ELSE 'reserved' END WHERE state='pending'");
-    this.#db.prepare(`UPDATE organization_task_mutations_v1 SET recovery_deadline_at=? WHERE state='pending' AND request_json IS NOT NULL AND recovery_deadline_at IS NULL`).run(recoveryDeadline);
-    const legacyPending = this.#db.prepare(`SELECT organization_id,scope,idempotency_key,call_id FROM organization_task_mutations_v1 WHERE state='pending' AND request_json IS NULL`).all() as Record<string, unknown>[];
-    for (const row of legacyPending) this.#db.prepare(`UPDATE organization_task_mutations_v1 SET state='receipt',receipt_json=?,phase='invocation_may_have_committed' WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND request_json IS NULL`).run(JSON.stringify({ kind: 'rejected', call_id: String(row.call_id), error: 'Organization Node legacy pending mutation cannot be recovered' } satisfies CommandReceipt), String(row.organization_id), String(row.scope), String(row.idempotency_key));
+    try {
+      this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS organization_task_mutations_v1 (
+          organization_id TEXT NOT NULL, scope TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+          call_id TEXT NOT NULL, request_sha256 TEXT NOT NULL, binding_sha256 TEXT NOT NULL,
+          request_json TEXT NOT NULL, recovery_deadline_at TEXT NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT 'reserved' CHECK(phase IN ('reserved','claimed_not_started','invocation_may_have_committed')), state TEXT NOT NULL CHECK(state IN ('pending','receipt')), receipt_json TEXT,
+          claim_owner TEXT, claim_until_ms INTEGER,
+          PRIMARY KEY(organization_id,scope,idempotency_key)
+        ) STRICT;`);
+      const columns = new Set((this.#db.prepare('PRAGMA table_info(organization_task_mutations_v1)').all() as Record<string, unknown>[]).map((row) => String(row.name)));
+      const hadPhase = columns.has('phase');
+      if (!columns.has('request_json')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN request_json TEXT');
+      if (!columns.has('recovery_deadline_at')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN recovery_deadline_at TEXT');
+      if (!columns.has('attempt_count')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0');
+      if (!columns.has('phase')) this.#db.exec("ALTER TABLE organization_task_mutations_v1 ADD COLUMN phase TEXT NOT NULL DEFAULT 'reserved'");
+      if (!columns.has('claim_owner')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_owner TEXT');
+      if (!columns.has('claim_until_ms')) this.#db.exec('ALTER TABLE organization_task_mutations_v1 ADD COLUMN claim_until_ms INTEGER');
+      const recoveryDeadline = new Date(Date.parse(this.#now()) + this.#recoveryTimeoutMs).toISOString();
+      if (!hadPhase) this.#db.exec("UPDATE organization_task_mutations_v1 SET phase=CASE WHEN attempt_count>0 THEN 'invocation_may_have_committed' ELSE 'reserved' END WHERE state='pending'");
+      this.#db.prepare(`UPDATE organization_task_mutations_v1 SET recovery_deadline_at=? WHERE state='pending' AND request_json IS NOT NULL AND recovery_deadline_at IS NULL`).run(recoveryDeadline);
+      const legacyPending = this.#db.prepare(`SELECT organization_id,scope,idempotency_key,call_id FROM organization_task_mutations_v1 WHERE state='pending' AND request_json IS NULL`).all() as Record<string, unknown>[];
+      for (const row of legacyPending) this.#db.prepare(`UPDATE organization_task_mutations_v1 SET state='receipt',receipt_json=?,phase='invocation_may_have_committed' WHERE organization_id=? AND scope=? AND idempotency_key=? AND state='pending' AND request_json IS NULL`).run(JSON.stringify({ kind: 'rejected', call_id: String(row.call_id), error: 'Organization Node legacy pending mutation cannot be recovered' } satisfies CommandReceipt), String(row.organization_id), String(row.scope), String(row.idempotency_key));
+    } catch (error) {
+      try { this.#db.close(); } catch { /* Preserve the initialization failure. */ }
+      throw error;
+    }
   }
   close(): void { this.#db.close(); }
   inspect(authentication: OrganizationTaskAuthentication, idempotency_key: string): Readonly<{ state: 'pending' | 'receipt'; call_id: string; request_sha256: string }> | undefined {

@@ -131,6 +131,28 @@ describe('execution event compatibility and envelope validation', () => {
   });
 
   it.each([
+    ['1.6', { major: 1, minor: 6 }],
+    ['current', EXECUTION_FORMAT_VERSION],
+  ])('does not infer a missing cancellation trigger field for %s envelopes', async (_name, format_version) => {
+    const executionJournal = journal();
+    await executionJournal.admit(ADMISSION);
+    await executionJournal.admit({
+      ...ADMISSION,
+      delivery_dedupe_key: `delivery-cancel-${_name}`,
+      source_revision: 2,
+      termination_intent: 'cancel',
+    });
+    const current = executionJournal.events[1]!;
+    const payload = structuredClone(current.payload) as unknown as { trigger: Record<string, unknown> };
+    delete payload.trigger['termination_intent'];
+
+    expect(() => reduceExecutionEvent(
+      reduceExecutionEvent(createExecutionState(), executionJournal.events[0]!),
+      { ...current, format_version, payload },
+    )).toThrow('trigger.accepted payload does not match its admission');
+  });
+
+  it.each([
     ['unknown major', { major: 2, minor: 0 }],
     ['unsupported future minor', { major: 1, minor: 9 }],
     ['malformed minor', { major: 1, minor: null }],

@@ -84,6 +84,26 @@ describe('Organization Node admission and task authority', () => {
     recovered.close();
   });
 
+  test('closes its SQLite handle when schema setup rejects so the malformed database can be removed and reopened', async () => {
+    const dir = await root();
+    const path = join(dir, 'organization-task-authority-v1.db');
+    const malformed = new DatabaseSync(path);
+    malformed.exec('CREATE VIEW organization_task_mutations_v1 AS SELECT \'malformed\' AS organization_id;');
+    malformed.close();
+
+    expect(() => new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey,
+      mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-never-created' }),
+    })).toThrow();
+    await expect(rm(path, { force: true })).resolves.toBeUndefined();
+
+    const reopened = new DurableOrganizationTaskAuthority({
+      dir, evidence_key: evidenceKey,
+      mutate: async () => ({ source_revision: 7, receipt_id: 'opaque-reopened-after-schema-failure' }),
+    });
+    reopened.close();
+  });
+
   test('persists authenticated scoped reservations, immutable receipts, conflicts, cancellation, and recovery', async () => {
     const dir = await root(); let mutations = 0;
     const authority = new DurableOrganizationTaskAuthority({
