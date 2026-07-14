@@ -102,6 +102,7 @@ export async function launchServeInstance(
     const running = await serve(config, {
       port, host,
       ...(env['BLOCK_AGENT_CONTROL_TOKEN'] ? { controlToken: env['BLOCK_AGENT_CONTROL_TOKEN'] } : {}),
+      ...(env['BLOCK_AGENT_EXECUTION_QUERY_TOKEN'] ? { execution_query_token: env['BLOCK_AGENT_EXECUTION_QUERY_TOKEN'] } : {}),
       ...(composition === undefined ? {} : { http_handler: composition.http_handler }),
     });
     if (composition === undefined) return running;

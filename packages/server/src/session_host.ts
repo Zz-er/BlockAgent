@@ -50,7 +50,9 @@ import {
   type ReplyFrame,
   type ThinkingFrame,
   type TurnFrame,
+  type ExecutionQueryResultFrame,
 } from '@block-agent/protocol/index.js';
+import { ExecutionQueryService } from './execution_query.js';
 
 import {
   contextSummary,
@@ -109,7 +111,7 @@ export class SessionHost {
 
   private readonly unsubscribers: Array<() => void> = [];
 
-  constructor(private readonly agent: LaunchedAgent) {
+  constructor(private readonly agent: LaunchedAgent, private readonly options: { execution_query?: ExecutionQueryService } = {}) {
     // Capture the launcher's wake hook and interpose the pause gate. If no hook was set
     // (unusual), the gate degrades to a no-op forward.
     //
@@ -226,6 +228,9 @@ export class SessionHost {
       case 'query':
         reply(await this.onQuery(frame));
         return;
+      case 'execution_query':
+        reply(await this.onExecutionQuery(frame));
+        return;
       case 'control':
         await this.onControl(frame.op);
         return;
@@ -294,6 +299,18 @@ export class SessionHost {
       default:
         return this.benignError(`unknown query target: ${String(target)}`);
     }
+  }
+
+  private async onExecutionQuery(frame: Extract<InboundFrame, { kind: 'execution_query' }>): Promise<ExecutionQueryResultFrame> {
+    const result = this.options.execution_query === undefined
+      ? { status: 404 as const, body: { error: 'not_found' as const } }
+      : await this.options.execution_query.query({
+        token: frame.access_token, instance_id: frame.instance_id, organization_id: frame.organization_id,
+        surface: frame.surface, ...(frame.objective_id === undefined ? {} : { objective_id: frame.objective_id }),
+        ...(frame.run_id === undefined ? {} : { run_id: frame.run_id }), ...(frame.limit === undefined ? {} : { limit: frame.limit }),
+        ...(frame.cursor === undefined ? {} : { cursor: frame.cursor }),
+      });
+    return { kind: 'execution_query_result', v: PROTOCOL_VERSION, request_id: frame.request_id, status: result.status, body: result.body };
   }
 
   /**

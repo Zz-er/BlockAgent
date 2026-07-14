@@ -55,7 +55,7 @@ import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
 import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
 import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskAuthorityFromEnv, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
-import { CompletionEvidenceAttestor, CompletionGate, JsonlExecutionJournal, createEvidenceAttestationAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle } from '@block-agent/execution/index.js';
+import { CompletionEvidenceAttestor, CompletionGate, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -101,17 +101,25 @@ const DEFAULT_DASHBOARD_CEILING = 4 * 1024;
  */
 const turnBarriers = new WeakMap<AgentRuntime, () => Promise<void>>();
 const organizationAdmissionRuntimes = new WeakMap<AgentRuntime, OrganizationAdmissionRuntime>();
+const executionKernelRuntimes = new WeakMap<AgentRuntime, OrganizationAdmissionRuntime>();
 
 export interface OrganizationAdmissionRuntime {
   readonly admission: OrganizationAdmissionComposition;
   readonly journal: JsonlExecutionJournal;
   readonly completion_attestor: CompletionEvidenceAttestor;
   readonly completion_gate: CompletionGate;
+  readonly query?: ExecutionQueryPort;
+  readonly kernel?: ExecutionKernel;
 }
 
 /** The production-owned Organization Node admission/evidence composition for a launched agent. */
 export function organizationAdmissionRuntime(runtime: AgentRuntime): OrganizationAdmissionRuntime | undefined {
   return organizationAdmissionRuntimes.get(runtime);
+}
+
+/** Returns the opt-in Kernel diagnostic runtime only; legacy launches have none. */
+export function executionKernelRuntime(runtime: AgentRuntime): OrganizationAdmissionRuntime | undefined {
+  return executionKernelRuntimes.get(runtime);
 }
 
 /** The "all queued turns settled" promise for a runtime, or a resolved promise if none. */
@@ -430,6 +438,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
     ));
   });
   if (organization_admission !== undefined) organizationAdmissionRuntimes.set(runtime, organization_admission);
+  if (organization_admission?.query !== undefined) executionKernelRuntimes.set(runtime, organization_admission);
 
   // 6) Wake seam: a messages.ingest → ctx.wake → on_wake runs the turn loop. We chain
   //    each wake into a serialized tail so the CLI can await "all turns settled" after a
@@ -576,8 +585,9 @@ async function installEnabledApps(
   organizationTaskAuthority: OrganizationTaskAuthority | null,
 ): Promise<{ messages: MessagesApp | null; organization_admission?: OrganizationAdmissionRuntime }> {
   let messages: MessagesApp | null = null;
-  const organizationAdmission = (config.apps.im_proxy.enabled || config.apps.organization_assistant?.enabled === true)
-    ? await createOrganizationAdmissionRuntime(base)
+  const kernelConfig = config.execution_kernel;
+  const organizationAdmission = (kernelConfig?.enabled === true || config.apps.im_proxy.enabled || config.apps.organization_assistant?.enabled === true)
+    ? await createOrganizationAdmissionRuntime(base, kernelConfig?.enabled === true ? kernelConfig : undefined)
     : undefined;
 
   if (config.apps.agent_identity.enabled) {
@@ -700,7 +710,10 @@ async function installEnabledApps(
   return { messages, ...(organizationAdmission === undefined ? {} : { organization_admission: organizationAdmission }) };
 }
 
-async function createOrganizationAdmissionRuntime(base: string): Promise<OrganizationAdmissionRuntime> {
+async function createOrganizationAdmissionRuntime(
+  base: string,
+  kernelConfig?: NonNullable<LauncherConfig['execution_kernel']>,
+): Promise<OrganizationAdmissionRuntime> {
   let next = 0;
   const create_id = (kind: 'objective' | 'trigger' | 'event') => `organization-${kind}-${++next}`;
   const observation = createObservationAppendAuthority({ managed_declarations: {} });
@@ -708,10 +721,20 @@ async function createOrganizationAdmissionRuntime(base: string): Promise<Organiz
     authority_id: ORGANIZATION_NODE_ISSUER, authority_version: 1, semantics_sha256: 'a'.repeat(64), accepted_history: [],
     verifiers: { [ORGANIZATION_NODE_ISSUER]: organizationTaskEvidencePolicy() },
   });
+  const kernelAuthority = kernelConfig === undefined ? undefined : createKernelExecutionAuthority({
+    authority_id: 'organization-execution-kernel', authority_version: 1, semantics_sha256: 'b'.repeat(64),
+  });
   const io = createNodeJournalIo();
-  const journal = await JsonlExecutionJournal.open(join(base, 'organization_execution'), {
+  // The Kernel owns one directory per launched instance. Existing admission-only boots retain
+  // their legacy location; the explicit opt-in cannot collide with app storage.
+  const directory = kernelConfig === undefined ? join(base, 'organization_execution') : join(configuredExecutionBase(base), kernelConfig.instance_id);
+  const journal = await JsonlExecutionJournal.open(directory, {
     journal_id: 'organization-admission-v1', create_id, observation_authority: observation, evidence_authority: evidence,
-    io: { ...io, syncDirectory: async (directory) => { try { await io.syncDirectory(directory); } catch (error) { const code = (error as NodeJS.ErrnoException).code; if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error; } } },
+    // The pre-existing admission-only path retained its Windows compatibility behavior. The
+    // new Kernel runtime deliberately uses the trusted strict adapter and fails closed when
+    // parent-directory durability cannot be verified.
+    io: kernelConfig === undefined ? legacyAdmissionJournalIo(io) : io,
+    ...(kernelAuthority === undefined ? {} : { kernel_authority: kernelAuthority }),
   });
   for (const id of [...Object.keys(journal.state.objectives), ...Object.keys(journal.state.triggers), ...journal.events.map((event) => event.event_id)]) {
     const match = /^organization-(?:objective|trigger|event)-(\d+)$/.exec(id);
@@ -721,7 +744,46 @@ async function createOrganizationAdmissionRuntime(base: string): Promise<Organiz
   const admission = new OrganizationAdmissionComposition({
     adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: journal,
   });
-  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate: new CompletionGate(journal) });
+  const query = kernelConfig === undefined ? undefined : new JournalExecutionQueryPort(
+    kernelConfig.instance_id,
+    kernelConfig.organization_id,
+    () => journal.state,
+  );
+  const completion_gate = new CompletionGate(journal);
+  const kernel = kernelAuthority === undefined ? undefined : new ExecutionKernel({
+    journal,
+    outcome_handle: issueKernelOutcomeHandle(kernelAuthority),
+    command_handle: issueKernelCommandHandle(kernelAuthority),
+    control_handle: issueKernelControlHandle(kernelAuthority),
+    recovery_handle: issueKernelRecoveryHandle(kernelAuthority),
+    terminal_handle: issueKernelTerminalHandle(kernelAuthority),
+    turn_handle: issueKernelTurnFinishHandle(kernelAuthority),
+    blocker_handle: issueKernelBlockerProjectionHandle(kernelAuthority),
+    progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(kernelAuthority), create_event_id: () => `organization-progress-${++next}` }),
+    completion_gate,
+    create_id: (kind = 'kernel') => `organization-${kind}-${++next}`,
+    now: () => new Date().toISOString(),
+    limits: { max_turns: 16, max_commands: 64, deadline_ms: 300_000 },
+  });
+  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate, ...(query === undefined ? {} : { query }), ...(kernel === undefined ? {} : { kernel }) });
+}
+
+function configuredExecutionBase(appsBase: string): string {
+  return join(appsBase, '..', 'execution');
+}
+
+function legacyAdmissionJournalIo(io: ReturnType<typeof createNodeJournalIo>): ReturnType<typeof createNodeJournalIo> {
+  return {
+    ...io,
+    syncDirectory: async (directory) => {
+      try {
+        await io.syncDirectory(directory);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EINVAL')) throw error;
+      }
+    },
+  };
 }
 
 /**

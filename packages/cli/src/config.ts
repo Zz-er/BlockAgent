@@ -461,6 +461,7 @@ export function loadConfig(
   // `Record<string,string>` in the file; absent / malformed → undefined (nothing in
   // the default path reads it). Only string→string entries survive the narrowing.
   const contract_bindings = resolveContractBindings(file['contract_bindings']);
+  const execution_kernel = resolveExecutionKernel(flags, file, env);
 
   return {
     provider,
@@ -485,6 +486,7 @@ export function loadConfig(
     ...(max_turns_per_wake !== undefined ? { max_turns_per_wake } : {}),
     ...(allow_purge ? { allow_purge } : {}),
     ...(contract_bindings !== undefined ? { contract_bindings } : {}),
+    ...(execution_kernel === undefined ? {} : { execution_kernel }),
     // The file `loadConfig` actually consulted — so `/app *` write-backs target it
     // (not a re-guessed default). Always defined here (default file name when no flag).
     config_path: configPath,
@@ -656,6 +658,35 @@ function resolveContractBindings(v: unknown): Record<string, string> | undefined
     if (typeof val === 'string' && val.length > 0) out[k] = val;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Explicit opt-in only. A partial configuration is rejected rather than inventing scope. */
+function resolveExecutionKernel(
+  flags: ParsedFlags,
+  file: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): LauncherConfig['execution_kernel'] {
+  const fromFile = pickObject(file['execution_kernel']);
+  const enabled = pick(
+    asBool(flags['execution-kernel']),
+    asBool(fromFile['enabled']),
+    asBool(env['BLOCK_AGENT_EXECUTION_KERNEL']),
+  ) ?? false;
+  if (!enabled) return undefined;
+  const instance_id = pick(
+    asString(flags['execution-instance-id']),
+    asString(fromFile['instance_id']),
+    asString(env['BLOCK_AGENT_EXECUTION_INSTANCE_ID']),
+  );
+  const organization_id = pick(
+    asString(flags['execution-organization-id']),
+    asString(fromFile['organization_id']),
+    asString(env['BLOCK_AGENT_EXECUTION_ORGANIZATION_ID']),
+  );
+  if (instance_id === undefined || organization_id === undefined) {
+    throw new Error('execution kernel requires instance_id and organization_id');
+  }
+  return { enabled: true, instance_id, organization_id };
 }
 
 /**

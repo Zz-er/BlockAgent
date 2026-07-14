@@ -114,6 +114,21 @@ export interface QueryFrame extends Envelope {
   block_name?: string;
 }
 
+/** Authenticated, strictly read-only Execution Kernel diagnostic query. */
+export interface ExecutionQueryFrame extends Envelope {
+  kind: 'execution_query';
+  request_id: string;
+  /** Transport credential. Hosts must never echo or log it. */
+  access_token: string;
+  instance_id: string;
+  organization_id: string;
+  surface: 'objective' | 'run' | 'turn' | 'command' | 'context';
+  objective_id?: string;
+  run_id?: string;
+  limit?: number;
+  cursor?: string;
+}
+
 /**
  * `control` — timing/lifecycle control of the WAKE seam, NOT a policy decision (§2.8):
  *   - `'pause'`  → park incoming wakes (the `launch.ts` drain/park window).
@@ -181,6 +196,7 @@ export interface DetachFrame extends Envelope {
 export type InboundFrame =
   | SubmitFrame
   | QueryFrame
+  | ExecutionQueryFrame
   | ControlFrame
   | HelloFrame
   | SessionListFrame
@@ -340,6 +356,19 @@ export interface ContextDiffFrame extends Envelope {
   changed_apps: string[];
 }
 
+/** A response to one ExecutionQueryFrame. It never carries credentials or raw Journal data. */
+export interface ExecutionQueryResultFrame extends Envelope {
+  kind: 'execution_query_result';
+  request_id: string;
+  status: 200 | 400 | 401 | 403 | 404 | 500;
+  body: {
+    error?: 'bad_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'unavailable';
+    snapshot_cursor?: number;
+    items?: readonly unknown[];
+    next_cursor?: string;
+  };
+}
+
 /**
  * `capabilities` — the server half of the handshake (§4.2). Declares which message kinds
  * it `emits` / `accepts`, the negotiated optional `features` (server-derived context_diff,
@@ -425,6 +454,7 @@ export type OutboundFrame =
   | TurnFrame
   | ContextFrame
   | ContextDiffFrame
+  | ExecutionQueryResultFrame
   | CapabilitiesFrame
   | SessionListResultFrame
   | AttachResultFrame;
@@ -450,6 +480,7 @@ export const V0_EMITS: readonly OutboundKind[] = [
   'turn',
   'context',
   'context_diff',
+  'execution_query_result',
   'capabilities',
   'session_list_result',
   'attach_result',
@@ -458,6 +489,7 @@ export const V0_EMITS: readonly OutboundKind[] = [
 export const V0_ACCEPTS: readonly InboundKind[] = [
   'submit',
   'query',
+  'execution_query',
   'control',
   'hello',
   'session_list',

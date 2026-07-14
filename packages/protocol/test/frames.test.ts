@@ -36,6 +36,14 @@ describe('SessionProtocol v0 frames', () => {
     expect(JSON.parse(JSON.stringify(frame))).toEqual(frame);
   });
 
+  it('round-trips an authenticated execution diagnostic query', () => {
+    const frame: InboundFrame = {
+      kind: 'execution_query', v: PROTOCOL_VERSION, request_id: 'rq-1', access_token: 'test-token',
+      instance_id: 'agent-a', organization_id: 'org-a', surface: 'command', run_id: 'run-1', limit: 10,
+    };
+    expect(JSON.parse(JSON.stringify(frame))).toEqual(frame);
+  });
+
   it('round-trips a turn frame (TurnRecord ∩ {kind, ts})', () => {
     const frame: TurnFrame = {
       kind: 'turn',
@@ -72,8 +80,10 @@ describe('SessionProtocol v0 frames', () => {
     expect(PROTOCOL_VERSION).toBe('0');
     expect(V0_ACCEPTS).toContain('submit');
     expect(V0_ACCEPTS).toContain('hello');
+    expect(V0_ACCEPTS).toContain('execution_query');
     expect(V0_EMITS).toContain('turn');
     expect(V0_EMITS).toContain('capabilities');
+    expect(V0_EMITS).toContain('execution_query_result');
     // No overlap between inbound-accepted and outbound-emitted kinds.
     for (const k of V0_ACCEPTS) expect(V0_EMITS).not.toContain(k as never);
   });

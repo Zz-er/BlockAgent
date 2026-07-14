@@ -78,6 +78,12 @@ describe('loadConfig precedence', () => {
     expect(cfg.apps.agent_identity.enabled).toBe(true);
   });
 
+  it('keeps the execution kernel disabled unless explicitly configured', () => {
+    expect(loadConfig([], EMPTY_ENV).execution_kernel).toBeUndefined();
+    const enabled = loadConfig(['--execution-kernel', '--execution-instance-id', 'agent-a', '--execution-organization-id', 'org-a'], EMPTY_ENV);
+    expect(enabled.execution_kernel).toEqual({ enabled: true, instance_id: 'agent-a', organization_id: 'org-a' });
+  });
+
   it('never places an api key into the resolved config', () => {
     const env: NodeJS.ProcessEnv = {
       ANTHROPIC_API_KEY: 'sk-secret',

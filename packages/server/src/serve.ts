@@ -10,10 +10,11 @@
  * (e.g. from `loadConfig`, or a `{ provider: { kind: 'mock' } }` for an offline run).
  */
 
-import { launch } from '@block-agent/cli/launch.js';
+import { executionKernelRuntime, launch } from '@block-agent/cli/launch.js';
 import type { LauncherConfig } from '@block-agent/cli/types.js';
 
 import { SessionHost } from './session_host.js';
+import { ExecutionQueryService } from './execution_query.js';
 import { startWsTransport, type WsTransport, type AuthenticateFn, type HttpRouteHandler } from './ws_transport.js';
 
 /** Options for `serve`. */
@@ -33,6 +34,8 @@ export interface ServeOptions {
   controlToken?: string;
   /** Authenticated Organization/application route mounted beside the WS endpoint. */
   http_handler?: HttpRouteHandler;
+  /** Environment-supplied token for the optional Execution Kernel diagnostic surface. */
+  execution_query_token?: string;
 }
 
 /** A running server: the host, the WS transport, and a combined shutdown. */
@@ -57,7 +60,11 @@ export interface RunningServer {
  */
 export async function serve(config: LauncherConfig, opts: ServeOptions): Promise<RunningServer> {
   const agent = await launch(config);
-  const host = new SessionHost(agent);
+  const queryPort = executionKernelRuntime(agent.runtime)?.query;
+  const execution_query = queryPort === undefined || opts.execution_query_token === undefined
+    ? undefined
+    : new ExecutionQueryService(queryPort, { token: opts.execution_query_token });
+  const host = new SessionHost(agent, ...(execution_query === undefined ? [] : [{ execution_query }]));
   const transport = await startWsTransport(host, {
     port: opts.port,
     ...(opts.host !== undefined ? { host: opts.host } : {}),
@@ -67,6 +74,7 @@ export async function serve(config: LauncherConfig, opts: ServeOptions): Promise
     health: () => host.health(),
     ...(opts.controlToken !== undefined ? { controlToken: opts.controlToken } : {}),
     ...(opts.http_handler === undefined ? {} : { http_handler: opts.http_handler }),
+    ...(execution_query === undefined ? {} : { execution_query }),
   });
   return {
     host,

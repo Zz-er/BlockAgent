@@ -22,6 +22,7 @@
   "dependencies": {
     "@block-agent/app-organization_assistant": "*",
     "@block-agent/core": "*",
+    "@block-agent/execution": "*",
     "@block-agent/cli": "*",
     "@block-agent/protocol": "*",
     "ws": "^8.21.0"

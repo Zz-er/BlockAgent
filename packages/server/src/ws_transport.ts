@@ -16,11 +16,12 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
 import type { SessionHost, OutboundSink, HealthSnapshot } from './session_host.js';
+import type { ExecutionQueryService, ExecutionQuerySurface } from './execution_query.js';
 import type { InvokerContext } from '@block-agent/core/core/types.js';
 import {
   PROTOCOL_VERSION,
@@ -78,6 +79,8 @@ export interface WsTransportOptions {
   controlToken?: string;
   /** Optional authenticated application route mount on the same listener. */
   http_handler?: HttpRouteHandler;
+  /** Optional authenticated, read-only execution diagnostic service. */
+  execution_query?: ExecutionQueryService;
 }
 
 /** Loopback hosts that need no auth membrane in v0 (a local operator connection, §4.3). */
@@ -171,7 +174,7 @@ export function startWsTransport(
     // port (D6 §8 seam 3). `ws` would otherwise create its own bare server; we pass ours so a
     // plain HTTP request can be answered (health) while upgrades still reach the WS server.
     const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-      void handleHttp(req, res, host, opts.health, opts.controlToken, opts.http_handler);
+      void handleHttp(req, res, host, opts.health, opts.controlToken, opts.http_handler, opts.execution_query);
     });
     const wss = new WebSocketServer({ server: httpServer });
 
@@ -253,10 +256,29 @@ async function handleHttp(
   health: (() => HealthSnapshot) | undefined,
   controlToken: string | undefined,
   httpHandler: HttpRouteHandler | undefined,
+  executionQuery: ExecutionQueryService | undefined,
 ): Promise<void> {
   if (httpHandler !== undefined && await httpHandler(req, res)) return;
   // Strip any query string; we only match the path.
-  const path = (req.url ?? '').split('?')[0];
+  const path = (req.url ?? '').split('?')[0] ?? '';
+  if (executionQuery !== undefined && req.method === 'GET') {
+    const surface = executionSurfaceForPath(path);
+    if (surface !== undefined) {
+      const url = new URL(req.url ?? '/', 'http://localhost');
+      const request_id = requestId(req.headers['x-request-id']);
+      const result = await executionQuery.query({
+        token: typeof req.headers['x-block-agent-query'] === 'string' ? req.headers['x-block-agent-query'] : undefined,
+        instance_id: url.searchParams.get('instance_id') ?? '', organization_id: url.searchParams.get('organization_id') ?? '',
+        surface, ...(url.searchParams.has('objective_id') ? { objective_id: url.searchParams.get('objective_id') ?? '' } : {}),
+        ...(url.searchParams.has('run_id') ? { run_id: url.searchParams.get('run_id') ?? '' } : {}),
+        ...(url.searchParams.has('limit') ? { limit: Number(url.searchParams.get('limit')) } : {}),
+        ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor') ?? '' } : {}),
+      });
+      res.writeHead(result.status, { 'content-type': 'application/json', 'x-request-id': request_id });
+      res.end(JSON.stringify({ request_id, ...result.body }));
+      return;
+    }
+  }
   if (health !== undefined && req.method === 'GET' && path === '/health') {
     try {
       const body = JSON.stringify(health());
@@ -290,3 +312,5 @@ function requiredControlString(value: unknown, name: string): string { if (typeo
 function optionalControlString(value: unknown, name: string): string | undefined { return value === undefined ? undefined : requiredControlString(value, name); }
 function refreshCommandList(value: unknown): string[] { if (value === undefined) return []; if (!Array.isArray(value) || value.length > 8 || !value.every((item) => typeof item === 'string' && /^[a-z][a-z0-9_]*\.refresh$/.test(item))) throw new Error('refresh_commands invalid'); return [...new Set(value)]; }
 async function readBody(req: IncomingMessage): Promise<string> { const chunks: Buffer[] = []; let size = 0; for await (const chunk of req) { const buffer = Buffer.from(chunk); size += buffer.length; if (size > 16 * 1024) throw new Error('body too large'); chunks.push(buffer); } return Buffer.concat(chunks).toString('utf8'); }
+function executionSurfaceForPath(path: string): ExecutionQuerySurface | undefined { return ({ '/execution/v1/objectives': 'objective', '/execution/v1/runs': 'run', '/execution/v1/turns': 'turn', '/execution/v1/commands': 'command', '/execution/v1/contexts': 'context' } as const)[path]; }
+function requestId(value: string | string[] | undefined): string { return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value) ? value : randomUUID(); }
