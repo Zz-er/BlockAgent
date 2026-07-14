@@ -51,12 +51,13 @@ import { FocusApp } from '@block-agent/app-focus/manifest.js';
 // which must hold no app-domain knowledge); launch registers it so the im/task proxies'
 // `consumes` bind resolves.
 import { ImProxyApp } from '@block-agent/app-im_proxy/manifest.js';
+import { HttpImDeliveryServiceClient, ImDeliveryBindingResolver } from '@block-agent/app-im_proxy/keyed_delivery.js';
 import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js';
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
 import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
 import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskAuthorityFromEnv, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
-import { CompletionEvidenceAttestor, CompletionGate, ContextBlobStore, DurableObservationCommitter, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
+import { CompletionEvidenceAttestor, CompletionGate, ContextBlobStore, DeliveryEvidenceAttestor, DurableObservationCommitter, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createDeliveryEvidenceVerifierPolicy, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelDeliveryHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -737,7 +738,10 @@ async function createOrganizationAdmissionRuntime(
   const observation = createObservationAppendAuthority({ managed_declarations: managedEntry === undefined ? {} : { [managedEntry.full_name]: managedEntry.declaration } });
   const evidence = createEvidenceAttestationAuthority({
     authority_id: ORGANIZATION_NODE_ISSUER, authority_version: 1, semantics_sha256: 'a'.repeat(64), accepted_history: [],
-    verifiers: { [ORGANIZATION_NODE_ISSUER]: organizationTaskEvidencePolicy() },
+    verifiers: {
+      [ORGANIZATION_NODE_ISSUER]: organizationTaskEvidencePolicy(),
+      'im-delivery': createDeliveryEvidenceVerifierPolicy(),
+    },
   });
   const kernelAuthority = kernelConfig === undefined ? undefined : createKernelExecutionAuthority({
     authority_id: 'organization-execution-kernel', authority_version: 1, semantics_sha256: 'b'.repeat(64),
@@ -752,6 +756,7 @@ async function createOrganizationAdmissionRuntime(
     throw new Error('execution_kernel.organization_id must match ORGANIZATION_NODE_ORGANIZATION_ID');
   }
   const organization_id = configuredOrganization ?? environmentOrganization ?? 'organization-default';
+  const delivery = kernelConfig === undefined ? undefined : configuredImDeliveryRuntime();
   const journal = await JsonlExecutionJournal.open(directory, {
     journal_id: kernelConfig === undefined ? 'organization-admission-v1' : `execution:${kernelConfig.instance_id}:${organization_id}`,
     create_id, observation_authority: observation, evidence_authority: evidence,
@@ -772,6 +777,9 @@ async function createOrganizationAdmissionRuntime(
   };
   const admission = new OrganizationAdmissionComposition({
     adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: admissionPort,
+    ...(kernelConfig === undefined ? {} : {
+      delivery_binding_resolver: delivery?.admission_bindings ?? { resolve_logical_ref: () => undefined },
+    }),
   });
   const context_blobs = kernelConfig === undefined ? undefined : await ContextBlobStore.open(join(directory, 'contexts'));
   const query = kernelConfig === undefined ? undefined : new JournalExecutionQueryPort(
@@ -780,9 +788,14 @@ async function createOrganizationAdmissionRuntime(
     () => journal.state,
     context_blobs,
   );
+  const completion_attestor = new CompletionEvidenceAttestor({
+    journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER),
+    create_event_id: () => `organization-evidence-${++next}`,
+  });
   const completion_gate = new CompletionGate(journal);
   const observation_commit_port = kernelConfig === undefined ? undefined : new DurableObservationCommitter({
     journal, authority: observation, create_event_id: () => `organization-observation-${++next}`,
+    command_receipt_observer: organizationTerminalEvidenceObserver(completion_attestor),
   });
   const kernel = kernelAuthority === undefined ? undefined : new ExecutionKernel({
     journal,
@@ -795,11 +808,90 @@ async function createOrganizationAdmissionRuntime(
     blocker_handle: issueKernelBlockerProjectionHandle(kernelAuthority),
     progress_tracker: new ProgressTracker({ journal, finalizer: issueKernelProgressFinalizerHandle(kernelAuthority), create_event_id: () => `organization-progress-${++next}` }),
     completion_gate,
+    ...(delivery === undefined ? {} : {
+      delivery_handle: issueKernelDeliveryHandle(kernelAuthority),
+      delivery_resolver: delivery.resolver,
+      delivery_evidence_attestor: new DeliveryEvidenceAttestor({ journal, attestor: new CompletionEvidenceAttestor({
+        journal, verifier: issueEvidenceVerifierHandle(evidence, 'im-delivery'),
+        create_event_id: () => `delivery-evidence-${++next}`,
+      }) }),
+    }),
     create_id: (kind = 'kernel') => `organization-${kind}-${++next}`,
     now: () => new Date().toISOString(),
     limits: { max_turns: 16, max_commands: 64, deadline_ms: 300_000 },
   });
-  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate, ...(query === undefined ? {} : { query }), ...(kernel === undefined ? {} : { kernel }), ...(observation_commit_port === undefined ? {} : { observation_commit_port }), ...(context_blobs === undefined ? {} : { context_blobs }), ...(kernel === undefined ? {} : { bind_execution_wake: (wake: (admission_id: string) => void) => { executionWake = wake; } }) });
+  return Object.freeze({ admission, journal, completion_attestor, completion_gate, ...(query === undefined ? {} : { query }), ...(kernel === undefined ? {} : { kernel }), ...(observation_commit_port === undefined ? {} : { observation_commit_port }), ...(context_blobs === undefined ? {} : { context_blobs }), ...(kernel === undefined ? {} : { bind_execution_wake: (wake: (admission_id: string) => void) => { executionWake = wake; } }) });
+}
+
+function configuredImDeliveryRuntime(): {
+  readonly resolver: ImDeliveryBindingResolver;
+  readonly admission_bindings: { resolve_logical_ref(logical_ref: string): string | undefined };
+} | undefined {
+  const base_url = process.env['BLOCK_AGENT_IM_DELIVERY_URL'];
+  const token = process.env['BLOCK_AGENT_IM_DELIVERY_TOKEN'];
+  const encoded = process.env['BLOCK_AGENT_IM_DELIVERY_BINDINGS'];
+  if (base_url === undefined && token === undefined && encoded === undefined) return undefined;
+  if (base_url === undefined || token === undefined || encoded === undefined || token.length === 0) {
+    throw new Error('IM delivery runtime configuration is incomplete');
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(encoded); } catch { throw new Error('IM delivery bindings are invalid'); }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('IM delivery bindings are invalid');
+  }
+  const bindings: Record<string, { conversation_id: string }> = {};
+  const logical: Record<string, string> = {};
+  for (const [logical_ref, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!/^org-delivery:[A-Za-z0-9._-]{1,128}$/.test(logical_ref)
+        || typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Error('IM delivery bindings are invalid');
+    }
+    const item = value as Record<string, unknown>;
+    if (Object.keys(item).length !== 2 || typeof item.binding_ref !== 'string'
+        || typeof item.conversation_id !== 'string'
+        || !/^imb_v1_[A-Za-z0-9_-]{16,128}$/.test(item.binding_ref)
+        || item.conversation_id.length === 0) throw new Error('IM delivery bindings are invalid');
+    if (bindings[item.binding_ref] !== undefined) throw new Error('IM delivery bindings are invalid');
+    bindings[item.binding_ref] = { conversation_id: item.conversation_id };
+    logical[logical_ref] = item.binding_ref;
+  }
+  const client = new HttpImDeliveryServiceClient({ base_url, token });
+  return {
+    resolver: new ImDeliveryBindingResolver({ client, bindings }),
+    admission_bindings: { resolve_logical_ref: (logical_ref) => logical[logical_ref] },
+  };
+}
+
+function organizationTerminalEvidenceObserver(attestor: CompletionEvidenceAttestor) {
+  return {
+    observe: async (receipt: import('@block-agent/execution/model.js').CommittedCommandReceiptV1) => {
+      if (receipt.command.name !== 'organization_assistant.task_mutate'
+          || receipt.receipt.kind !== 'succeeded') return;
+      const result = receipt.receipt.result;
+      if (typeof result !== 'object' || result === null || Array.isArray(result)) return;
+      const evidence = result as Record<string, unknown>;
+      if (evidence.kind !== 'organization_task_terminal'
+          || evidence.objective_id !== receipt.envelope.objective_id
+          || evidence.run_id !== receipt.envelope.run_id
+          || evidence.call_id !== receipt.envelope.call_id
+          || typeof evidence.request_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(evidence.request_sha256)
+          || typeof evidence.source_revision !== 'number'
+          || !Number.isSafeInteger(evidence.source_revision) || evidence.source_revision < 1) return;
+      await attestor.attest({
+        version: 1,
+        evidence_id: `organization-terminal:${receipt.envelope.call_id}:${evidence.request_sha256}`,
+        objective_id: receipt.envelope.objective_id,
+        run_id: receipt.envelope.run_id,
+        requirement_id: 'organization-task-terminal',
+        source: {
+          event_id: receipt.command_receipt_event_id,
+          journal_seq: receipt.journal_seq,
+          event_family: 'command.receipt_committed',
+          receipt_id: receipt.command_receipt_event_id,
+        },
+      });
+    },
+  };
 }
 
 function configuredExecutionBase(appsBase: string): string {

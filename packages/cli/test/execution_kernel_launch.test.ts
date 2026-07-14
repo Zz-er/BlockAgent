@@ -72,4 +72,29 @@ describe('execution kernel launch composition', () => {
 
     await expect(launch(config(root, { enabled: true, instance_id: '../unsafe', organization_id: 'org-one' }))).rejects.toThrow('execution_kernel configuration is invalid');
   });
+
+  it('fails closed for reply admission when the composition has no authenticated opaque delivery binding', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-delivery-denied-'));
+    roots.push(root);
+    const enabled = await launch(config(root, { enabled: true, instance_id: 'agent-delivery', organization_id: 'org-delivery' }));
+    expect(() => organizationAdmissionRuntime(enabled.runtime)!.admission.im_trigger({
+      delivery_dedupe_key: 'reply-1', object_ref: 'opaque-conversation', source_revision: 1,
+      delivery_binding_ref: 'org-delivery:missing-binding',
+    })).toThrow('composition-issued handle');
+    await organizationAdmissionRuntime(enabled.runtime)!.journal.close();
+  });
+
+  it('fails launch closed for partial IM delivery configuration', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-delivery-config-'));
+    roots.push(root);
+    const previous = process.env['BLOCK_AGENT_IM_DELIVERY_URL'];
+    process.env['BLOCK_AGENT_IM_DELIVERY_URL'] = 'http://127.0.0.1:1';
+    try {
+      await expect(launch(config(root, { enabled: true, instance_id: 'agent-config', organization_id: 'org-config' })))
+        .rejects.toThrow('IM delivery runtime configuration is incomplete');
+    } finally {
+      if (previous === undefined) delete process.env['BLOCK_AGENT_IM_DELIVERY_URL'];
+      else process.env['BLOCK_AGENT_IM_DELIVERY_URL'] = previous;
+    }
+  });
 });

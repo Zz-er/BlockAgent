@@ -277,6 +277,22 @@ function committer(
 }
 
 describe('durable observation barrier', () => {
+  it('awaits an authoritative command-receipt observer on new and replayed receipts', async () => {
+    const root = await tempRoot();
+    const journal = await open(root);
+    await seedCommand(journal);
+    const observed: string[] = [];
+    let event = 0;
+    const port = new DurableObservationCommitter({
+      journal, authority: authorityByJournal.get(journal)!, create_event_id: () => `observer-${++event}`,
+      command_receipt_observer: { observe: async (receipt) => { observed.push(receipt.command_receipt_event_id); } },
+    });
+    const input = { version: 1 as const, command: COMMAND.command, envelope: ENVELOPE, receipt: RECEIPT };
+    const replay = await port.commit_command_receipt(input);
+    await port.commit_command_receipt(input);
+    expect(observed).toEqual([replay.command_receipt_event_id, replay.command_receipt_event_id]);
+    await journal.close();
+  });
   it('holds the authority queue across generation so a concurrent receipt cannot cross', async () => {
     const root = await tempRoot();
     const journal = await open(root);

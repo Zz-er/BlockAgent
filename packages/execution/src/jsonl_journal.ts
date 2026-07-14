@@ -31,6 +31,7 @@ import {
   reduceExecutionEvent,
   upcastExecutionEventEnvelopeAfterHashVerification,
 } from './model.js';
+import { ensureDurableDirectory } from './durable_directory.js';
 import {
   createObservationAppendAuthority,
   type ObservationAppendAuthority,
@@ -123,7 +124,7 @@ interface WriterLock {
 
 export function createNodeJournalIo(options: NodeDirectoryDurabilityOptions = {}): JournalIo {
   return {
-    mkdir: async (path) => { await mkdir(path, { recursive: true }); },
+    mkdir: async (path) => { await mkdir(path); },
     readFile: async (path) => readFile(path),
     openFile: async (path, flags) => {
       const handle = await openNodeFile(path, flags);
@@ -215,7 +216,7 @@ export class JsonlExecutionJournal {
     assertNonEmpty(options?.journal_id, 'journal_id');
     const io = options.io ?? createNodeJournalIo();
     const directory = resolve(directoryInput);
-    await io.mkdir(directory);
+    await ensureDurableDirectory(directory, io);
     const canonicalDirectory = await realpath(directory);
     const lock = await acquireWriterLock(canonicalDirectory);
     let file: JournalFile | undefined;

@@ -34,6 +34,11 @@ export interface DiagnosticTraceSink {
   write(value: ProjectedObservationV1): void | Promise<void>;
 }
 
+/** Narrow authoritative receipt observer used by composition-owned evidence adapters. */
+export interface AuthoritativeCommandReceiptObserver {
+  observe(receipt: CommittedCommandReceiptV1): Promise<void>;
+}
+
 function validateCommandCommitRequest(request: CommandReceiptCommitRequestV1): void {
   assertExactObject(request, ['version', 'command', 'envelope', 'receipt'], 'command commit request');
   if (request.version !== 1) throw new Error('command commit request.version must be 1');
@@ -152,6 +157,7 @@ export interface DurableObservationCommitterOptions {
   create_event_id: () => string;
   max_observation_bytes?: number;
   trace_sink?: DiagnosticTraceSink;
+  command_receipt_observer?: AuthoritativeCommandReceiptObserver;
 }
 
 export class DurableObservationCommitter implements ObservationCommitPort {
@@ -160,6 +166,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
   readonly #createEventId: () => string;
   readonly #maxBytes: number;
   readonly #traceSink: DiagnosticTraceSink | undefined;
+  readonly #commandReceiptObserver: AuthoritativeCommandReceiptObserver | undefined;
   readonly #credentialDenylist: ReadonlySet<string>;
   readonly #managedDeclarations: Readonly<Record<string, ManagedCommandDeclaration>>;
   #queue: Promise<void> = Promise.resolve();
@@ -174,6 +181,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
     this.#createEventId = options.create_event_id;
     this.#maxBytes = options.max_observation_bytes ?? DEFAULT_MAX_OBSERVATION_BYTES;
     this.#traceSink = options.trace_sink;
+    this.#commandReceiptObserver = options.command_receipt_observer;
     const authority = observationAuthoritySnapshot(options.authority);
     this.#credentialDenylist = new Set(authority.credential_keys);
     this.#managedDeclarations = authority.managed_declarations;
@@ -300,6 +308,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
       if (canonicalJson(record) !== canonicalJson(sanitized)) {
         throw new Error(`command receipt for call_id ${request.envelope.call_id} conflicts`);
       }
+      await this.#commandReceiptObserver?.observe(existing);
       return commandCommitReceipt(existing);
     }
     const event_id = this.#createEventId();
@@ -318,6 +327,7 @@ export class DurableObservationCommitter implements ObservationCommitPort {
     if (committed === undefined || appended.event_id !== committed.command_receipt_event_id) {
       throw new Error('durable command receipt was not projected');
     }
+    await this.#commandReceiptObserver?.observe(committed);
     return commandCommitReceipt(committed);
   }
 

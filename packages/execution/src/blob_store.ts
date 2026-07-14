@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
 import { directorySyncFor, type NodeDirectoryDurabilityOptions } from './windows_durability.js';
+import { ensureDurableDirectory } from './durable_directory.js';
 
 export interface ContextBlobRef {
   sha256: string;
@@ -27,6 +28,7 @@ export interface ContextBlobStoreOptions {
 }
 
 export interface BlobStoreIo {
+  mkdir(path: string): Promise<void>;
   syncDirectoryStrict(path: string): Promise<void>;
 }
 
@@ -49,7 +51,8 @@ export class ContextBlobStore {
     options: ContextBlobStoreOptions = {},
   ): Promise<ContextBlobStore> {
     const directory = resolve(directoryInput);
-    await mkdir(directory, { recursive: true });
+    const io = options.io ?? createNodeBlobStoreIo();
+    await ensureDurableDirectory(directory, { mkdir: io.mkdir, syncDirectory: io.syncDirectoryStrict });
     const store = new ContextBlobStore(await realpath(directory), options);
     await store.cleanupTemporaryFiles();
     return store;
@@ -207,6 +210,7 @@ function containsCredentialKey(value: unknown): boolean {
 
 export function createNodeBlobStoreIo(options: NodeDirectoryDurabilityOptions = {}): BlobStoreIo {
   return {
+    mkdir: async (path) => { await mkdir(path); },
     syncDirectoryStrict: async (directory) => {
       if ((options.platform ?? process.platform) === 'win32') {
         await directorySyncFor(options)(directory);

@@ -14,7 +14,7 @@ afterEach(async () => Promise.all(roots.splice(0).map((root) => rm(root, { recur
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'block-agent-query-context-'));
   roots.push(root);
-  const blobs = await ContextBlobStore.open(root, { io: { syncDirectoryStrict: async () => undefined } });
+  const blobs = await ContextBlobStore.open(root, { io: { mkdir: async () => undefined, syncDirectoryStrict: async () => undefined } });
   const content = Buffer.from(JSON.stringify([{ tier: 'stable', rendered: 'provider payload must not escape', cache_boundary: true }]));
   const ref = await blobs.put(content);
   const context: KernelTurnContextRecordV1 = {

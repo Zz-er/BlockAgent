@@ -20,7 +20,7 @@ async function root() {
 
 function store(path: string, options: Parameters<typeof ContextBlobStore.open>[1] = {}) {
   return ContextBlobStore.open(path, {
-    io: { syncDirectoryStrict: async () => undefined },
+    io: { mkdir: async () => undefined, syncDirectoryStrict: async () => undefined },
     ...options,
   });
 }
