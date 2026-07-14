@@ -195,6 +195,7 @@ const MAX_BACKFILL_PER_CONV = BACKFILL_PAGE * 10;
 
 const CAP_BLOCK_WRITE: Capability = { name: 'block:write' };
 const CAP_NET_HTTP: Capability = { name: 'net:http' };
+const CAP_REPLY_CURRENT_TRIGGER: Capability = { name: 'reply:current_trigger' };
 
 // ============================================================================
 // Display-label sanitization fence (§7) — `from`/`mentions` are CONTENT, sanitized
@@ -941,6 +942,20 @@ function replyCommand(app: ImProxyApp): CommandManifest<ImProxyState> {
   };
 }
 
+/** Policy anchor for the opaque delivery handle; target selection never enters this command. */
+function kernelReplyPolicyCommand(): CommandManifest<ImProxyState> {
+  return {
+    name: 'reply_current_trigger',
+    description: 'Authorize the Execution Kernel composition-bound current-trigger reply.',
+    capabilities: [CAP_REPLY_CURRENT_TRIGGER],
+    allowed_invokers: ['kernel'],
+    invoke: async () => ({
+      ok: false,
+      error: 'reply_current_trigger is available only through the composition-bound delivery handle',
+    }),
+  };
+}
+
 /** Pull a `string[]` mentions arg, dropping non-strings; undefined when absent. */
 function readMentions(v: unknown): string[] | undefined {
   return Array.isArray(v) ? (v as unknown[]).filter((m): m is string => typeof m === 'string') : undefined;
@@ -1625,6 +1640,7 @@ export class ImProxyApp {
       commands: [
         () => sendCommand(app),
         () => replyCommand(app),
+        () => kernelReplyPolicyCommand(),
         () => ingestCommand(app),
         () => openCommand(),
         () => listCommand(),

@@ -13,6 +13,7 @@ declare const commandBrand: unique symbol;
 declare const controlBrand: unique symbol;
 declare const recoveryBrand: unique symbol;
 declare const terminalBrand: unique symbol;
+declare const deliveryBrand: unique symbol;
 
 export interface KernelExecutionAuthority { readonly [kernelBrand]: true }
 export interface KernelTurnFinishHandle { readonly [turnBrand]: true }
@@ -23,6 +24,7 @@ export interface KernelCommandHandle { readonly [commandBrand]: true }
 export interface KernelControlHandle { readonly [controlBrand]: true }
 export interface KernelRecoveryHandle { readonly [recoveryBrand]: true }
 export interface KernelTerminalHandle { readonly [terminalBrand]: true }
+export interface KernelDeliveryHandle { readonly [deliveryBrand]: true }
 
 export interface KernelExecutionAuthorityOptions {
   readonly authority_id: string;
@@ -36,11 +38,11 @@ export interface KernelAuthoritySnapshotV1 extends KernelExecutionAuthorityOptio
 }
 
 export type KernelHandleKind =
-  | 'turn' | 'blocker' | 'progress' | 'outcome' | 'command' | 'control' | 'recovery' | 'terminal';
+  | 'turn' | 'blocker' | 'progress' | 'outcome' | 'command' | 'control' | 'recovery' | 'delivery' | 'terminal';
 export type KernelScopedHandle =
   | KernelTurnFinishHandle | KernelBlockerProjectionHandle | KernelProgressFinalizerHandle
   | KernelOutcomeHandle | KernelCommandHandle | KernelControlHandle | KernelRecoveryHandle
-  | KernelTerminalHandle;
+  | KernelDeliveryHandle | KernelTerminalHandle;
 interface HandleRecord { readonly authority: KernelExecutionAuthority; readonly kind: KernelHandleKind }
 const roots = new WeakMap<object, KernelAuthoritySnapshotV1>();
 const handles = new WeakMap<object, HandleRecord>();
@@ -103,6 +105,8 @@ export const issueKernelRecoveryHandle = (authority: KernelExecutionAuthority): 
   issueScoped<KernelRecoveryHandle>(authority, 'recovery');
 export const issueKernelTerminalHandle = (authority: KernelExecutionAuthority): KernelTerminalHandle =>
   issueScoped<KernelTerminalHandle>(authority, 'terminal');
+export const issueKernelDeliveryHandle = (authority: KernelExecutionAuthority): KernelDeliveryHandle =>
+  issueScoped<KernelDeliveryHandle>(authority, 'delivery');
 
 export function kernelAuthoritySnapshot(
   authority: KernelExecutionAuthority,
@@ -152,6 +156,7 @@ export function isManagedKernelEvent(
     || event.payload.type === 'approval.requested'
     || event.payload.type === 'approval.resolved'
     || event.payload.type === 'kernel.control_committed'
+    || event.payload.type.startsWith('delivery.')
     || event.payload.type === 'run.terminal'
     || event.payload.type === 'objective.terminal';
 }
@@ -171,7 +176,8 @@ export function assertKernelEventMatchesAuthority(
           : payload.type === 'approval.requested' || payload.type === 'approval.resolved'
             ? payload.approval.authority_fingerprint_sha256
             : payload.type === 'kernel.control_committed' ? payload.control.authority_fingerprint_sha256
-              : payload.type.startsWith('command.') ? payload.call.authority_fingerprint_sha256
+              : payload.type.startsWith('delivery.') ? payload.delivery.authority_fingerprint_sha256
+                : payload.type.startsWith('command.') ? payload.call.authority_fingerprint_sha256
                 : payload.type.startsWith('turn.') ? payload.turn.authority_fingerprint_sha256
                   : payload.authority_fingerprint_sha256;
   if (fingerprint !== scopeFingerprint(rootSnapshot(authority), expectedScope)) {
@@ -196,6 +202,7 @@ export function scopeForEvent(type: string): KernelHandleKind {
       || type === 'command.recovery_uncertain') return 'recovery';
   if (type.startsWith('command.') || type.startsWith('approval.')) return 'command';
   if (type === 'kernel.control_committed') return 'control';
+  if (type.startsWith('delivery.')) return 'delivery';
   if (type === 'run.terminal' || type === 'objective.terminal') return 'terminal';
   throw new Error(`unsupported Kernel managed event type ${type}`);
 }

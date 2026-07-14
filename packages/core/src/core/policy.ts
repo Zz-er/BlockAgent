@@ -71,6 +71,7 @@ export const CAP = {
   cred_read_blob: 'cred:read_blob',
   net_http: 'net:http',
   dangerous: 'op:dangerous',
+  reply_current_trigger: 'reply:current_trigger',
 } as const;
 
 // ============================================================================
@@ -134,6 +135,8 @@ export interface PolicyTable {
   user: InvokerPolicy;
   agent: InvokerPolicy;
   app: InvokerPolicy;
+  /** Execution Kernel: only the composition-bound final-reply capability is granted. */
+  kernel: InvokerPolicy;
   /**
    * The tightened lane for untrusted (cross-process) apps (UH-2 §3.8). Selected
    * ONLY when an `invoker:'app'` call carries `trust:'sandboxed'`; a plain `app`
@@ -196,6 +199,11 @@ export function default_policy_table(): PolicyTable {
         CAP.net_http,
         CAP.dangerous,
       ]),
+      needs_approval: new Set<string>(),
+      denied: new Set<string>(),
+    },
+    kernel: {
+      granted: new Set([CAP.reply_current_trigger]),
       needs_approval: new Set<string>(),
       denied: new Set<string>(),
     },
@@ -344,6 +352,17 @@ export class PolicyEngine implements PolicyEngineContract {
     //     restriction. This runs FIRST so a forbidden invoker is denied regardless
     //     of capabilities. O(1): a small injected array membership test (INV #19).
     const allowed = this.resolve_allowed_invokers(call.full_name);
+    const declared = this.resolve_caps(call.full_name).map((cap) => cap.name);
+    if (ctx.invoker === 'kernel') {
+      if (!allowed?.includes('kernel')) {
+        return deny(`kernel invoker is not explicitly permitted to run '${call.full_name}'`);
+      }
+      if (declared.length !== 1 || declared[0] !== CAP.reply_current_trigger) {
+        return deny(
+          `kernel command '${call.full_name}' must declare exactly '${CAP.reply_current_trigger}'`,
+        );
+      }
+    }
     if (allowed && !allowed.includes(ctx.invoker)) {
       return deny(
         `invoker '${ctx.invoker}' is not permitted to run '${call.full_name}' ` +
@@ -403,6 +422,7 @@ export class PolicyEngine implements PolicyEngineContract {
     // granted. `is_policy_table` already rejects 3-row tables for the positional
     // form; this covers the options-bag form too.
     if (sandboxed) return this.table.sandboxed ?? default_policy_table().sandboxed;
+    if (ctx.invoker === 'kernel') return this.table.kernel ?? default_policy_table().kernel;
     return this.table[ctx.invoker];
   }
 
@@ -534,6 +554,7 @@ function is_policy_table(arg: PolicyTable | PolicyEngineOptions): arg is PolicyT
     !!maybe.user &&
     !!maybe.agent &&
     !!maybe.app &&
+    !!maybe.kernel &&
     !!maybe.sandboxed &&
     maybe.user.granted instanceof Set
   );

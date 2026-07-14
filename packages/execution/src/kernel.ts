@@ -9,6 +9,7 @@ import type {
   GenerationContextCommitV1,
   InvocationEnvelopeV1,
   ProposedCall,
+  DeliveryBindingResolver,
 } from '@block-agent/core/runtime/execution_contract.js';
 
 import { CompletionGate } from './completion.js';
@@ -26,15 +27,18 @@ import type {
   KernelRecoveryHandle,
   KernelTerminalHandle,
   KernelTurnFinishHandle,
+  KernelDeliveryHandle,
 } from './kernel_authority.js';
 import type {
   KernelCallRecordV1,
   KernelTurnRecordV1,
   RunRecord,
   StopReason,
+  KernelDeliveryRecordV1,
 } from './model.js';
 import { immutableClone } from './model.js';
 import { ProgressTracker } from './progress.js';
+import type { DeliveryEvidenceAttestor } from './final_delivery.js';
 
 type KernelJournal = ExecutionJournal | JsonlExecutionJournal;
 
@@ -90,6 +94,9 @@ export interface ExecutionKernelOptions {
   readonly terminal_handle: KernelTerminalHandle;
   readonly turn_handle: KernelTurnFinishHandle;
   readonly blocker_handle: KernelBlockerProjectionHandle;
+  readonly delivery_handle?: KernelDeliveryHandle;
+  readonly delivery_resolver?: DeliveryBindingResolver;
+  readonly delivery_evidence_attestor?: DeliveryEvidenceAttestor;
   readonly progress_tracker: ProgressTracker;
   readonly completion_gate: CompletionGate;
   readonly create_id: (kind?: string) => string;
@@ -141,6 +148,9 @@ export class ExecutionKernel implements ExecutionDriver {
   readonly #terminal: KernelTerminalHandle;
   readonly #turn: KernelTurnFinishHandle;
   readonly #blocker: KernelBlockerProjectionHandle;
+  readonly #delivery: KernelDeliveryHandle | undefined;
+  readonly #deliveryResolver: DeliveryBindingResolver | undefined;
+  readonly #deliveryEvidence: DeliveryEvidenceAttestor | undefined;
   readonly #progress: ProgressTracker;
   readonly #gate: CompletionGate;
   readonly #createId: (kind?: string) => string;
@@ -162,6 +172,9 @@ export class ExecutionKernel implements ExecutionDriver {
     this.#terminal = options.terminal_handle;
     this.#turn = options.turn_handle;
     this.#blocker = options.blocker_handle;
+    this.#delivery = options.delivery_handle;
+    this.#deliveryResolver = options.delivery_resolver;
+    this.#deliveryEvidence = options.delivery_evidence_attestor;
     this.#progress = options.progress_tracker;
     this.#gate = options.completion_gate;
     this.#createId = options.create_id;
@@ -209,6 +222,12 @@ export class ExecutionKernel implements ExecutionDriver {
 
       for (;;) {
         run = this.#journal.state.runs[run.run_id]!;
+        const durableDelivery = this.#journal.state.kernel_deliveries_by_run_id[run.run_id];
+        if (durableDelivery !== undefined || run.state === 'awaiting_delivery') {
+          const finalTurn = this.#journal.state.kernel_turns_by_turn_id[durableDelivery?.turn_id ?? ''];
+          if (finalTurn?.outcome?.kind !== 'final_candidate') throw new Error('durable delivery final candidate is missing');
+          return this.#driveDelivery(run, finalTurn.turn_id, finalTurn.outcome.text);
+        }
         if (this.#deadlineReached(run) && run.termination_intent === undefined) {
           await this.#serializeAuthority(() => this.#commitDeadlineNow(run));
           run = this.#journal.state.runs[run.run_id]!;
@@ -377,12 +396,118 @@ export class ExecutionKernel implements ExecutionDriver {
       return { wake_seq: this.#journal.state.seq, stop_reason: stop, turns: run.turn_count };
     }
     if (proposal.kind === 'final_candidate') {
-      await this.#pauseRun(run, `await-delivery:${turn.turn_id}`, 'final candidate awaiting Task 9 delivery');
-      return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: run.turn_count };
+      return this.#driveDelivery(run, turn.turn_id, proposal.text);
     }
     if (stop !== undefined) return this.#terminalResult(run, stop, run.turn_count);
     if (progress.stop_reason === 'no_progress') return this.#terminalResult(run, 'no_progress', run.turn_count);
     return undefined;
+  }
+
+  async #driveDelivery(run: RunRecord, turnId: string, text: string): Promise<ExecutionResult> {
+    if (this.#delivery === undefined || this.#deliveryResolver === undefined
+        || this.#deliveryEvidence === undefined || run.delivery_binding_ref === undefined) {
+      return this.#terminalResult(run, 'delivery_failed', run.turn_count);
+    }
+    const handle = await this.#deliveryResolver.resolve(run.delivery_binding_ref);
+    if (handle === null) return this.#terminalResult(run, 'delivery_failed', run.turn_count);
+    const requestSha = deliveryRequestDigest(run.delivery_binding_ref, text);
+    const deliveryId = `${turnId}:delivery`;
+    const envelope: InvocationEnvelopeV1 = immutableClone({
+      version: 1, objective_id: run.objective_id, run_id: run.run_id, turn_id: turnId,
+      call_id: deliveryId, attempt: 1, idempotency_key: requestSha,
+      deadline_at: run.deadline_at, fence_token: `${run.run_id}:${run.authorization_epoch}:${deliveryId}`,
+    });
+    let record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id];
+    if (record === undefined) {
+      const prepared = this.#deliveryRecord(run, turnId, deliveryId, requestSha, envelope, 'prepared');
+      await this.#appendDelivery('delivery.prepared', prepared);
+      record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+    } else if (record.request_sha256 !== requestSha || record.binding_ref !== run.delivery_binding_ref) {
+      throw new Error('durable delivery payload or binding changed');
+    }
+    if (record.state === 'receipt_committed') return this.#completeDelivered(record);
+
+    if (record.state === 'prepared') {
+      const dispatched = await this.#serializeAuthority(async () => {
+        const current = this.#journal.state.runs[run.run_id]!;
+        if (current.authorization_epoch !== record!.authorization_epoch
+            || current.termination_intent !== undefined || current.state !== 'awaiting_delivery') return false;
+        await this.#appendDelivery('delivery.dispatched', this.#withoutDeliveryAuthority(record!, 'dispatched'));
+        return true;
+      });
+      if (!dispatched) {
+        const current = this.#journal.state.runs[run.run_id]!;
+        return this.#terminalResult(current, current.termination_intent === undefined
+          ? 'authorization_revoked' : this.#terminationReason(current), current.turn_count);
+      }
+      await this.#fault('before_external_commit');
+      let deliveryPromise: ReturnType<typeof handle.deliver> | undefined;
+      const finalFence = await this.#serializeAuthority(async () => {
+        const current = this.#journal.state.runs[run.run_id]!;
+        if (current.authorization_epoch !== record!.authorization_epoch
+            || current.termination_intent !== undefined || current.state !== 'awaiting_delivery') return false;
+        deliveryPromise = handle.deliver(text, envelope);
+        return true;
+      });
+      if (!finalFence) {
+        record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+        const currentEpoch = this.#journal.state.runs[run.run_id]!.authorization_epoch;
+        await this.#appendDelivery('delivery.uncertain', {
+          ...this.#withoutDeliveryAuthority(record, 'uncertain'),
+          authorization_epoch: currentEpoch,
+          reason: 'delivery send fenced by control after durable dispatch',
+        });
+        return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+      }
+      let outcome;
+      try { outcome = await deliveryPromise!; }
+      catch (error) { outcome = { kind: 'uncertain' as const, reason: errorMessage(error) }; }
+      await this.#fault('after_external_commit');
+      record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+      if (outcome.kind === 'receipt') {
+        await this.#appendDelivery('delivery.receipt_committed', {
+          ...this.#withoutDeliveryAuthority(record, 'receipt_committed'), receipt: outcome.receipt,
+        });
+        return this.#completeDelivered(this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!);
+      }
+      if (outcome.kind === 'failed') return this.#terminalResult(
+        this.#journal.state.runs[run.run_id]!, 'delivery_failed', run.turn_count);
+      await this.#appendDelivery('delivery.uncertain', {
+        ...this.#withoutDeliveryAuthority(record, 'uncertain'), reason: outcome.reason,
+      });
+      return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+    }
+
+    await this.#appendDelivery('delivery.reconcile_started',
+      this.#withoutDeliveryAuthority(record, 'dispatched'));
+    let outcome;
+    try { outcome = await handle.reconcile(envelope); }
+    catch (error) { outcome = { kind: 'unknown' as const, reason: errorMessage(error) }; }
+    record = this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!;
+    if (outcome.kind === 'receipt') {
+      await this.#appendDelivery('delivery.receipt_committed', {
+        ...this.#withoutDeliveryAuthority(record, 'receipt_committed'), receipt: outcome.receipt,
+      });
+      return this.#completeDelivered(this.#journal.state.kernel_deliveries_by_run_id[run.run_id]!);
+    }
+    if (outcome.kind === 'conflict') return this.#terminalResult(
+      this.#journal.state.runs[run.run_id]!, 'delivery_failed', run.turn_count);
+    await this.#appendDelivery('delivery.uncertain', {
+      ...this.#withoutDeliveryAuthority(record, 'uncertain'),
+      reason: outcome.kind === 'unknown' ? outcome.reason : 'delivery reconciliation pending',
+    });
+    return { wake_seq: this.#journal.state.seq, stop_reason: 'command_uncertain', turns: run.turn_count };
+  }
+
+  async #completeDelivered(record: KernelDeliveryRecordV1): Promise<ExecutionResult> {
+    await this.#deliveryEvidence!.attest(record);
+    await this.#projectBlockers(record.objective_id, record.run_id);
+    const decision = this.#gate.evaluate(record.objective_id);
+    const run = this.#journal.state.runs[record.run_id]!;
+    if (!decision.satisfied || decision.mode !== 'reply') {
+      return this.#terminalResult(run, 'delivery_failed', run.turn_count);
+    }
+    return this.#terminalResult(run, 'completed', run.turn_count);
   }
 
   async reconcile(request: KernelReconcileRequestV1, port: ExecutionPort): Promise<void> {
@@ -401,6 +526,13 @@ export class ExecutionKernel implements ExecutionDriver {
     let run = this.#journal.state.runs[request.run_id];
     if (run === undefined) throw new Error(`unknown run ${request.run_id}`);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) return;
+    const delivery = this.#journal.state.kernel_deliveries_by_run_id[run.run_id];
+    if (delivery !== undefined && delivery.state !== 'receipt_committed') {
+      const turn = this.#journal.state.kernel_turns_by_turn_id[delivery.turn_id];
+      if (turn?.outcome?.kind !== 'final_candidate') throw new Error('delivery recovery outcome is missing');
+      await this.#driveDelivery(run, delivery.turn_id, turn.outcome.text);
+      return;
+    }
     if (this.#deadlineReached(run) && run.termination_intent === undefined) {
       await this.#serializeAuthority(() => this.#commitDeadlineNow(run!));
       run = this.#journal.state.runs[request.run_id]!;
@@ -1028,7 +1160,8 @@ export class ExecutionKernel implements ExecutionDriver {
       event_id: this.#id('event'), objective_event_id: this.#id('event'),
       objective_id: run.objective_id, run_id: run.run_id,
       run_state: state, objective_state: state, stop_reason: reason,
-      objective_disposition: reason === 'completed' || reason === 'cancelled' || reason === 'authorization_revoked'
+      objective_disposition: reason === 'completed' || reason === 'delivery_failed'
+        || reason === 'cancelled' || reason === 'authorization_revoked'
         || reason === 'deadline_exceeded'
         || reason === 'permission_denied' ? 'terminal' : 'retryable',
       expected_journal_seq: decision.evaluated_journal_seq,
@@ -1076,6 +1209,13 @@ export class ExecutionKernel implements ExecutionDriver {
       && ['prepared', 'authorized'].includes(call.state)).map((call) => call.call_id).sort();
     const uncertain = calls.filter((call) => !hasReceipt(call.call_id)
       && ['dispatched', 'uncertain'].includes(call.state)).map((call) => call.call_id).sort();
+    const delivery = activeRunId === undefined ? undefined
+      : this.#journal.state.kernel_deliveries_by_run_id[activeRunId];
+    if (delivery?.state === 'prepared') pending.push(delivery.delivery_id);
+    if (delivery !== undefined && ['dispatched', 'uncertain'].includes(delivery.state)) {
+      uncertain.push(delivery.delivery_id);
+    }
+    pending.sort(); uncertain.sort();
     const approvals = Object.values(this.#journal.state.kernel_approvals_by_id)
       .filter((approval) => approval.objective_id === objectiveId && approval.run_id === activeRunId
         && approval.state === 'requested').map((approval) => approval.approval_id).sort();
@@ -1135,7 +1275,9 @@ export class ExecutionKernel implements ExecutionDriver {
   }
 
   #hasUnresolvedExternal(runId: string): boolean {
-    return Object.values(this.#journal.state.kernel_calls_by_call_id).some((call) =>
+    const delivery = this.#journal.state.kernel_deliveries_by_run_id[runId];
+    return (delivery !== undefined && ['dispatched', 'uncertain'].includes(delivery.state))
+      || Object.values(this.#journal.state.kernel_calls_by_call_id).some((call) =>
       call.run_id === runId && call.declaration.effect === 'external'
       && this.#journal.state.command_receipts_by_call_id[call.call_id] === undefined
       && ['dispatched', 'uncertain'].includes(call.state));
@@ -1160,9 +1302,39 @@ export class ExecutionKernel implements ExecutionDriver {
     });
   }
 
+  #deliveryRecord(
+    run: RunRecord, turnId: string, deliveryId: string, requestSha: string,
+    envelope: InvocationEnvelopeV1, state: KernelDeliveryRecordV1['state'],
+  ): Omit<KernelDeliveryRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> {
+    return {
+      version: 1, objective_id: run.objective_id, run_id: run.run_id, turn_id: turnId,
+      delivery_id: deliveryId, binding_ref: run.delivery_binding_ref!, request_sha256: requestSha,
+      envelope, state, authorization_epoch: run.authorization_epoch,
+    };
+  }
+
+  #withoutDeliveryAuthority(
+    record: KernelDeliveryRecordV1,
+    state: KernelDeliveryRecordV1['state'],
+  ): Omit<KernelDeliveryRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'> {
+    const { authority_fingerprint_sha256: _authority, journal_seq: _seq,
+      receipt: _receipt, reason: _reason, ...base } = record;
+    return immutableClone({ ...base, state });
+  }
+
+  async #appendDelivery(
+    type: string,
+    delivery: Omit<KernelDeliveryRecordV1, 'authority_fingerprint_sha256' | 'journal_seq'>,
+  ): Promise<void> {
+    await this.#append(this.#delivery!, 'delivery', {
+      event_id: this.#id('event'), aggregate_id: delivery.objective_id,
+      causation_id: delivery.delivery_id, payload: { type, delivery },
+    });
+  }
+
   async #append(
-    handle: KernelOutcomeHandle | KernelCommandHandle | KernelControlHandle | KernelRecoveryHandle,
-    scope: 'outcome' | 'command' | 'control' | 'recovery',
+    handle: KernelOutcomeHandle | KernelCommandHandle | KernelControlHandle | KernelRecoveryHandle | KernelDeliveryHandle,
+    scope: 'outcome' | 'command' | 'control' | 'recovery' | 'delivery',
     draft: KernelEventDraftV1,
   ): Promise<void> {
     await this.#commitDurable(String(draft.payload.type), () =>
@@ -1386,6 +1558,15 @@ const defaultTimeoutRunner: KernelTimeoutRunner = async (_operation, timeoutMs, 
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function deliveryRequestDigest(bindingRef: string, text: string): string {
+  const hash = createHash('sha256');
+  hash.update('blockagent-im-delivery-v1\0', 'utf8');
+  hash.update(bindingRef, 'utf8');
+  hash.update('\0', 'utf8');
+  hash.update(Buffer.from(text, 'utf8'));
+  return hash.digest('hex');
 }
 
 function isOperationTimeout(error: unknown): boolean {

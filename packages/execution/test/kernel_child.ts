@@ -99,7 +99,9 @@ class ChildPort implements ExecutionPort {
       return { kind: 'idle', turn_id: input.turn_id, telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
     }
     if (scenario === 'terminal-half') {
-      return { kind: 'final_candidate', turn_id: input.turn_id, text: 'candidate', telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
+      return { kind: 'calls', turn_id: input.turn_id,
+        calls: [{ id: 'call-1', name: 'effects.work', args: { value: 1 } }],
+        telemetry: { snapshot_hash: 's', segment_hashes: {}, per_tier_bytes: {} } };
     }
     return {
       kind: 'calls', turn_id: input.turn_id,
@@ -109,6 +111,7 @@ class ChildPort implements ExecutionPort {
   }
   async describe_command(): Promise<ManagedCommandDeclaration> { return EXTERNAL; }
   async authorize_command(call: ProposedCall, envelope: InvocationEnvelopeV1): Promise<AuthorizationOutcome> {
+    if (scenario === 'terminal-half') return { kind: 'approval_required', approval_id: 'approval-terminal-half' };
     return { kind: 'allowed', grant: { call_id: call.id, policy_epoch: 'policy-1', deadline_at: envelope.deadline_at, token: 'grant' } };
   }
   async execute_command(call: ProposedCall): Promise<InvocationOutcome> {

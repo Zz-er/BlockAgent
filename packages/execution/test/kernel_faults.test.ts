@@ -43,6 +43,14 @@ describe('ExecutionKernel fail-stop faults', () => {
       } },
       previous_hash: context.journal.state.hash,
     })).rejects.toThrow('authoritative append capability');
+
+    await expect(context.journal.appendEvent({
+      format_version: EXECUTION_FORMAT_VERSION,
+      journal_id: 'journal-1', seq: context.journal.state.seq + 1,
+      event_id: 'forged-delivery', aggregate_id: 'objective-1', causation_id: 'run-forged',
+      payload: { type: 'delivery.forged', delivery: {} },
+      previous_hash: context.journal.state.hash,
+    } as never)).rejects.toThrow('authoritative append capability');
   });
 
   it('regenerates the same turn when the provider returned before outcome durability', async () => {

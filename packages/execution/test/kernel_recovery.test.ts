@@ -103,9 +103,16 @@ describe('ExecutionKernel cursor recovery', () => {
     const context = await fixture(READ);
     const first = new ScriptedPort({
       declaration: READ, committer: context.committer,
-      generated: [{ kind: 'final_candidate', turn_id: 'ignored', text: 'pending delivery', telemetry: TELEMETRY }],
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
     });
-    await makeKernel(context).execute_admission(context.admission_id, first);
+    const gate = deferred<void>(); const started = deferred<void>();
+    first.generation_gate = gate.promise; first.on_generation_started = () => started.resolve();
+    const initial = makeKernel(context, undefined, 2);
+    const executing = initial.execute_admission(context.admission_id, first);
+    await started.promise;
+    const runId = Object.values(context.journal.state.runs)[0]!.run_id;
+    await initial.pause({ version: 1, run_id: runId, request_id: 'pause-trigger-test', reason: 'test pause' });
+    gate.resolve(); await executing;
     const newer = await context.journal.admit({
       ...ADMISSION, delivery_dedupe_key: 'delivery-2', source_revision: 2,
     });
@@ -123,10 +130,18 @@ describe('ExecutionKernel cursor recovery', () => {
 
   it('rejects a stale trigger while an active Run remains bound to its accepted trigger', async () => {
     const context = await fixture(READ);
-    await makeKernel(context).execute_admission(context.admission_id, new ScriptedPort({
+    const first = new ScriptedPort({
       declaration: READ, committer: context.committer,
-      generated: [{ kind: 'final_candidate', turn_id: 'ignored', text: 'pending delivery', telemetry: TELEMETRY }],
-    }));
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    const gate = deferred<void>(); const started = deferred<void>();
+    first.generation_gate = gate.promise; first.on_generation_started = () => started.resolve();
+    const initial = makeKernel(context, undefined, 2);
+    const executing = initial.execute_admission(context.admission_id, first);
+    await started.promise;
+    const runId = Object.values(context.journal.state.runs)[0]!.run_id;
+    await initial.pause({ version: 1, run_id: runId, request_id: 'pause-stale-test', reason: 'test pause' });
+    gate.resolve(); await executing;
     const stale = await context.journal.admit({
       ...ADMISSION, delivery_dedupe_key: 'delivery-stale', source_revision: 1,
     });
@@ -630,6 +645,12 @@ describe('ExecutionKernel cursor recovery', () => {
     expect(context.journal.state.objectives['objective-1']?.state).toBe('blocked');
   });
 });
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 function makeKernel(
   context: Awaited<ReturnType<typeof fixture>>,

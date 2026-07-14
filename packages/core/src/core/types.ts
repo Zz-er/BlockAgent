@@ -212,7 +212,7 @@ export type BlockOp =
  * PolicyEngine keys its strictness off `invoker`: user > agent in default trust.
  */
 export interface InvokerContext {
-  invoker: 'user' | 'agent' | 'app';
+  invoker: 'user' | 'agent' | 'app' | 'kernel';
   /** Authenticated identity, set by the entry-membrane ChannelAdapter. */
   identity?: string;
   /**

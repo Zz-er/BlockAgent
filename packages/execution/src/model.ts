@@ -8,11 +8,12 @@ import type {
   ProposedCall,
   ProposedTurn,
   GenerationContextCommitV1,
+  DeliveryReceiptV1,
 } from '@block-agent/core/runtime/execution_contract.js';
 import type { ManagedCommandDeclaration } from '@block-agent/core/app/types.js';
 import { matchesCompletionRequirementMechanically } from './completion_matcher.js';
 
-export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 5 } as const;
+export const EXECUTION_FORMAT_VERSION = { major: 1, minor: 6 } as const;
 
 export type ObjectiveState =
   | 'accepted'
@@ -382,6 +383,23 @@ export interface KernelControlRecordV1 {
   readonly journal_seq: number;
 }
 
+export interface KernelDeliveryRecordV1 {
+  readonly version: 1;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly delivery_id: string;
+  readonly binding_ref: string;
+  readonly request_sha256: string;
+  readonly envelope: InvocationEnvelopeV1;
+  readonly state: 'prepared' | 'dispatched' | 'uncertain' | 'receipt_committed';
+  readonly authorization_epoch: number;
+  readonly receipt?: DeliveryReceiptV1;
+  readonly reason?: string;
+  readonly authority_fingerprint_sha256: string;
+  readonly journal_seq: number;
+}
+
 export interface KernelTurnStartedEvent { readonly type: 'turn.started'; readonly turn: KernelTurnRecordV1 }
 export interface KernelTurnContextCommittedEvent { readonly type: 'turn.context_committed'; readonly context: KernelTurnContextRecordV1 }
 export interface KernelTurnOutcomeCommittedEvent { readonly type: 'turn.outcome_committed'; readonly turn: KernelTurnRecordV1 }
@@ -398,6 +416,11 @@ export interface KernelApprovalEvent {
   readonly approval: KernelApprovalRecordV1;
 }
 export interface KernelControlEvent { readonly type: 'kernel.control_committed'; readonly control: KernelControlRecordV1 }
+export interface KernelDeliveryEvent {
+  readonly type: 'delivery.prepared' | 'delivery.dispatched' | 'delivery.reconcile_started'
+    | 'delivery.uncertain' | 'delivery.receipt_committed';
+  readonly delivery: KernelDeliveryRecordV1;
+}
 
 export type ExecutionEventV1 =
   | ObjectiveAdmittedEvent
@@ -417,7 +440,8 @@ export type ExecutionEventV1 =
   | KernelTurnOutcomeCommittedEvent
   | KernelCommandEvent
   | KernelApprovalEvent
-  | KernelControlEvent;
+  | KernelControlEvent
+  | KernelDeliveryEvent;
 
 export interface ExecutionEventEnvelopeV1 {
   format_version: typeof EXECUTION_FORMAT_VERSION;
@@ -464,6 +488,7 @@ export interface ExecutionState {
   kernel_calls_by_call_id: Readonly<Record<string, KernelCallRecordV1>>;
   kernel_approvals_by_id: Readonly<Record<string, KernelApprovalRecordV1>>;
   kernel_controls_by_request_id: Readonly<Record<string, KernelControlRecordV1>>;
+  kernel_deliveries_by_run_id: Readonly<Record<string, KernelDeliveryRecordV1>>;
 }
 
 export function createExecutionState(): ExecutionState {
@@ -497,6 +522,7 @@ export function createExecutionState(): ExecutionState {
     kernel_calls_by_call_id: {},
     kernel_approvals_by_id: {},
     kernel_controls_by_request_id: {},
+    kernel_deliveries_by_run_id: {},
   });
 }
 
@@ -1651,7 +1677,9 @@ function reduceKernelControl(state: ExecutionState, event: ExecutionEventEnvelop
   if (control.action === 'cancel' || control.action === 'revoke' || control.action === 'deadline') {
     const unresolvedExternal = Object.values(state.kernel_calls_by_call_id).some((call) =>
       call.run_id === run.run_id && call.declaration.effect === 'external'
-      && (call.state === 'dispatched' || call.state === 'uncertain'));
+      && (call.state === 'dispatched' || call.state === 'uncertain'))
+      || (() => { const delivery = state.kernel_deliveries_by_run_id[run.run_id];
+        return delivery !== undefined && ['dispatched', 'uncertain'].includes(delivery.state); })();
     runState = unresolvedExternal ? 'uncertain' : run.state;
   }
   const terminationIntent = ['cancel', 'revoke', 'deadline'].includes(control.action)
@@ -1669,6 +1697,72 @@ function reduceKernelControl(state: ExecutionState, event: ExecutionEventEnvelop
       ...(terminationIntent === undefined ? {} : { termination_intent: terminationIntent }),
     } },
     kernel_controls_by_request_id: { ...state.kernel_controls_by_request_id, [control.request_id]: control },
+  };
+}
+
+function reduceKernelDelivery(state: ExecutionState, event: ExecutionEventEnvelopeV1): ExecutionState {
+  const payload = event.payload as KernelDeliveryEvent;
+  assertStrictKeys(payload, ['type', 'delivery'], [], `${payload.type} payload`);
+  const value = payload.delivery;
+  assertStrictKeys(value, [
+    'version', 'objective_id', 'run_id', 'turn_id', 'delivery_id', 'binding_ref',
+    'request_sha256', 'envelope', 'state', 'authorization_epoch',
+    'authority_fingerprint_sha256', 'journal_seq',
+  ], ['receipt', 'reason'], 'Kernel delivery');
+  if (value.version !== 1) throw new Error('Kernel delivery.version must be 1');
+  for (const field of ['objective_id', 'run_id', 'turn_id', 'delivery_id', 'binding_ref'] as const) {
+    assertNonEmpty(value[field], `Kernel delivery.${field}`);
+  }
+  assertSha256(value.request_sha256, 'Kernel delivery request digest');
+  assertSha256(value.authority_fingerprint_sha256, 'Kernel delivery authority fingerprint');
+  if (value.journal_seq !== event.seq) throw new Error('Kernel delivery journal_seq mismatch');
+  assertRevision(value.authorization_epoch, 'Kernel delivery authorization_epoch');
+  const envelope = validateInvocationEnvelope(value.envelope);
+  if (envelope.call_id !== value.delivery_id || envelope.run_id !== value.run_id
+      || envelope.turn_id !== value.turn_id || envelope.objective_id !== value.objective_id
+      || envelope.idempotency_key !== value.request_sha256) {
+    throw new Error('Kernel delivery envelope binding mismatch');
+  }
+  const run = ownRecordValue(state.runs, value.run_id);
+  const turn = ownRecordValue(state.kernel_turns_by_turn_id, value.turn_id);
+  if (run === undefined || run.objective_id !== value.objective_id
+      || turn?.outcome?.kind !== 'final_candidate' || turn.run_id !== value.run_id
+      || run.delivery_binding_ref !== value.binding_ref || TERMINAL_RUN_STATES.includes(run.state)) {
+    throw new Error('Kernel delivery binding is not active');
+  }
+  if (value.authorization_epoch !== run.authorization_epoch) throw new Error('Kernel delivery authorization epoch is stale');
+  const prior = ownRecordValue(state.kernel_deliveries_by_run_id, value.run_id);
+  const expectedState = payload.type === 'delivery.prepared' ? 'prepared'
+    : payload.type === 'delivery.uncertain' ? 'uncertain'
+      : payload.type === 'delivery.receipt_committed' ? 'receipt_committed' : 'dispatched';
+  if (value.state !== expectedState) throw new Error('Kernel delivery event/state mismatch');
+  if (prior === undefined) {
+    if (payload.type !== 'delivery.prepared') throw new Error('Kernel delivery must begin prepared');
+  } else {
+    const identity = (record: KernelDeliveryRecordV1) => ({
+      objective_id: record.objective_id, run_id: record.run_id, turn_id: record.turn_id,
+      delivery_id: record.delivery_id, binding_ref: record.binding_ref,
+      request_sha256: record.request_sha256, envelope: record.envelope,
+    });
+    if (!sameValue(identity(prior), identity(value))) throw new Error('Kernel delivery immutable binding changed');
+    if (payload.type === 'delivery.dispatched' && prior.state !== 'prepared') throw new Error('delivery dispatch requires prepared');
+    if (payload.type === 'delivery.reconcile_started' && !['dispatched', 'uncertain'].includes(prior.state)) {
+      throw new Error('delivery reconciliation requires dispatched or uncertain');
+    }
+    if (payload.type === 'delivery.uncertain' && prior.state !== 'dispatched') throw new Error('delivery uncertain requires dispatched');
+    if (payload.type === 'delivery.receipt_committed' && prior.state !== 'dispatched') throw new Error('delivery receipt requires dispatched');
+  }
+  if (value.state === 'receipt_committed') {
+    assertStrictKeys(value.receipt, ['message_id', 'seq'], [], 'delivery receipt');
+    assertNonEmpty(value.receipt.message_id, 'delivery receipt.message_id');
+    assertRevision(value.receipt.seq, 'delivery receipt.seq');
+  } else if (value.receipt !== undefined) throw new Error('non-terminal delivery cannot contain receipt');
+  if (value.state === 'uncertain') assertNonEmpty(value.reason, 'delivery uncertain reason');
+  const runState: RunState = value.state === 'uncertain' ? 'uncertain' : 'awaiting_delivery';
+  return {
+    ...state, ...applyCursor(state, event),
+    runs: { ...state.runs, [run.run_id]: { ...run, state: runState, recovery_cursor: event.seq } },
+    kernel_deliveries_by_run_id: { ...state.kernel_deliveries_by_run_id, [run.run_id]: immutableClone(value) },
   };
 }
 
@@ -2511,6 +2605,13 @@ export function reduceExecutionEvent(
       break;
     case 'kernel.control_committed':
       nextState = reduceKernelControl(state, event);
+      break;
+    case 'delivery.prepared':
+    case 'delivery.dispatched':
+    case 'delivery.reconcile_started':
+    case 'delivery.uncertain':
+    case 'delivery.receipt_committed':
+      nextState = reduceKernelDelivery(state, event);
       break;
     default:
       throw new Error(`unsupported execution event type ${payloadType}`);

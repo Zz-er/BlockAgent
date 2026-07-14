@@ -663,7 +663,8 @@ function stampKernelPayload(
   const field = type === 'turn.context_committed' ? 'context'
     : type === 'approval.requested' || type === 'approval.resolved' ? 'approval'
       : type === 'kernel.control_committed' ? 'control'
-        : type.startsWith('command.') ? 'call' : 'turn';
+        : type.startsWith('delivery.') ? 'delivery'
+          : type.startsWith('command.') ? 'call' : 'turn';
   const record = payload[field];
   if (typeof record !== 'object' || record === null || Array.isArray(record)) {
     throw new Error(`Kernel event ${type} is missing ${field}`);

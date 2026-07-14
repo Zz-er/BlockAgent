@@ -22,6 +22,7 @@ import {
   issueKernelBlockerProjectionHandle,
   issueKernelCommandHandle,
   issueKernelControlHandle,
+  issueKernelDeliveryHandle,
   issueKernelOutcomeHandle,
   issueKernelProgressFinalizerHandle,
   issueKernelRecoveryHandle,
@@ -30,6 +31,7 @@ import {
 } from '../src/kernel_authority.js';
 import { DurableObservationCommitter } from '../src/observation.js';
 import { createObservationAppendAuthority } from '../src/observation_authority.js';
+import type { EvidenceAttestationAuthority } from '../src/evidence_authority.js';
 import { ProgressTracker } from '../src/progress.js';
 
 export const ADMISSION: ObjectiveAdmissionV1 = {
@@ -58,7 +60,10 @@ export function ids(prefix = ''): (kind?: string) => string {
 
 export async function fixture(
   declaration: ManagedCommandDeclaration = READ,
-  options: Pick<ExecutionJournalOptions, 'persist_event'> = {},
+  options: Pick<ExecutionJournalOptions, 'persist_event'> & {
+    readonly admission?: ObjectiveAdmissionV1;
+    readonly evidence_authority?: EvidenceAttestationAuthority;
+  } = {},
 ) {
   const next = ids();
   const observation = createObservationAppendAuthority({
@@ -71,21 +76,23 @@ export async function fixture(
     journal_id: 'journal-1', create_id: (kind) => next(kind),
     hash_event: (event) => `hash-${event.seq}`,
     observation_authority: observation, kernel_authority: kernel,
-    ...options,
+    ...(options.persist_event === undefined ? {} : { persist_event: options.persist_event }),
+    ...(options.evidence_authority === undefined ? {} : { evidence_authority: options.evidence_authority }),
   });
-  const admitted = await journal.admit(ADMISSION);
+  const admitted = await journal.admit(options.admission ?? ADMISSION);
   const committer = new DurableObservationCommitter({
     journal,
     authority: observation,
     create_event_id: () => next('receipt'),
   });
   return {
-    journal, committer, admission_id: admitted.admission_id,
+    journal, committer, admission_id: admitted.admission_id, kernel_authority: kernel,
     outcome: issueKernelOutcomeHandle(kernel),
     command: issueKernelCommandHandle(kernel),
     control: issueKernelControlHandle(kernel),
     recovery: issueKernelRecoveryHandle(kernel),
     terminal: issueKernelTerminalHandle(kernel),
+    delivery: issueKernelDeliveryHandle(kernel),
     turn: issueKernelTurnFinishHandle(kernel),
     blocker: issueKernelBlockerProjectionHandle(kernel),
     progress: new ProgressTracker({

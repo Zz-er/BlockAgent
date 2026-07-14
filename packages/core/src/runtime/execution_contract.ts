@@ -94,6 +94,32 @@ export interface InvocationEnvelopeV1 {
   readonly fence_token: string;
 }
 
+export interface DeliveryReceiptV1 {
+  readonly message_id: string;
+  readonly seq: number;
+}
+
+export type DeliveryInvocationOutcomeV1 =
+  | { readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 }
+  | { readonly kind: 'failed'; readonly error: string }
+  | { readonly kind: 'uncertain'; readonly reason: string };
+
+export type DeliveryReconciliationOutcomeV1 =
+  | { readonly kind: 'receipt'; readonly receipt: DeliveryReceiptV1 }
+  | { readonly kind: 'pending' }
+  | { readonly kind: 'unknown'; readonly reason: string }
+  | { readonly kind: 'conflict'; readonly reason: string };
+
+/** Opaque, composition-bound delivery. Callers cannot supply or redirect its target. */
+export interface BoundDeliveryHandle {
+  deliver(text: string, envelope: InvocationEnvelopeV1): Promise<DeliveryInvocationOutcomeV1>;
+  reconcile(envelope: InvocationEnvelopeV1): Promise<DeliveryReconciliationOutcomeV1>;
+}
+
+export interface DeliveryBindingResolver {
+  resolve(binding_ref: string): Promise<BoundDeliveryHandle | null>;
+}
+
 export interface AuthorizationGrant {
   call_id: string;
   policy_epoch: string;

@@ -180,7 +180,7 @@ describe('ExecutionKernel durable turn order', () => {
     expect(context.journal.state.objectives['objective-1']?.state).toBe('blocked');
   });
 
-  it('parks a final candidate at the explicit Task 9 delivery seam', async () => {
+  it('fails closed when a final candidate has no delivery composition', async () => {
     const context = await fixture(READ);
     const port = new ScriptedPort({
       declaration: READ, committer: context.committer,
@@ -190,9 +190,9 @@ describe('ExecutionKernel durable turn order', () => {
 
     const result = await driver.execute_admission(context.admission_id, port);
 
-    expect(result.stop_reason).toBe('yielded');
-    expect(Object.values(context.journal.state.runs)[0]?.state).toBe('paused');
-    expect(context.journal.events.some((event) => event.payload.type === 'run.terminal')).toBe(false);
+    expect(result.stop_reason).toBe('delivery_failed');
+    expect(Object.values(context.journal.state.runs)[0]?.state).toBe('failed');
+    expect(context.journal.events.some((event) => event.payload.type === 'run.terminal')).toBe(true);
   });
 
   it('serializes cancellation with generation and never dispatches returned calls', async () => {
@@ -370,7 +370,7 @@ describe('ExecutionKernel durable turn order', () => {
     expect(context.journal.state.objectives['objective-1']?.state).toBe('completed');
   });
 
-  it('keeps reply mode behind the Task 9 delivery seam even when other completion checks pass', async () => {
+  it('does not complete reply mode without a bound Task 9 delivery adapter', async () => {
     const context = await fixture(READ);
     satisfyGate(context, 'reply');
     const port = new ScriptedPort({
@@ -380,11 +380,11 @@ describe('ExecutionKernel durable turn order', () => {
 
     const result = await kernel(context).execute_admission(context.admission_id, port);
 
-    expect(result.stop_reason).toBe('yielded');
-    expect(Object.values(context.journal.state.runs)[0]?.state).toBe('paused');
+    expect(result.stop_reason).toBe('delivery_failed');
+    expect(Object.values(context.journal.state.runs)[0]?.state).toBe('failed');
   });
 
-  it('cancels a paused final-candidate Run and Objective in the cancel API call', async () => {
+  it('does not reopen a delivery-failed final-candidate Run on later cancellation', async () => {
     const context = await fixture(READ);
     satisfyGate(context, 'reply');
     const driver = kernel(context);
@@ -398,8 +398,8 @@ describe('ExecutionKernel durable turn order', () => {
       version: 1, run_id: runId, request_id: 'cancel-paused-final', reason: 'operator cancel',
     });
 
-    expect(context.journal.state.runs[runId]?.state).toBe('cancelled');
-    expect(context.journal.state.objectives['objective-1']?.state).toBe('cancelled');
+    expect(context.journal.state.runs[runId]?.state).toBe('failed');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
   });
 
   it('stores authorization proof without persisting the secret grant token', async () => {
