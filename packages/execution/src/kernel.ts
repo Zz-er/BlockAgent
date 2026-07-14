@@ -56,10 +56,29 @@ export type KernelFaultPoint =
 
 export type KernelTimedOperation = 'generate' | 'authorize' | 'execute' | 'reconcile';
 
+const operationTimeouts = new WeakSet<OperationTimeoutError>();
+
+class OperationTimeoutError extends Error {
+  readonly operation: KernelTimedOperation;
+
+  constructor(operation: KernelTimedOperation) {
+    super(`Kernel operation timed out: ${operation}`);
+    this.name = 'OperationTimeoutError';
+    this.operation = operation;
+  }
+}
+
+function createOperationTimeout(operation: KernelTimedOperation): OperationTimeoutError {
+  const error = new OperationTimeoutError(operation);
+  operationTimeouts.add(error);
+  return error;
+}
+
 export type KernelTimeoutRunner = <T>(
   operation: KernelTimedOperation,
   timeout_ms: number,
   task: () => Promise<T>,
+  timeout_error: () => Error,
 ) => Promise<T>;
 
 export interface ExecutionKernelOptions {
@@ -170,7 +189,9 @@ export class ExecutionKernel implements ExecutionDriver {
       if (run.trigger_id !== admission_id && trigger.status === 'stale') {
         throw new Error('stale admission cannot wake an active Run');
       }
-      if (run.trigger_id !== admission_id && run.state === 'paused') {
+      const approvalPending = Object.values(this.#journal.state.kernel_approvals_by_id)
+        .some((approval) => approval.run_id === run.run_id && approval.state === 'requested');
+      if (run.trigger_id !== admission_id && run.state === 'paused' && !approvalPending) {
         await this.#serializeAuthority(() => this.#commitControlRequestNow({
           version: 1, run_id: run.run_id, request_id: `trigger-wake:${admission_id}`,
           reason: `accepted trigger ${admission_id} woke the active Run`,
@@ -872,10 +893,12 @@ export class ExecutionKernel implements ExecutionDriver {
       }
       if (record.declaration.effect === 'external') await this.#fault('before_external_commit');
       let outcome;
+      let operationTimedOut = false;
       try {
         outcome = await send!;
       } catch (error) {
         if (isOperationTimeout(error)) {
+          operationTimedOut = true;
           await this.#recordOperationTimeout(this.#journal.state.runs[run.run_id]!, 'execute');
           run = this.#journal.state.runs[run.run_id]!;
           record = { ...record, authorization_epoch: run.authorization_epoch };
@@ -889,7 +912,9 @@ export class ExecutionKernel implements ExecutionDriver {
         await this.#appendCall('command.uncertain', record, this.#command, 'command');
         await this.#skipOutcomeCalls(run, turnId, calls.slice(ordinal + 1), port, 'prior command uncertain', ordinal + 1);
         await this.#projectBlockers(run.objective_id, run.run_id);
-        return 'command_uncertain';
+        return operationTimedOut && record.declaration.effect !== 'external'
+          ? 'deadline_exceeded'
+          : 'command_uncertain';
       }
       await this.#commitReceipt(port, {
         version: 1, command: { name: call.name, args: call.args }, envelope: record.envelope,
@@ -1199,7 +1224,12 @@ export class ExecutionKernel implements ExecutionDriver {
     task: () => Promise<T>,
   ): Promise<T> {
     const remaining = Date.parse(run.deadline_at) - Date.parse(this.#canonicalNow());
-    return this.#runWithTimeout(operation, Math.max(1, remaining), task);
+    return this.#runWithTimeout(
+      operation,
+      Math.max(1, remaining),
+      task,
+      () => createOperationTimeout(operation),
+    );
   }
 
   #validateGrant(
@@ -1251,13 +1281,13 @@ export class ExecutionKernel implements ExecutionDriver {
   }
 }
 
-const defaultTimeoutRunner: KernelTimeoutRunner = async (operation, timeoutMs, task) => {
+const defaultTimeoutRunner: KernelTimeoutRunner = async (_operation, timeoutMs, task, timeoutError) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       task(),
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`operation timeout: ${operation}`)), timeoutMs);
+        timer = setTimeout(() => reject(timeoutError()), timeoutMs);
       }),
     ]);
   } finally {
@@ -1270,7 +1300,7 @@ function errorMessage(error: unknown): string {
 }
 
 function isOperationTimeout(error: unknown): boolean {
-  return error instanceof Error && error.message.startsWith('operation timeout:');
+  return error instanceof OperationTimeoutError && operationTimeouts.has(error);
 }
 
 function assertExactRequest(

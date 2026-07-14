@@ -90,6 +90,33 @@ describe('ExecutionKernel durable turn order', () => {
     expect(Object.values(context.journal.state.runs)[0]?.state).toBe('paused');
   });
 
+  it('keeps an approval-paused Run paused when a newer accepted trigger arrives', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'calls', turn_id: 'ignored', calls: [call()], telemetry: TELEMETRY }],
+    });
+    port.authorization = { kind: 'approval_required', approval_id: 'approval-1' };
+    const driver = kernel(context);
+    await driver.execute_admission(context.admission_id, port);
+    const newer = await context.journal.admit({
+      ...ADMISSION, delivery_dedupe_key: 'delivery-after-approval', source_revision: 2,
+    });
+    const approvalEvents = () => context.journal.events
+      .filter((event) => event.payload.type === 'approval.requested').length;
+    const pauseControls = () => Object.values(context.journal.state.kernel_controls_by_request_id)
+      .filter((control) => control.action === 'pause').length;
+
+    const result = await driver.execute_admission(newer.admission_id, port);
+
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(result.stop_reason).toBe('approval_required');
+    expect(run.state).toBe('paused');
+    expect(approvalEvents()).toBe(1);
+    expect(pauseControls()).toBe(1);
+    expect(port.calls.filter((entry) => entry === 'authorize:call-1')).toHaveLength(1);
+  });
+
   it('resolves approval before resume and dispatches only after recovery authorization', async () => {
     const context = await fixture(READ);
     const port = new ScriptedPort({

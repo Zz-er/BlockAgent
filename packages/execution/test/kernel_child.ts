@@ -153,8 +153,8 @@ const kernel = new ExecutionKernel({
     },
   }),
   ...(command === 'run' && scenario === 'generation-timeout' ? {
-    run_with_timeout: async <T>(operation: string, _timeoutMs: number, task: () => Promise<T>) => {
-      if (operation === 'generate') throw new Error('operation timeout: generate');
+    run_with_timeout: async <T>(operation: string, _timeoutMs: number, task: () => Promise<T>, timeoutError: () => Error) => {
+      if (operation === 'generate') throw timeoutError();
       return task();
     },
   } : {}),

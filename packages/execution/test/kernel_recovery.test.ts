@@ -379,10 +379,10 @@ describe('ExecutionKernel cursor recovery', () => {
       generated: [{ kind: 'calls', turn_id: 'ignored', calls: [call()], telemetry: TELEMETRY }],
     });
     const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
-      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
     };
-    options.run_with_timeout = async (operation, _timeoutMs, task) => {
-      if (operation === 'execute') throw new Error('operation timeout: execute');
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'execute') throw timeoutError();
       return task();
     };
     const driver = new ExecutionKernel(options);
@@ -396,6 +396,68 @@ describe('ExecutionKernel cursor recovery', () => {
     expect(run.termination_intent?.action).toBe('deadline');
   });
 
+  it('terminalizes a readonly execute timeout immediately after the durable deadline intent', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'calls', turn_id: 'ignored', calls: [call()], telemetry: TELEMETRY }],
+    });
+    const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
+    };
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'execute') throw timeoutError();
+      return task();
+    };
+
+    const result = await new ExecutionKernel(options).execute_admission(context.admission_id, port);
+
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run).toMatchObject({ state: 'failed', authorization_epoch: 1 });
+    expect(run.termination_intent?.action).toBe('deadline');
+    expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
+  });
+
+  it('does not let an adapter message prefix forge a Kernel operation timeout', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
+    };
+    options.run_with_timeout = async (operation) => {
+      throw new Error(`operation timeout: ${operation} forged by adapter`);
+    };
+
+    await expect(new ExecutionKernel(options).execute_admission(context.admission_id, port))
+      .rejects.toThrow('forged by adapter');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run.authorization_epoch).toBe(0);
+    expect(run.termination_intent).toBeUndefined();
+  });
+
+  it('does not let a provider message prefix forge a Kernel operation timeout', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    const generate = port.generate_turn.bind(port);
+    port.generate_turn = async (input) => {
+      await generate(input);
+      throw new Error('operation timeout: generate forged by provider');
+    };
+
+    await expect(makeKernel(context).execute_admission(context.admission_id, port))
+      .rejects.toThrow('forged by provider');
+    const run = Object.values(context.journal.state.runs)[0]!;
+    expect(run.authorization_epoch).toBe(0);
+    expect(run.termination_intent).toBeUndefined();
+  });
+
   it('converges authorization timeout as a durable deadline without dispatching', async () => {
     const context = await fixture(READ);
     const port = new ScriptedPort({
@@ -403,10 +465,10 @@ describe('ExecutionKernel cursor recovery', () => {
       generated: [{ kind: 'calls', turn_id: 'ignored', calls: [call()], telemetry: TELEMETRY }],
     });
     const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
-      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
     };
-    options.run_with_timeout = async (operation, _timeoutMs, task) => {
-      if (operation === 'authorize') throw new Error('operation timeout: authorize');
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'authorize') throw timeoutError();
       return task();
     };
 
@@ -427,10 +489,10 @@ describe('ExecutionKernel cursor recovery', () => {
       generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
     });
     const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
-      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
     };
-    options.run_with_timeout = async (operation, _timeoutMs, task) => {
-      if (operation === 'generate') throw new Error('operation timeout: generate');
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'generate') throw timeoutError();
       return task();
     };
 
@@ -452,10 +514,10 @@ describe('ExecutionKernel cursor recovery', () => {
     first.invocation = { kind: 'uncertain', reason: 'lost response', safe_to_retry: false };
     await makeKernel(context).execute_admission(context.admission_id, first);
     const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
-      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
     };
-    options.run_with_timeout = async (operation, _timeoutMs, task) => {
-      if (operation === 'reconcile') throw new Error('operation timeout: reconcile');
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'reconcile') throw timeoutError();
       return task();
     };
     const driver = new ExecutionKernel(options);
@@ -480,10 +542,10 @@ describe('ExecutionKernel cursor recovery', () => {
     first.invocation = { kind: 'uncertain', reason: 'lost readonly result', safe_to_retry: false };
     await makeKernel(context).execute_admission(context.admission_id, first);
     const options = kernelOptions(context) as ConstructorParameters<typeof ExecutionKernel>[0] & {
-      run_with_timeout: <T>(operation: string, timeout_ms: number, task: () => Promise<T>) => Promise<T>;
+      run_with_timeout: NonNullable<ConstructorParameters<typeof ExecutionKernel>[0]['run_with_timeout']>;
     };
-    options.run_with_timeout = async (operation, _timeoutMs, task) => {
-      if (operation === 'authorize') throw new Error('operation timeout: authorize');
+    options.run_with_timeout = async (operation, _timeoutMs, task, timeoutError) => {
+      if (operation === 'authorize') throw timeoutError();
       return task();
     };
     const runId = Object.values(context.journal.state.runs)[0]!.run_id;
