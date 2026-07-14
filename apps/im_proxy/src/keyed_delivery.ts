@@ -107,7 +107,7 @@ export class DurableImDeliveryOutbox {
     this.#db = new DatabaseSync(join(options.dir, 'delivery-outbox-v3.db'));
     this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
     try {
-      if (existsSync(legacyPath)) this.#mergeLegacyV2(legacyPath);
+      if (existsSync(legacyPath)) this.#mergeLegacySource(legacyPath);
       else this.#initializeSchema();
     } catch (error) { this.#db.close(); throw error; }
   }
@@ -236,17 +236,23 @@ export class DurableImDeliveryOutbox {
       ON CONFLICT(component) DO UPDATE SET version=excluded.version`).run();
   }
 
-  #mergeLegacyV2(path: string): void {
+  #mergeLegacySource(path: string): void {
     const source = new DatabaseSync(path); let canonicalCommitted = false;
     try {
       source.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
       this.#db.exec('BEGIN IMMEDIATE');
       this.#createCanonicalSchema();
-      const table = source.prepare(`SELECT name FROM sqlite_master
-        WHERE type='table' AND name='delivery_outbox_v2'`).get();
-      if (table === undefined) throw new Error('delivery outbox migration conflict: missing v2 table');
-      const legacyRows = (source.prepare('SELECT * FROM delivery_outbox_v2').all() as
-        Array<Record<string, unknown>>).map((row) => this.#decodeLegacyV2Row(row));
+      const sourceTables = new Set((source.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+        AND name IN ('delivery_outbox_v2','delivery_outbox_v3')`).all() as Array<Record<string, unknown>>)
+        .map((row) => String(row.name)));
+      if (sourceTables.size !== 1) {
+        throw new Error('delivery outbox migration conflict: ambiguous or missing source table');
+      }
+      const sourceVersion = sourceTables.has('delivery_outbox_v2') ? 2 : 3;
+      const sourceTable = sourceVersion === 2 ? 'delivery_outbox_v2' : 'delivery_outbox_v3';
+      const legacyRows = (source.prepare(`SELECT * FROM ${sourceTable}`).all() as
+        Array<Record<string, unknown>>).map((row) => sourceVersion === 2
+          ? this.#decodeLegacyV2Row(row) : this.#decodeCanonicalRow(row));
       const canonicalRows = new Map((this.#db.prepare('SELECT * FROM delivery_outbox_v3').all() as
         Array<Record<string, unknown>>).map((row) => {
           const decoded = this.#decodeCanonicalRow(row);
@@ -260,9 +266,10 @@ export class DurableImDeliveryOutbox {
       }
       this.#markCanonicalVersion();
       this.#db.prepare(`INSERT INTO delivery_outbox_migrations
-        (source,source_version,target_version,state,completed_at) VALUES ('delivery-outbox-v2.db',2,3,'complete',?)
+        (source,source_version,target_version,state,completed_at) VALUES ('delivery-outbox-v2.db',?,3,'complete',?)
         ON CONFLICT(source) DO UPDATE SET source_version=excluded.source_version,
-          target_version=excluded.target_version,state=excluded.state,completed_at=excluded.completed_at`).run(this.#now());
+          target_version=excluded.target_version,state=excluded.state,completed_at=excluded.completed_at`)
+        .run(sourceVersion, this.#now());
       this.#db.exec('COMMIT'); canonicalCommitted = true;
     } catch (error) {
       rollback(this.#db); throw error;

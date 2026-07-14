@@ -116,6 +116,30 @@ describe('durable IM delivery outbox', () => {
     outbox.close();
   });
 
+  it('directly upgrades the real 97068 v3 table stored in the v2-named file', async () => {
+    const dir = temp();
+    write97068V3InV2File(dir, [
+      v3Row('970-pending', { binding_ref: BINDING_A, conversation_id: 'conv-p', text: 'pending' }, 'pending'),
+      v3Row('970-receipt', { binding_ref: BINDING_A, conversation_id: 'conv-r', text: 'receipt' },
+        'receipt', { message_id: 'm-970', seq: 68 }),
+      v3Row('970-failed', { binding_ref: BINDING_A, conversation_id: 'conv-f', text: 'failed' },
+        'failed', undefined, 'remote_rejected'),
+    ]);
+    const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    await expect(outbox.status(scopeKey('970-pending'))).resolves.toMatchObject({ kind: 'pending' });
+    await expect(outbox.status(scopeKey('970-receipt'))).resolves.toMatchObject({
+      kind: 'receipt', receipt: { message_id: 'm-970', seq: 68 },
+    });
+    await expect(outbox.status(scopeKey('970-failed'))).resolves.toEqual({ kind: 'failed', code: 'remote_rejected' });
+    outbox.close();
+    expect(existsSync(join(dir, 'delivery-outbox-v2.db'))).toBe(false);
+    const canonical = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
+    expect(canonical.prepare(`SELECT source_version,target_version,state FROM delivery_outbox_migrations
+      WHERE source='delivery-outbox-v2.db'`).get()).toEqual({ source_version: 3, target_version: 3, state: 'complete' });
+    canonical.close();
+  });
+
   it('merges compatible v2 and v3 files without allowing pending to replace either terminal state', async () => {
     const dir = temp();
     const receiptPayload = { binding_ref: BINDING_A, conversation_id: 'conv-r', text: 'receipt' };
@@ -531,7 +555,21 @@ function writeC03V2(dir: string, rows: readonly FixtureRow[]): void {
 }
 
 function write889V3(dir: string, rows: readonly FixtureRow[]): void {
-  const db = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
+  writeV3File(join(dir, 'delivery-outbox-v3.db'), rows);
+}
+
+function write97068V3InV2File(dir: string, rows: readonly FixtureRow[]): void {
+  const path = join(dir, 'delivery-outbox-v2.db'); writeV3File(path, rows);
+  const db = new DatabaseSync(path);
+  db.exec(`CREATE TABLE delivery_outbox_schema (
+    component TEXT PRIMARY KEY, version INTEGER NOT NULL
+  ) STRICT`);
+  db.prepare(`INSERT INTO delivery_outbox_schema(component,version) VALUES('outbox',3)`).run();
+  db.close();
+}
+
+function writeV3File(path: string, rows: readonly FixtureRow[]): void {
+  const db = new DatabaseSync(path);
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
     CREATE TABLE delivery_outbox_v3 (
       sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
