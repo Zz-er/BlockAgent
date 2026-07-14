@@ -125,6 +125,13 @@ export interface KernelApprovalResolutionRequestV1 {
   readonly reason: string;
 }
 
+interface GenerationLease {
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly authorization_epoch: number;
+  active: boolean;
+}
+
 export class ExecutionKernel implements ExecutionDriver {
   readonly #journal: KernelJournal;
   readonly #outcome: KernelOutcomeHandle;
@@ -144,6 +151,7 @@ export class ExecutionKernel implements ExecutionDriver {
   #poisoned: unknown;
   #active = false;
   #authorityQueue: Promise<void> = Promise.resolve();
+  readonly #generationLeases = new Map<string, GenerationLease>();
 
   constructor(options: ExecutionKernelOptions) {
     this.#journal = options.journal;
@@ -266,10 +274,13 @@ export class ExecutionKernel implements ExecutionDriver {
       const priorContext = this.#journal.state.kernel_context_by_turn_id[turn.turn_id];
       let contextCommitted = priorContext !== undefined;
       await this.#fault('before_provider_generation');
+      const generationLease = await this.#serializeAuthority(async () =>
+        this.#activateGenerationLease(run, turn.turn_id));
       try {
         proposal = await this.#timeOperation('generate', run, () => port.generate_turn({
           admission_id: admissionId, run_id: run.run_id, turn_id: turn.turn_id,
-          commit_context: async (context) => {
+          commit_context: (context) => this.#serializeAuthority(async () => {
+            const current = this.#validateGenerationLease(generationLease);
             if (priorContext !== undefined) {
               const expected = {
                 version: priorContext.version, run_id: priorContext.run_id, turn_id: priorContext.turn_id,
@@ -283,26 +294,52 @@ export class ExecutionKernel implements ExecutionDriver {
               return;
             }
             if (contextCommitted) throw new Error('generation context may be committed only once');
-            await this.#commitContext(run, turn.turn_id, context);
+            await this.#commitContext(current, turn.turn_id, context);
             contextCommitted = true;
-          },
+          }),
         }));
       } catch (error) {
-        if (!isOperationTimeout(error)) throw error;
+        await this.#serializeAuthority(async () => this.#revokeGenerationLease(generationLease));
+        if (!isOperationTimeout(error)) {
+          const current = this.#journal.state.runs[run.run_id]!;
+          if (this.#isTerminalRun(current)) {
+            return { wake_seq: this.#journal.state.seq, stop_reason: current.stop_reason!, turns: current.turn_count };
+          }
+          if (current.state === 'paused') {
+            return { wake_seq: this.#journal.state.seq, stop_reason: 'yielded', turns: current.turn_count };
+          }
+          throw error;
+        }
         await this.#recordOperationTimeout(run, 'generate');
         return this.#terminalResult(this.#journal.state.runs[run.run_id]!, 'deadline_exceeded', run.turn_count);
       }
       this.#assertUsable();
-      if (!contextCommitted) throw new Error('provider generation began without durable context commit');
+      if (!contextCommitted) {
+        await this.#serializeAuthority(async () => this.#revokeGenerationLease(generationLease));
+        throw new Error('provider generation began without durable context commit');
+      }
       await this.#fault('after_provider_outcome_before_sync');
-      await this.#append(this.#outcome, 'outcome', {
-        event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: turn.turn_id,
-        payload: { type: 'turn.outcome_committed', turn: {
-          version: 1, objective_id: run.objective_id, run_id: run.run_id,
-          turn_id: turn.turn_id, turn_index: turn.turn_index,
-          state: 'outcome_committed', outcome: proposal,
-        } },
+      const outcomeCommitted = await this.#serializeAuthority(async () => {
+        const current = this.#journal.state.runs[run.run_id];
+        if (current === undefined || this.#isTerminalRun(current)) {
+          this.#revokeGenerationLease(generationLease);
+          return false;
+        }
+        await this.#append(this.#outcome, 'outcome', {
+          event_id: this.#id('event'), aggregate_id: run.objective_id, causation_id: turn.turn_id,
+          payload: { type: 'turn.outcome_committed', turn: {
+            version: 1, objective_id: run.objective_id, run_id: run.run_id,
+            turn_id: turn.turn_id, turn_index: turn.turn_index,
+            state: 'outcome_committed', outcome: proposal!,
+          } },
+        });
+        this.#revokeGenerationLease(generationLease);
+        return true;
       });
+      if (!outcomeCommitted) {
+        run = this.#journal.state.runs[run.run_id]!;
+        return { wake_seq: this.#journal.state.seq, stop_reason: run.stop_reason!, turns: run.turn_count };
+      }
       await this.#fault('before_epoch_check');
       run = this.#journal.state.runs[run.run_id]!;
       await this.#fault('after_epoch_check');
@@ -704,6 +741,7 @@ export class ExecutionKernel implements ExecutionDriver {
         authorization_epoch: run.authorization_epoch + (advanceEpoch ? 1 : 0),
       } },
     });
+    if (action !== 'resume') this.#revokeGenerationLeaseForRun(run.run_id);
   }
 
   async #startRun(objectiveId: string, triggerId: string, deliveryBindingRef?: string): Promise<RunRecord> {
@@ -963,6 +1001,7 @@ export class ExecutionKernel implements ExecutionDriver {
 
   async #terminalResultNow(run: RunRecord, reason: StopReason, turns: number): Promise<ExecutionResult> {
     run = this.#journal.state.runs[run.run_id] ?? run;
+    this.#revokeGenerationLeaseForRun(run.run_id);
     if (['completed', 'failed', 'blocked', 'cancelled'].includes(run.state)) {
       const objective = this.#journal.state.objectives[run.objective_id];
       if (objective?.state !== run.state) {
@@ -1224,12 +1263,62 @@ export class ExecutionKernel implements ExecutionDriver {
     task: () => Promise<T>,
   ): Promise<T> {
     const remaining = Date.parse(run.deadline_at) - Date.parse(this.#canonicalNow());
+    let operationPromise: Promise<T> | undefined;
+    const observedTask = (): Promise<T> => {
+      operationPromise ??= Promise.resolve().then(task);
+      void operationPromise.catch(() => undefined);
+      return operationPromise;
+    };
     return this.#runWithTimeout(
       operation,
       Math.max(1, remaining),
-      task,
+      observedTask,
       () => createOperationTimeout(operation),
     );
+  }
+
+  #activateGenerationLease(run: RunRecord, turnId: string): GenerationLease {
+    this.#assertUsable();
+    const current = this.#journal.state.runs[run.run_id];
+    if (current === undefined || this.#isTerminalRun(current) || current.state !== 'running'
+        || current.termination_intent !== undefined || current.authorization_epoch !== run.authorization_epoch) {
+      throw new Error('generation lease cannot be activated for an inactive Run');
+    }
+    const existing = this.#generationLeases.get(run.run_id);
+    if (existing?.active) throw new Error('Run already has an active generation lease');
+    const lease: GenerationLease = {
+      run_id: run.run_id, turn_id: turnId,
+      authorization_epoch: run.authorization_epoch, active: true,
+    };
+    this.#generationLeases.set(run.run_id, lease);
+    return lease;
+  }
+
+  #validateGenerationLease(lease: GenerationLease): RunRecord {
+    this.#assertUsable();
+    const current = this.#journal.state.runs[lease.run_id];
+    if (!lease.active || this.#generationLeases.get(lease.run_id) !== lease
+        || current === undefined || this.#isTerminalRun(current) || current.state !== 'running'
+        || current.termination_intent !== undefined
+        || current.authorization_epoch !== lease.authorization_epoch) {
+      this.#revokeGenerationLease(lease);
+      throw new Error('generation lease is inactive');
+    }
+    return current;
+  }
+
+  #revokeGenerationLease(lease: GenerationLease): void {
+    lease.active = false;
+    if (this.#generationLeases.get(lease.run_id) === lease) this.#generationLeases.delete(lease.run_id);
+  }
+
+  #revokeGenerationLeaseForRun(runId: string): void {
+    const lease = this.#generationLeases.get(runId);
+    if (lease !== undefined) this.#revokeGenerationLease(lease);
+  }
+
+  #isTerminalRun(run: RunRecord): boolean {
+    return ['completed', 'failed', 'blocked', 'cancelled'].includes(run.state);
   }
 
   #validateGrant(

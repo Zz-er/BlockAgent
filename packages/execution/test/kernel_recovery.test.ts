@@ -505,6 +505,44 @@ describe('ExecutionKernel cursor recovery', () => {
     expect(context.journal.state.objectives['objective-1']?.state).toBe('failed');
   });
 
+  it('rejects a late generation context commit after the deadline terminal is durable', async () => {
+    const context = await fixture(READ);
+    const port = new ScriptedPort({
+      declaration: READ, committer: context.committer,
+      generated: [{ kind: 'idle', turn_id: 'ignored', telemetry: TELEMETRY }],
+    });
+    let lateCommitError: unknown;
+    port.generate_turn = async (input) => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      try {
+        await input.commit_context?.({
+          version: 1, run_id: input.run_id, turn_id: input.turn_id,
+          content_sha256: 'a'.repeat(64), content_bytes: 10,
+          projection_sha256: 'b'.repeat(64), storage: 'deferred_blob_v1',
+        });
+      } catch (error) {
+        lateCommitError = error;
+        throw error;
+      }
+      return { kind: 'idle', turn_id: input.turn_id, telemetry: TELEMETRY };
+    };
+    const driver = new ExecutionKernel({
+      ...kernelOptions(context),
+      limits: { max_turns: 3, max_commands: 3, deadline_ms: 20 },
+    });
+
+    const result = await driver.execute_admission(context.admission_id, port);
+    const terminalSeq = context.journal.state.seq;
+    const terminalEventCount = context.journal.events.length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(result.stop_reason).toBe('deadline_exceeded');
+    expect(lateCommitError).toBeInstanceOf(Error);
+    expect(context.journal.events.filter((event) => event.payload.type === 'turn.context_committed')).toHaveLength(0);
+    expect(context.journal.state.seq).toBe(terminalSeq);
+    expect(context.journal.events).toHaveLength(terminalEventCount);
+  });
+
   it('keeps an external call uncertain when reconciliation times out', async () => {
     const context = await fixture(EXTERNAL);
     const first = new ScriptedPort({
