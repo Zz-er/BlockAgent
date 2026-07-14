@@ -128,8 +128,34 @@ function parseInbound(data: string): InboundFrame | ErrorFrame {
   if (obj.v !== undefined && obj.v !== PROTOCOL_VERSION) {
     return benignError(`unsupported protocol version: ${String(obj.v)}`);
   }
+  if (!validInboundFrame(parsed as Record<string, unknown>)) return benignError('invalid protocol frame');
   // Default the envelope `v` so a lenient client that omits it still dispatches.
   return { v: PROTOCOL_VERSION, ...(parsed as object) } as InboundFrame;
+}
+
+function validInboundFrame(value: Record<string, unknown>): boolean {
+  const id = (field: string) => typeof value[field] === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(value[field] as string);
+  const opaque = (field: string) => value[field] === undefined || (typeof value[field] === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value[field] as string));
+  switch (value.kind) {
+    case 'submit': return typeof value.text === 'string' && value.text.length <= 64 * 1024;
+    case 'query': return id('request_id') && typeof value.target === 'string'
+      && ['context', 'attribution', 'blocks', 'block', 'app_preview', 'turn_history'].includes(value.target)
+      && (value.scope === undefined || ['summary', 'attribution', 'blocks', 'block'].includes(value.scope as string))
+      && (value.verbose === undefined || typeof value.verbose === 'boolean') && opaque('app_id') && opaque('block_name');
+    case 'execution_query': return id('request_id') && typeof value.access_token === 'string' && value.access_token.length >= 1 && value.access_token.length <= 4096
+      && typeof value.instance_id === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value.instance_id)
+      && typeof value.organization_id === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value.organization_id) && typeof value.surface === 'string'
+      && ['objective', 'run', 'turn', 'command', 'context'].includes(value.surface)
+      && opaque('objective_id') && opaque('run_id') && opaque('turn_id') && opaque('call_id')
+      && (value.limit === undefined || (Number.isSafeInteger(value.limit) && (value.limit as number) >= 1 && (value.limit as number) <= 100))
+      && (value.cursor === undefined || (typeof value.cursor === 'string' && value.cursor.length <= 2048));
+    case 'control': return value.op === 'pause' || value.op === 'resume' || value.op === 'drain';
+    case 'hello': return typeof value.client === 'string' && Array.isArray(value.understands) && value.understands.every((kind) => typeof kind === 'string');
+    case 'session_list': return id('request_id');
+    case 'attach': return id('request_id') && opaque('session_id') && (value.replay === undefined || (Number.isSafeInteger(value.replay) && (value.replay as number) >= 0));
+    case 'detach': return opaque('session_id');
+    default: return true;
+  }
 }
 
 function benignError(message: string): ErrorFrame {
@@ -271,6 +297,8 @@ async function handleHttp(
         instance_id: url.searchParams.get('instance_id') ?? '', organization_id: url.searchParams.get('organization_id') ?? '',
         surface, ...(url.searchParams.has('objective_id') ? { objective_id: url.searchParams.get('objective_id') ?? '' } : {}),
         ...(url.searchParams.has('run_id') ? { run_id: url.searchParams.get('run_id') ?? '' } : {}),
+        ...(url.searchParams.has('turn_id') ? { turn_id: url.searchParams.get('turn_id') ?? '' } : {}),
+        ...(url.searchParams.has('call_id') ? { call_id: url.searchParams.get('call_id') ?? '' } : {}),
         ...(url.searchParams.has('limit') ? { limit: Number(url.searchParams.get('limit')) } : {}),
         ...(url.searchParams.has('cursor') ? { cursor: url.searchParams.get('cursor') ?? '' } : {}),
       });

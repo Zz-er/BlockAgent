@@ -125,6 +125,8 @@ export interface ExecutionQueryFrame extends Envelope {
   surface: 'objective' | 'run' | 'turn' | 'command' | 'context';
   objective_id?: string;
   run_id?: string;
+  turn_id?: string;
+  call_id?: string;
   limit?: number;
   cursor?: string;
 }
@@ -360,7 +362,7 @@ export interface ContextDiffFrame extends Envelope {
 export interface ExecutionQueryResultFrame extends Envelope {
   kind: 'execution_query_result';
   request_id: string;
-  status: 200 | 400 | 401 | 403 | 404 | 500;
+  status: 200 | 400 | 401 | 403 | 404 | 503;
   body: {
     error?: 'bad_request' | 'unauthorized' | 'forbidden' | 'not_found' | 'unavailable';
     snapshot_cursor?: number;

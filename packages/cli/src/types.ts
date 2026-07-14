@@ -23,6 +23,7 @@ import type { AppRegistry } from '@block-agent/core/app/registry.js';
 import type { AgentRuntime } from '@block-agent/core/runtime/agent_runtime.js';
 import type { ModelProvider } from '@block-agent/core/provider/types.js';
 import type { MessagesApp } from '@block-agent/app-messages/manifest.js';
+import type { ExecutionQueryPort } from '@block-agent/execution/execution_query_port.js';
 
 // ============================================================================
 // LauncherConfig — the single source of truth `launch()` consumes (design §3)
@@ -289,6 +290,10 @@ export interface LaunchedAgent {
   readonly messages: MessagesApp | null;
   readonly provider: ModelProvider;
   readonly provider_id: string;
+  /** Opt-in read-only execution diagnostics. No Kernel, Journal, or admission internals escape here. */
+  readonly execution_query?: ExecutionQueryPort;
+  /** Releases launch-owned durable resources during host shutdown. */
+  readonly shutdown?: () => Promise<void>;
   /**
    * Hot-uninstall a currently-installed app without requiring a restart (v1).
    * Implemented by HotMutator in launch.ts (#5). When absent, appCommand falls back

@@ -23,6 +23,24 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
+describe('node journal directory durability adapter', () => {
+  it('uses the native Windows parent-directory flush adapter and propagates its failure', async () => {
+    const flushed: string[] = [];
+    const io = createNodeJournalIo({
+      platform: 'win32',
+      sync_windows_directory: async (directory) => { flushed.push(directory); },
+    });
+    await io.syncDirectory('C:/durable-parent');
+    expect(flushed).toEqual(['C:/durable-parent']);
+
+    const failing = createNodeJournalIo({
+      platform: 'win32',
+      sync_windows_directory: async () => { throw new Error('FlushFileBuffers failed'); },
+    });
+    await expect(failing.syncDirectory('C:/durable-parent')).rejects.toThrow('FlushFileBuffers failed');
+  });
+});
+
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'blockagent-journal-'));
   roots.push(root);
@@ -145,15 +163,11 @@ describe('JsonlExecutionJournal append and replay', () => {
     await journal.close();
   });
 
-  it('fails closed when strict Node directory sync is unavailable', async () => {
+  it('verifies strict Node directory sync through the native Windows adapter', async () => {
     const root = await tempRoot();
     const strict = createNodeJournalIo();
 
-    if (process.platform === 'win32') {
-      await expect(strict.syncDirectory(root)).rejects.toThrow();
-    } else {
-      await expect(strict.syncDirectory(root)).resolves.toBeUndefined();
-    }
+    await expect(strict.syncDirectory(root)).resolves.toBeUndefined();
   });
 
   it('does not export a best-effort authority IO implementation', () => {

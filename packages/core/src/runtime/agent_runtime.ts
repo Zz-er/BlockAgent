@@ -62,6 +62,7 @@ import { combineResults, validateAgainstSchema } from '../app/contracts.js';
 import type {
   AuthorizationGrant,
   AuthorizationOutcome,
+  ContextBlobWriter,
   CommandReceiptCommitReceiptV1,
   CommandReceiptCommitRequestV1,
   ExecutionDriver,
@@ -70,6 +71,7 @@ import type {
   GenerationContextProjectionV1,
   InvocationEnvelopeV1,
   InvocationOutcome,
+  ManagedExecutionAdapter,
   ObservationCommitPort,
   ObservationCommitReceiptV1,
   ObservationCommitRequestV1,
@@ -168,6 +170,10 @@ export interface AgentRuntimeOptions {
   /** Optional managed execution owner. Omit to retain the legacy Core loop. */
   execution_driver?: ExecutionDriver;
   observation_commit_port?: ObservationCommitPort;
+  /** Production-owned policy/managed-command authority for an opt-in execution driver. */
+  managed_execution_adapter?: ManagedExecutionAdapter;
+  /** Durable prompt-content sink used only by the opt-in managed execution path. */
+  context_blob_writer?: ContextBlobWriter;
 }
 
 /** The block name the runtime writes commands-only rejection feedback to (§4.2). */
@@ -276,6 +282,8 @@ export class AgentRuntime implements ExecutionPort {
   private readonly tool_catalog: (() => ToolCatalog) | undefined;
   private readonly execution_driver: ExecutionDriver | undefined;
   private readonly observation_commit_port: ObservationCommitPort | undefined;
+  private readonly managed_execution_adapter: ManagedExecutionAdapter | undefined;
+  private readonly context_blob_writer: ContextBlobWriter | undefined;
 
   /** UI subscribers on the thinking channel (§4.3). */
   private readonly thinking_listeners = new Set<ThinkingListener>();
@@ -393,6 +401,8 @@ export class AgentRuntime implements ExecutionPort {
     this.tool_catalog = opts.tool_catalog;
     this.execution_driver = opts.execution_driver;
     this.observation_commit_port = opts.observation_commit_port;
+    this.managed_execution_adapter = opts.managed_execution_adapter;
+    this.context_blob_writer = opts.context_blob_writer;
 
     // B1 (CM-5): register the runtime's commands-only feedback system builder AFTER all
     // state fields exist (it closes over `this.pending_feedback`). It belongs to no
@@ -691,12 +701,24 @@ export class AgentRuntime implements ExecutionPort {
         rendered: segment.rendered,
         cache_boundary: segment.cache_boundary,
       })));
+      const content = Buffer.from(serializedPrompt, 'utf8');
+      const content_sha256 = createHash('sha256').update(content).digest('hex');
+      const content_bytes = content.byteLength;
+      if (this.execution_driver !== undefined) {
+        if (this.context_blob_writer === undefined) {
+          throw new Error('managed generation requires a context blob writer');
+        }
+        const stored = await this.context_blob_writer.put(content);
+        if (stored.sha256 !== content_sha256 || stored.length !== content_bytes) {
+          throw new Error('context blob writer returned an invalid content reference');
+        }
+      }
       await input.commit_context({
         version: 1,
         run_id: input.run_id,
         turn_id: input.turn_id,
-        content_sha256: createHash('sha256').update(serializedPrompt, 'utf8').digest('hex'),
-        content_bytes: Buffer.byteLength(serializedPrompt, 'utf8'),
+        content_sha256,
+        content_bytes,
         projection_sha256: projection?.sha256 ?? createHash('sha256').update('', 'utf8').digest('hex'),
         storage: 'deferred_blob_v1',
       });
@@ -773,10 +795,11 @@ export class AgentRuntime implements ExecutionPort {
   }
 
   async authorize_command(
-    _call: ProposedCall,
-    _envelope: InvocationEnvelopeV1,
+    call: ProposedCall,
+    envelope: InvocationEnvelopeV1,
   ): Promise<AuthorizationOutcome> {
-    throw managedExecutionUnavailable();
+    if (this.managed_execution_adapter === undefined) throw managedExecutionUnavailable();
+    return this.managed_execution_adapter.authorize(call, envelope);
   }
 
   async describe_command(call: ProposedCall): Promise<import('../app/types.js').ManagedCommandDeclaration> {
@@ -786,18 +809,20 @@ export class AgentRuntime implements ExecutionPort {
   }
 
   async execute_command(
-    _call: ProposedCall,
-    _envelope: InvocationEnvelopeV1,
-    _grant: AuthorizationGrant,
+    call: ProposedCall,
+    envelope: InvocationEnvelopeV1,
+    grant: AuthorizationGrant,
   ): Promise<InvocationOutcome> {
-    throw managedExecutionUnavailable();
+    if (this.managed_execution_adapter === undefined) throw managedExecutionUnavailable();
+    return this.managed_execution_adapter.execute(call, envelope, grant);
   }
 
   async reconcile_command(
-    _call: ProposedCall,
-    _envelope: InvocationEnvelopeV1,
+    call: ProposedCall,
+    envelope: InvocationEnvelopeV1,
   ): Promise<ReconciliationOutcome> {
-    throw managedExecutionUnavailable();
+    if (this.managed_execution_adapter === undefined) throw managedExecutionUnavailable();
+    return this.managed_execution_adapter.reconcile(call, envelope);
   }
 
   commit_command_receipt(

@@ -601,6 +601,8 @@ export interface Operations {
     invoker_ctx: InvokerContext,
   ): Promise<import('../runtime/execution_contract.js').InvocationOutcome>;
 
+  authorize_managed(full_name: string, args: unknown, invoker_ctx: InvokerContext): PolicyDecision;
+
   describe_managed(
     full_name: string,
   ): import('../app/types.js').ManagedCommandDeclaration | null;

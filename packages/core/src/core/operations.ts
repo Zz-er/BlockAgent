@@ -326,18 +326,20 @@ export class Operations implements OperationsContract {
     return this.registry.resolve_managed(full_name);
   }
 
+  authorize_managed(full_name: string, args: unknown, invoker_ctx: InvokerContext): PolicyDecision {
+    if (this.registry.resolve_managed(full_name) === null) return { kind: 'deny', reason: `no managed command: ${full_name}` };
+    return this.policy.check({ full_name, args }, invoker_ctx);
+  }
+
   async invoke_managed(
     full_name: string,
     args: unknown,
     envelope: InvocationEnvelopeV1,
     invoker_ctx: InvokerContext,
   ): Promise<InvocationOutcome> {
-    const decision = this.policy.check({ full_name, args }, invoker_ctx);
+    const decision = this.authorize_managed(full_name, args, invoker_ctx);
     if (decision.kind === 'deny') throw new Error(`managed command denied: ${decision.reason}`);
     if (decision.kind === 'pending') throw new Error('managed command requires policy approval');
-    if (this.registry.resolve_managed(full_name) === null) {
-      throw new Error(`no managed command: ${full_name}`);
-    }
     return this.registry.route_managed(full_name, args, envelope);
   }
 
@@ -348,12 +350,9 @@ export class Operations implements OperationsContract {
     envelope: InvocationEnvelopeV1,
     invoker_ctx: InvokerContext,
   ): Promise<ReconciliationOutcome> {
-    const decision = this.policy.check({ full_name, args }, invoker_ctx);
+    const decision = this.authorize_managed(full_name, args, invoker_ctx);
     if (decision.kind === 'deny') throw new Error(`managed reconciliation denied: ${decision.reason}`);
     if (decision.kind === 'pending') throw new Error('managed reconciliation requires policy approval');
-    if (this.registry.resolve_managed(full_name) === null) {
-      throw new Error(`no managed command: ${full_name}`);
-    }
     return this.registry.reconcile_managed(full_name, args, envelope);
   }
 

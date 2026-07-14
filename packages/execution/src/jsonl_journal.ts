@@ -10,6 +10,8 @@ import {
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
+import { directorySyncFor, type NodeDirectoryDurabilityOptions } from './windows_durability.js';
+
 import type {
   ObjectiveAdmissionReceipt,
   ObjectiveAdmissionV1,
@@ -119,7 +121,7 @@ interface WriterLock {
   release(): Promise<void>;
 }
 
-export function createNodeJournalIo(): JournalIo {
+export function createNodeJournalIo(options: NodeDirectoryDurabilityOptions = {}): JournalIo {
   return {
     mkdir: async (path) => { await mkdir(path, { recursive: true }); },
     readFile: async (path) => readFile(path),
@@ -138,6 +140,10 @@ export function createNodeJournalIo(): JournalIo {
     },
     rename: async (from, to) => rename(from, to),
     syncDirectory: async (path) => {
+      if ((options.platform ?? process.platform) === 'win32') {
+        await directorySyncFor(options)(path);
+        return;
+      }
       const handle = await openNodeFile(path, fsConstants.O_RDONLY);
       try {
         await handle.sync();

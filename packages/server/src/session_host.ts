@@ -307,7 +307,8 @@ export class SessionHost {
       : await this.options.execution_query.query({
         token: frame.access_token, instance_id: frame.instance_id, organization_id: frame.organization_id,
         surface: frame.surface, ...(frame.objective_id === undefined ? {} : { objective_id: frame.objective_id }),
-        ...(frame.run_id === undefined ? {} : { run_id: frame.run_id }), ...(frame.limit === undefined ? {} : { limit: frame.limit }),
+        ...(frame.run_id === undefined ? {} : { run_id: frame.run_id }), ...(frame.turn_id === undefined ? {} : { turn_id: frame.turn_id }),
+        ...(frame.call_id === undefined ? {} : { call_id: frame.call_id }), ...(frame.limit === undefined ? {} : { limit: frame.limit }),
         ...(frame.cursor === undefined ? {} : { cursor: frame.cursor }),
       });
     return { kind: 'execution_query_result', v: PROTOCOL_VERSION, request_id: frame.request_id, status: result.status, body: result.body };

@@ -1,10 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import process from 'node:process';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { executionKernelRuntime, launch } from '../src/launch.js';
+import { awaitTurnsSettled, executionKernelRuntime, launch, organizationAdmissionRuntime } from '../src/launch.js';
 import type { LauncherConfig } from '../src/types.js';
 
 const roots: string[] = [];
@@ -28,21 +27,49 @@ describe('execution kernel launch composition', () => {
     const legacy = await launch(config(root));
     expect(executionKernelRuntime(legacy.runtime)).toBeUndefined();
 
-    if (process.platform === 'win32') {
-      await expect(launch(config(root, { enabled: true, instance_id: 'agent-a', organization_id: 'org-a' }))).rejects.toThrow(/fsync|EPERM/i);
-      return;
-    }
     const enabled = await launch(config(root, { enabled: true, instance_id: 'agent-a', organization_id: 'org-a' }));
-    const runtime = executionKernelRuntime(enabled.runtime)!;
-    const query = runtime.query!;
+    const query = executionKernelRuntime(enabled.runtime)!;
     expect(query.instance_id).toBe('agent-a');
     expect(query.organization_id).toBe('org-a');
     expect((await query.snapshot()).cursor).toBe(0);
-    await runtime.journal.close();
+    await organizationAdmissionRuntime(enabled.runtime)!.journal.close();
 
     const restarted = await launch(config(root, { enabled: true, instance_id: 'agent-a', organization_id: 'org-a' }));
-    const restartedRuntime = executionKernelRuntime(restarted.runtime)!;
-    expect((await restartedRuntime.query!.snapshot()).cursor).toBe(0);
-    await restartedRuntime.journal.close();
+    expect((await executionKernelRuntime(restarted.runtime)!.snapshot()).cursor).toBe(0);
+    await organizationAdmissionRuntime(restarted.runtime)!.journal.close();
+  });
+
+  it('drives a production opt-in admission into durable objective, run, turn, and context records', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-live-'));
+    roots.push(root);
+    const enabled = await launch(config(root, { enabled: true, instance_id: 'agent-live', organization_id: 'org-live' }));
+    const composition = organizationAdmissionRuntime(enabled.runtime)!;
+
+    await composition.admission.task_event({
+      delivery_dedupe_key: 'live-admission-1', object_ref: 'opaque-live-task', source_revision: 1,
+    });
+    await awaitTurnsSettled(enabled.runtime);
+
+    const snapshot = await executionKernelRuntime(enabled.runtime)!.snapshot();
+    expect(snapshot.objectives).toHaveLength(1);
+    expect(snapshot.runs).toHaveLength(1);
+    expect(snapshot.turns).toHaveLength(1);
+    expect(snapshot.contexts).toHaveLength(1);
+    await composition.journal.close();
+  });
+
+  it('isolates runtime directories by safe instance id and rejects organization mismatch', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-isolation-'));
+    roots.push(root);
+    const first = await launch(config(root, { enabled: true, instance_id: 'agent-one', organization_id: 'org-one' }));
+    const second = await launch(config(root, { enabled: true, instance_id: 'agent-two', organization_id: 'org-two' }));
+    await organizationAdmissionRuntime(first.runtime)!.admission.task_event({ delivery_dedupe_key: 'first-only', object_ref: 'opaque-first', source_revision: 1 });
+    await awaitTurnsSettled(first.runtime);
+    expect((await executionKernelRuntime(first.runtime)!.snapshot()).objectives).toHaveLength(1);
+    expect((await executionKernelRuntime(second.runtime)!.snapshot()).objectives).toHaveLength(0);
+    await organizationAdmissionRuntime(first.runtime)!.journal.close();
+    await organizationAdmissionRuntime(second.runtime)!.journal.close();
+
+    await expect(launch(config(root, { enabled: true, instance_id: '../unsafe', organization_id: 'org-one' }))).rejects.toThrow('execution_kernel configuration is invalid');
   });
 });

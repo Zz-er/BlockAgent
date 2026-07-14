@@ -60,6 +60,11 @@ export interface GenerationContextCommitV1 {
   readonly storage: 'deferred_blob_v1';
 }
 
+/** Narrow durable context sink supplied by composition; it never exposes a blob read API. */
+export interface ContextBlobWriter {
+  put(input: Uint8Array): Promise<{ readonly sha256: string; readonly length: number }>;
+}
+
 export interface ProposedCall {
   id: string;
   name: string;
@@ -242,4 +247,18 @@ export type ExecutionResult = WakeResult;
 
 export interface ExecutionDriver {
   execute_admission(admission_id: string, port: ExecutionPort): Promise<ExecutionResult>;
+}
+
+/**
+ * Composition-owned managed command authority. Core owns no external authority, policy
+ * service, or reconciliation transport; a production launch supplies this narrow adapter.
+ */
+export interface ManagedExecutionAdapter {
+  authorize(call: ProposedCall, envelope: InvocationEnvelopeV1): Promise<AuthorizationOutcome>;
+  execute(
+    call: ProposedCall,
+    envelope: InvocationEnvelopeV1,
+    grant: AuthorizationGrant,
+  ): Promise<InvocationOutcome>;
+  reconcile(call: ProposedCall, envelope: InvocationEnvelopeV1): Promise<ReconciliationOutcome>;
 }

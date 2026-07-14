@@ -511,6 +511,77 @@ describe('managed execution outcome contracts', () => {
       }
     }
   });
+
+  it('delegates managed authorization, execution, and reconciliation to the composition adapter', async () => {
+    const calls: string[] = [];
+    const adapter = {
+      authorize: async () => {
+        calls.push('authorize');
+        return { kind: 'allowed' as const, grant: MANAGED_GRANT };
+      },
+      execute: async () => {
+        calls.push('execute');
+        return { kind: 'receipt' as const, receipt: SUCCEEDED_RECEIPT };
+      },
+      reconcile: async () => {
+        calls.push('reconcile');
+        return { kind: 'receipt' as const, receipt: SUCCEEDED_RECEIPT };
+      },
+    };
+    const fixture = wireFixture(new MockProvider([{}]), () => undefined);
+    const runtime = new AgentRuntime({
+      operations: fixture.operations,
+      renderer: new TestRenderer(new TestBuilderRegistry()),
+      provider: new MockProvider([{}]),
+      registry: new TestBuilderRegistry(),
+      // The adapter is deliberately composition-owned; Core only delegates to it.
+      managed_execution_adapter: adapter,
+    });
+
+    await expect(runtime.authorize_command(MANAGED_CALL, MANAGED_ENVELOPE)).resolves.toEqual({ kind: 'allowed', grant: MANAGED_GRANT });
+    await expect(runtime.execute_command(MANAGED_CALL, MANAGED_ENVELOPE, MANAGED_GRANT)).resolves.toEqual({ kind: 'receipt', receipt: SUCCEEDED_RECEIPT });
+    await expect(runtime.reconcile_command(MANAGED_CALL, MANAGED_ENVELOPE)).resolves.toEqual({ kind: 'receipt', receipt: SUCCEEDED_RECEIPT });
+    expect(calls).toEqual(['authorize', 'execute', 'reconcile']);
+  });
+
+  it('persists the exact managed generation prompt before committing its context reference', async () => {
+    const written: Buffer[] = [];
+    let committed: import('../src/runtime/execution_contract.js').GenerationContextCommitV1 | undefined;
+    const driver: ExecutionDriver = {
+      execute_admission: async (admission_id, port) => {
+        await port.generate_turn({
+          admission_id,
+          run_id: 'run-context',
+          turn_id: 'turn-context',
+          commit_context: async (context) => { committed = context; },
+        });
+        return { wake_seq: 1, stop_reason: 'completed', turns: 1 };
+      },
+    };
+    const fixture = wireFixture(new MockProvider([{}]), () => undefined);
+    const runtime = new AgentRuntime({
+      operations: fixture.operations,
+      renderer: new TestRenderer(new TestBuilderRegistry()),
+      provider: new MockProvider([{}]),
+      registry: new TestBuilderRegistry(),
+      execution_driver: driver,
+      observation_commit_port: readyObservationPort(),
+      context_blob_writer: {
+        put: async (bytes) => {
+          written.push(Buffer.from(bytes));
+          return {
+            sha256: createHash('sha256').update(bytes).digest('hex'),
+            length: bytes.byteLength,
+          };
+        },
+      },
+    });
+
+    await runtime.on_wake(ADMISSION);
+
+    expect(written).toHaveLength(1);
+    expect(committed).toMatchObject({ run_id: 'run-context', turn_id: 'turn-context', content_bytes: written[0]!.byteLength });
+  });
 });
 
 describe('ExecutionDriver delegation', () => {

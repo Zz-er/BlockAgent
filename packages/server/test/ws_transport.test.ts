@@ -127,6 +127,14 @@ describe('WS transport — frame round-trip end to end', () => {
     expect(caps.kind).toBe('capabilities');
   });
 
+  it('rejects an execution query with an invalid request id before host dispatch', async () => {
+    const { transport } = await startServer();
+    const client = await openClient(transport.port);
+    client.ws.send(JSON.stringify({ kind: 'execution_query', v: '0', request_id: '', access_token: 'token', instance_id: 'agent-a', organization_id: 'org-a', surface: 'objective' }));
+    const error = await client.waitFor('error');
+    expect(error).toMatchObject({ kind: 'error', message: 'invalid protocol frame' });
+  });
+
   it('accepts a token-gated structured wake without using submit', async () => {
     const { transport } = await startServer('control-secret');
     const denied = await fetch(`http://127.0.0.1:${transport.port}/control/wake`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: 'blockai_team', reason: 'scheduled_scan', ref: 'wake-1' }) });

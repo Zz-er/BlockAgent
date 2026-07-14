@@ -10,7 +10,9 @@
  * (e.g. from `loadConfig`, or a `{ provider: { kind: 'mock' } }` for an offline run).
  */
 
-import { executionKernelRuntime, launch } from '@block-agent/cli/launch.js';
+import { randomBytes } from 'node:crypto';
+
+import { launch } from '@block-agent/cli/launch.js';
 import type { LauncherConfig } from '@block-agent/cli/types.js';
 
 import { SessionHost } from './session_host.js';
@@ -60,10 +62,13 @@ export interface RunningServer {
  */
 export async function serve(config: LauncherConfig, opts: ServeOptions): Promise<RunningServer> {
   const agent = await launch(config);
-  const queryPort = executionKernelRuntime(agent.runtime)?.query;
+  const queryPort = agent.execution_query;
   const execution_query = queryPort === undefined || opts.execution_query_token === undefined
     ? undefined
-    : new ExecutionQueryService(queryPort, { token: opts.execution_query_token });
+    : new ExecutionQueryService(queryPort, {
+      token: opts.execution_query_token,
+      cursor_secret: randomBytes(32).toString('base64url'),
+    });
   const host = new SessionHost(agent, ...(execution_query === undefined ? [] : [{ execution_query }]));
   const transport = await startWsTransport(host, {
     port: opts.port,
@@ -83,6 +88,7 @@ export async function serve(config: LauncherConfig, opts: ServeOptions): Promise
     close: async () => {
       await transport.close();
       host.close();
+      await agent.shutdown?.();
     },
   };
 }

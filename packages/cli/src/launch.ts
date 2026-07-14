@@ -18,6 +18,7 @@
  * handed to the provider constructor (anthropic.ts:74 / openai_compat.ts:68).
  */
 
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 import { BlockTree } from '@block-agent/core/core/block.js';
@@ -55,7 +56,7 @@ import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
 import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
 import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskAuthorityFromEnv, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
-import { CompletionEvidenceAttestor, CompletionGate, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
+import { CompletionEvidenceAttestor, CompletionGate, ContextBlobStore, DurableObservationCommitter, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
 
@@ -101,7 +102,7 @@ const DEFAULT_DASHBOARD_CEILING = 4 * 1024;
  */
 const turnBarriers = new WeakMap<AgentRuntime, () => Promise<void>>();
 const organizationAdmissionRuntimes = new WeakMap<AgentRuntime, OrganizationAdmissionRuntime>();
-const executionKernelRuntimes = new WeakMap<AgentRuntime, OrganizationAdmissionRuntime>();
+const executionKernelRuntimes = new WeakMap<AgentRuntime, ExecutionQueryPort>();
 
 export interface OrganizationAdmissionRuntime {
   readonly admission: OrganizationAdmissionComposition;
@@ -110,6 +111,9 @@ export interface OrganizationAdmissionRuntime {
   readonly completion_gate: CompletionGate;
   readonly query?: ExecutionQueryPort;
   readonly kernel?: ExecutionKernel;
+  readonly observation_commit_port?: DurableObservationCommitter;
+  readonly context_blobs?: ContextBlobStore;
+  bind_execution_wake?(wake: (admission_id: string) => void): void;
 }
 
 /** The production-owned Organization Node admission/evidence composition for a launched agent. */
@@ -118,7 +122,7 @@ export function organizationAdmissionRuntime(runtime: AgentRuntime): Organizatio
 }
 
 /** Returns the opt-in Kernel diagnostic runtime only; legacy launches have none. */
-export function executionKernelRuntime(runtime: AgentRuntime): OrganizationAdmissionRuntime | undefined {
+export function executionKernelRuntime(runtime: AgentRuntime): ExecutionQueryPort | undefined {
   return executionKernelRuntimes.get(runtime);
 }
 
@@ -371,6 +375,12 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       : {}),
     root_name: ROOT_NAME,
     tool_catalog: () => currentToolCatalog,
+    ...(organization_admission?.kernel === undefined ? {} : {
+      execution_driver: organization_admission.kernel,
+      observation_commit_port: organization_admission.observation_commit_port,
+      context_blob_writer: organization_admission.context_blobs,
+      managed_execution_adapter: managedExecutionAdapter(operations),
+    }),
   });
 
   // 5b) turn_log ledger subscription (D1 §4 / §2.5). Stamp the wall-clock `ts` HERE, at the
@@ -438,7 +448,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
     ));
   });
   if (organization_admission !== undefined) organizationAdmissionRuntimes.set(runtime, organization_admission);
-  if (organization_admission?.query !== undefined) executionKernelRuntimes.set(runtime, organization_admission);
+  if (organization_admission?.query !== undefined) executionKernelRuntimes.set(runtime, organization_admission.query);
 
   // 6) Wake seam: a messages.ingest → ctx.wake → on_wake runs the turn loop. We chain
   //    each wake into a serialized tail so the CLI can await "all turns settled" after a
@@ -463,6 +473,9 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       })
       .catch(() => undefined);
   };
+  organization_admission?.bind_execution_wake?.((admission_id) => {
+    registry.wakeHook?.({ kind: 'execution_admission', admission_id });
+  });
   turnBarriers.set(runtime, () => turnTail);
 
   // 7) Seed each app's projection blocks into the tree so they render from turn 1.
@@ -555,6 +568,8 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
     messages,
     provider,
     provider_id: provider.id,
+    ...(organization_admission?.query === undefined ? {} : { execution_query: organization_admission.query }),
+    ...(organization_admission === undefined ? {} : { shutdown: () => organization_admission.journal.close() }),
     hotUninstall,
     ...(config.config_path !== undefined ? { config_path: config.config_path } : {}),
     ...(config.storage_dir !== undefined ? { storage_dir: config.storage_dir } : {}),
@@ -587,7 +602,7 @@ async function installEnabledApps(
   let messages: MessagesApp | null = null;
   const kernelConfig = config.execution_kernel;
   const organizationAdmission = (kernelConfig?.enabled === true || config.apps.im_proxy.enabled || config.apps.organization_assistant?.enabled === true)
-    ? await createOrganizationAdmissionRuntime(base, kernelConfig?.enabled === true ? kernelConfig : undefined)
+    ? await createOrganizationAdmissionRuntime(base, kernelConfig?.enabled === true ? kernelConfig : undefined, organizationTaskAuthority)
     : undefined;
 
   if (config.apps.agent_identity.enabled) {
@@ -713,10 +728,13 @@ async function installEnabledApps(
 async function createOrganizationAdmissionRuntime(
   base: string,
   kernelConfig?: NonNullable<LauncherConfig['execution_kernel']>,
+  organizationTaskAuthority: OrganizationTaskAuthority | null = null,
 ): Promise<OrganizationAdmissionRuntime> {
+  if (kernelConfig !== undefined) validateExecutionKernelConfig(kernelConfig);
   let next = 0;
   const create_id = (kind: 'objective' | 'trigger' | 'event') => `organization-${kind}-${++next}`;
-  const observation = createObservationAppendAuthority({ managed_declarations: {} });
+  const managedEntry = organizationTaskAuthority === null ? undefined : organizationTaskPolicyCatalogEntry(organizationTaskAuthority);
+  const observation = createObservationAppendAuthority({ managed_declarations: managedEntry === undefined ? {} : { [managedEntry.full_name]: managedEntry.declaration } });
   const evidence = createEvidenceAttestationAuthority({
     authority_id: ORGANIZATION_NODE_ISSUER, authority_version: 1, semantics_sha256: 'a'.repeat(64), accepted_history: [],
     verifiers: { [ORGANIZATION_NODE_ISSUER]: organizationTaskEvidencePolicy() },
@@ -728,11 +746,15 @@ async function createOrganizationAdmissionRuntime(
   // The Kernel owns one directory per launched instance. Existing admission-only boots retain
   // their legacy location; the explicit opt-in cannot collide with app storage.
   const directory = kernelConfig === undefined ? join(base, 'organization_execution') : join(configuredExecutionBase(base), kernelConfig.instance_id);
+  const configuredOrganization = kernelConfig?.organization_id;
+  const environmentOrganization = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'];
+  if (configuredOrganization !== undefined && environmentOrganization !== undefined && configuredOrganization !== environmentOrganization) {
+    throw new Error('execution_kernel.organization_id must match ORGANIZATION_NODE_ORGANIZATION_ID');
+  }
+  const organization_id = configuredOrganization ?? environmentOrganization ?? 'organization-default';
   const journal = await JsonlExecutionJournal.open(directory, {
-    journal_id: 'organization-admission-v1', create_id, observation_authority: observation, evidence_authority: evidence,
-    // The pre-existing admission-only path retained its Windows compatibility behavior. The
-    // new Kernel runtime deliberately uses the trusted strict adapter and fails closed when
-    // parent-directory durability cannot be verified.
+    journal_id: kernelConfig === undefined ? 'organization-admission-v1' : `execution:${kernelConfig.instance_id}:${organization_id}`,
+    create_id, observation_authority: observation, evidence_authority: evidence,
     io: kernelConfig === undefined ? legacyAdmissionJournalIo(io) : io,
     ...(kernelAuthority === undefined ? {} : { kernel_authority: kernelAuthority }),
   });
@@ -740,16 +762,28 @@ async function createOrganizationAdmissionRuntime(
     const match = /^organization-(?:objective|trigger|event)-(\d+)$/.exec(id);
     if (match !== null) next = Math.max(next, Number(match[1]));
   }
-  const organization_id = process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] ?? 'organization-default';
+  let executionWake: (admission_id: string) => void = () => undefined;
+  const admissionPort = {
+    admit: async (input: Parameters<JsonlExecutionJournal['admit']>[0]) => {
+      const receipt = await journal.admit(input);
+      executionWake(receipt.admission_id);
+      return receipt;
+    },
+  };
   const admission = new OrganizationAdmissionComposition({
-    adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: journal,
+    adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: admissionPort,
   });
+  const context_blobs = kernelConfig === undefined ? undefined : await ContextBlobStore.open(join(directory, 'contexts'));
   const query = kernelConfig === undefined ? undefined : new JournalExecutionQueryPort(
     kernelConfig.instance_id,
     kernelConfig.organization_id,
     () => journal.state,
+    context_blobs,
   );
   const completion_gate = new CompletionGate(journal);
+  const observation_commit_port = kernelConfig === undefined ? undefined : new DurableObservationCommitter({
+    journal, authority: observation, create_event_id: () => `organization-observation-${++next}`,
+  });
   const kernel = kernelAuthority === undefined ? undefined : new ExecutionKernel({
     journal,
     outcome_handle: issueKernelOutcomeHandle(kernelAuthority),
@@ -765,11 +799,48 @@ async function createOrganizationAdmissionRuntime(
     now: () => new Date().toISOString(),
     limits: { max_turns: 16, max_commands: 64, deadline_ms: 300_000 },
   });
-  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate, ...(query === undefined ? {} : { query }), ...(kernel === undefined ? {} : { kernel }) });
+  return Object.freeze({ admission, journal, completion_attestor: new CompletionEvidenceAttestor({ journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER), create_event_id: () => `organization-evidence-${++next}` }), completion_gate, ...(query === undefined ? {} : { query }), ...(kernel === undefined ? {} : { kernel }), ...(observation_commit_port === undefined ? {} : { observation_commit_port }), ...(context_blobs === undefined ? {} : { context_blobs }), ...(kernel === undefined ? {} : { bind_execution_wake: (wake: (admission_id: string) => void) => { executionWake = wake; } }) });
 }
 
 function configuredExecutionBase(appsBase: string): string {
   return join(appsBase, '..', 'execution');
+}
+
+function validateExecutionKernelConfig(config: NonNullable<LauncherConfig['execution_kernel']>): void {
+  if (config.enabled !== true || !safeExecutionInstanceId(config.instance_id) || !opaqueExecutionId(config.organization_id)) {
+    throw new Error('execution_kernel configuration is invalid');
+  }
+}
+
+function safeExecutionInstanceId(value: string): boolean {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value)) return false;
+  return !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value);
+}
+
+function opaqueExecutionId(value: string): boolean { return /^[A-Za-z0-9_.:-]{1,256}$/.test(value); }
+
+function managedExecutionAdapter(operations: Operations) {
+  const grants = new Map<string, { readonly call_id: string; readonly deadline_at: string }>();
+  return {
+    authorize: async (call: import('@block-agent/core/runtime/execution_contract.js').ProposedCall, envelope: import('@block-agent/core/runtime/execution_contract.js').InvocationEnvelopeV1) => {
+      const decision = operations.authorize_managed(call.name, call.args, { invoker: 'agent' });
+      if (decision.kind === 'deny') return { kind: 'denied' as const, reason: 'managed command denied by policy' };
+      if (decision.kind === 'pending') return { kind: 'approval_required' as const, approval_id: decision.token };
+      const token = randomUUID();
+      grants.set(token, { call_id: call.id, deadline_at: envelope.deadline_at });
+      return { kind: 'allowed' as const, grant: { call_id: call.id, policy_epoch: 'policy-v1', deadline_at: envelope.deadline_at, token } };
+    },
+    execute: async (call: import('@block-agent/core/runtime/execution_contract.js').ProposedCall, envelope: import('@block-agent/core/runtime/execution_contract.js').InvocationEnvelopeV1, grant: import('@block-agent/core/runtime/execution_contract.js').AuthorizationGrant) => {
+      const bound = grants.get(grant.token);
+      if (bound === undefined || bound.call_id !== call.id || grant.call_id !== envelope.call_id || bound.deadline_at !== envelope.deadline_at || grant.deadline_at !== envelope.deadline_at) {
+        throw new Error('managed authorization grant is invalid');
+      }
+      grants.delete(grant.token);
+      return operations.invoke_managed(call.name, call.args, envelope, { invoker: 'agent' });
+    },
+    reconcile: (call: import('@block-agent/core/runtime/execution_contract.js').ProposedCall, envelope: import('@block-agent/core/runtime/execution_contract.js').InvocationEnvelopeV1) =>
+      operations.reconcile_managed(call.name, call.args, envelope, { invoker: 'agent' }),
+  };
 }
 
 function legacyAdmissionJournalIo(io: ReturnType<typeof createNodeJournalIo>): ReturnType<typeof createNodeJournalIo> {

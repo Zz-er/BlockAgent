@@ -6,7 +6,7 @@ import process from 'node:process';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { ContextBlobStore } from '../src/blob_store.js';
+import { ContextBlobStore, createNodeBlobStoreIo } from '../src/blob_store.js';
 import type { ContextBlobStoreOptions } from '../src/blob_store.js';
 
 const roots: string[] = [];
@@ -137,16 +137,33 @@ describe('ContextBlobStore', () => {
     await expect(blobStore.put(bytes)).rejects.toThrow('credential policy');
   });
 
-  it('fails closed under strict Windows directory durability', async () => {
+  it('uses strict parent-directory durability on every supported platform', async () => {
     const path = await root();
     const strictStore = await ContextBlobStore.open(path);
     const publication = strictStore.put(Buffer.from('strict-publication'));
 
-    if (process.platform === 'win32') {
-      await expect(publication).rejects.toThrow();
-    } else {
-      await expect(publication).resolves.toMatchObject({ length: 18 });
-    }
+    await expect(publication).resolves.toMatchObject({ length: 18 });
+  });
+
+  it('uses the native Windows parent-directory flush adapter when selected', async () => {
+    const flushed: string[] = [];
+    const io = createNodeBlobStoreIo({
+      platform: 'win32',
+      sync_windows_directory: async (directory) => { flushed.push(directory); },
+    });
+
+    await io.syncDirectoryStrict('C:/durable-parent');
+
+    expect(flushed).toEqual(['C:/durable-parent']);
+  });
+
+  it('fails closed when the Windows parent-directory flush cannot be verified', async () => {
+    const io = createNodeBlobStoreIo({
+      platform: 'win32',
+      sync_windows_directory: async () => { throw new Error('FlushFileBuffers failed'); },
+    });
+
+    await expect(io.syncDirectoryStrict('C:/durable-parent')).rejects.toThrow('FlushFileBuffers failed');
   });
 
   it('reclaims a crash-created temp and lease before accepting new work', async () => {

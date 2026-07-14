@@ -13,6 +13,8 @@ import {
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
+import { directorySyncFor, type NodeDirectoryDurabilityOptions } from './windows_durability.js';
+
 export interface ContextBlobRef {
   sha256: string;
   length: number;
@@ -203,9 +205,13 @@ function containsCredentialKey(value: unknown): boolean {
   ));
 }
 
-export function createNodeBlobStoreIo(): BlobStoreIo {
+export function createNodeBlobStoreIo(options: NodeDirectoryDurabilityOptions = {}): BlobStoreIo {
   return {
     syncDirectoryStrict: async (directory) => {
+      if ((options.platform ?? process.platform) === 'win32') {
+        await directorySyncFor(options)(directory);
+        return;
+      }
       const handle = await open(directory, fsConstants.O_RDONLY);
       try {
         await handle.sync();
