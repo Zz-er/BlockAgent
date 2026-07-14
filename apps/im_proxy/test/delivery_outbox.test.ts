@@ -1,5 +1,6 @@
 import { fork } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createCipheriv, randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -67,25 +68,14 @@ describe('durable IM delivery outbox', () => {
     expect(computeDeliveryDigest(exact)).not.toBe(computeDeliveryDigest({ ...exact, conversation_id: 'conv-other' }));
   });
 
-  it('transactionally upgrades a real plaintext v2 fixture and preserves pending and terminal lookup', async () => {
-    const dir = temp(); const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
-    db.exec(`CREATE TABLE delivery_outbox_v2 (
-      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
-      binding_ref TEXT NOT NULL, state TEXT NOT NULL, conversation_id TEXT, text TEXT,
-      message_id TEXT, seq INTEGER, error_code TEXT,
-      PRIMARY KEY(sender_scope,idempotency_key)
-    ) STRICT`);
+  it('upgrades the real c03 encrypted v2 schema into the sole canonical v3 database', async () => {
+    const dir = temp();
     const pendingPayload = { binding_ref: BINDING_A, conversation_id: 'conv-v2', text: 'legacy plaintext' };
-    const insert = db.prepare(`INSERT INTO delivery_outbox_v2
-      (sender_scope,idempotency_key,request_sha256,binding_ref,state,conversation_id,text,message_id,seq,error_code)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`);
-    insert.run('tenant-a:agent-a', 'v2-pending', computeDeliveryDigest(pendingPayload), BINDING_A,
-      'pending', pendingPayload.conversation_id, pendingPayload.text, null, null, null);
-    insert.run('tenant-a:agent-a', 'v2-receipt', 'a'.repeat(64), BINDING_A,
-      'receipt', null, null, 'legacy-message', 17, null);
-    insert.run('tenant-a:agent-a', 'v2-failed', 'b'.repeat(64), BINDING_A,
-      'failed', null, null, null, null, 'remote_rejected');
-    db.close();
+    writeC03V2(dir, [
+      v2Row('v2-pending', pendingPayload, 'pending'),
+      v2Row('v2-receipt', { binding_ref: BINDING_A, conversation_id: 'conv-r', text: 'sent' },
+        'receipt', { message_id: 'legacy-message', seq: 17 }),
+    ]);
 
     const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
       remote: new Remote() });
@@ -93,34 +83,110 @@ describe('durable IM delivery outbox', () => {
       .resolves.toMatchObject({ kind: 'pending', request_sha256: computeDeliveryDigest(pendingPayload) });
     await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-receipt' }))
       .resolves.toMatchObject({ kind: 'receipt', receipt: { message_id: 'legacy-message', seq: 17 } });
-    await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-failed' }))
-      .resolves.toEqual({ kind: 'failed', code: 'remote_rejected' });
     outbox.close();
 
-    const upgraded = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+    expect(existsSync(join(dir, 'delivery-outbox-v2.db'))).toBe(false);
+    const upgraded = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
     expect(upgraded.prepare(`SELECT version FROM delivery_outbox_schema WHERE component='outbox'`).get())
       .toEqual({ version: 3 });
-    expect(upgraded.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='delivery_outbox_v2'`).get())
-      .toBeUndefined();
+    expect(upgraded.prepare(`SELECT state FROM delivery_outbox_migrations WHERE source='delivery-outbox-v2.db'`).get())
+      .toEqual({ state: 'complete' });
     const serialized = JSON.stringify(upgraded.prepare('SELECT * FROM delivery_outbox_v3').all());
     expect(serialized).not.toContain('legacy plaintext');
     expect(serialized).not.toContain('conv-v2');
     upgraded.close();
   });
 
-  it('marks an unverifiable v2 pending row as migration_required instead of sending it', async () => {
-    const dir = temp(); const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
-    db.exec(`CREATE TABLE delivery_outbox_v2 (
-      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
-      binding_ref TEXT NOT NULL, state TEXT NOT NULL, conversation_id TEXT, text TEXT,
-      message_id TEXT, seq INTEGER, error_code TEXT,
-      PRIMARY KEY(sender_scope,idempotency_key)
-    ) STRICT`);
-    db.prepare(`INSERT INTO delivery_outbox_v2 VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
-      'tenant-a:agent-a', 'v2-corrupt', 'c'.repeat(64), BINDING_A, 'pending', 'conv-v2', 'wrong digest',
-      null, null, null,
-    );
-    db.close(); const remote = new Remote();
+  it('preserves an only-v3 889 fixture with pending, receipt, and failed semantics', async () => {
+    const dir = temp();
+    write889V3(dir, [
+      v3Row('v3-pending', { binding_ref: BINDING_A, conversation_id: 'conv-p', text: 'pending' }, 'pending'),
+      v3Row('v3-receipt', { binding_ref: BINDING_A, conversation_id: 'conv-r', text: 'receipt' },
+        'receipt', { message_id: 'm-v3', seq: 31 }),
+      v3Row('v3-failed', { binding_ref: BINDING_A, conversation_id: 'conv-f', text: 'failed' },
+        'failed', undefined, 'remote_rejected'),
+    ]);
+    const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    await expect(outbox.status(scopeKey('v3-pending'))).resolves.toMatchObject({ kind: 'pending' });
+    await expect(outbox.status(scopeKey('v3-receipt'))).resolves.toMatchObject({
+      kind: 'receipt', receipt: { message_id: 'm-v3', seq: 31 },
+    });
+    await expect(outbox.status(scopeKey('v3-failed'))).resolves.toEqual({ kind: 'failed', code: 'remote_rejected' });
+    outbox.close();
+  });
+
+  it('merges compatible v2 and v3 files without allowing pending to replace either terminal state', async () => {
+    const dir = temp();
+    const receiptPayload = { binding_ref: BINDING_A, conversation_id: 'conv-r', text: 'receipt' };
+    const failedPayload = { binding_ref: BINDING_A, conversation_id: 'conv-f', text: 'failed' };
+    writeC03V2(dir, [
+      v2Row('shared-receipt', receiptPayload, 'receipt', { message_id: 'm-shared', seq: 41 }),
+      v2Row('shared-failed', failedPayload, 'pending'),
+      v2Row('v2-only', { binding_ref: BINDING_A, conversation_id: 'conv-only', text: 'only' }, 'pending'),
+    ]);
+    write889V3(dir, [
+      v3Row('shared-receipt', receiptPayload, 'pending'),
+      v3Row('shared-failed', failedPayload, 'failed', undefined, 'remote_rejected'),
+    ]);
+    const v2Backup = join(dir, 'v2-crash-residue.db');
+    copyFileSync(join(dir, 'delivery-outbox-v2.db'), v2Backup);
+    const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+      remote: new Remote() });
+    await expect(outbox.status(scopeKey('shared-receipt'))).resolves.toMatchObject({
+      kind: 'receipt', receipt: { message_id: 'm-shared', seq: 41 },
+    });
+    await expect(outbox.status(scopeKey('shared-failed'))).resolves.toEqual({ kind: 'failed', code: 'remote_rejected' });
+    await expect(outbox.status(scopeKey('v2-only'))).resolves.toMatchObject({ kind: 'pending' });
+    outbox.close();
+
+    copyFileSync(v2Backup, join(dir, 'delivery-outbox-v2.db'));
+    const restarted = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-b', lease_ms: 100,
+      remote: new Remote() });
+    await expect(restarted.status(scopeKey('shared-receipt'))).resolves.toMatchObject({ kind: 'receipt' });
+    restarted.close();
+    expect(existsSync(join(dir, 'delivery-outbox-v2.db'))).toBe(false);
+  });
+
+  it('fails closed and preserves both databases for binding, digest, and terminal conflicts', () => {
+    const scenarios = [
+      {
+        name: 'binding',
+        v2: v2Row('conflict', { binding_ref: BINDING_A, conversation_id: 'conv', text: 'same' }, 'pending'),
+        v3: v3Row('conflict', { binding_ref: BINDING_B, conversation_id: 'conv', text: 'same' }, 'pending'),
+      },
+      {
+        name: 'digest',
+        v2: v2Row('conflict', { binding_ref: BINDING_A, conversation_id: 'conv', text: 'v2' }, 'pending'),
+        v3: v3Row('conflict', { binding_ref: BINDING_A, conversation_id: 'conv', text: 'v3' }, 'pending'),
+      },
+      {
+        name: 'terminal',
+        v2: v2Row('conflict', { binding_ref: BINDING_A, conversation_id: 'conv', text: 'same' },
+          'receipt', { message_id: 'm-v2', seq: 1 }),
+        v3: v3Row('conflict', { binding_ref: BINDING_A, conversation_id: 'conv', text: 'same' },
+          'receipt', { message_id: 'm-v3', seq: 2 }),
+      },
+    ];
+    for (const scenario of scenarios) {
+      const dir = temp(); writeC03V2(dir, [scenario.v2]); write889V3(dir, [scenario.v3]);
+      expect(() => new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100,
+        remote: new Remote() }), scenario.name).toThrow(/delivery outbox migration conflict/);
+      expect(existsSync(join(dir, 'delivery-outbox-v2.db')), scenario.name).toBe(true);
+      expect(existsSync(join(dir, 'delivery-outbox-v3.db')), scenario.name).toBe(true);
+      const v2 = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+      const v3 = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
+      expect(v2.prepare('SELECT count(*) AS count FROM delivery_outbox_v2').get()).toEqual({ count: 1 });
+      expect(v3.prepare('SELECT count(*) AS count FROM delivery_outbox_v3').get()).toEqual({ count: 1 });
+      v2.close(); v3.close();
+    }
+  });
+
+  it('marks an unverifiable real encrypted v2 pending row as migration_required instead of sending it', async () => {
+    const dir = temp(); const remote = new Remote();
+    const row = v2Row('v2-corrupt', { binding_ref: BINDING_A, conversation_id: 'conv-v2', text: 'wrong digest' },
+      'pending');
+    writeC03V2(dir, [{ ...row, request_sha256: 'c'.repeat(64) }]);
     const outbox = new DurableImDeliveryOutbox({ dir, encryption_key: key, owner_id: 'worker-a', lease_ms: 100, remote });
     await expect(outbox.status({ sender_scope: 'tenant-a:agent-a', idempotency_key: 'v2-corrupt' }))
       .resolves.toEqual({ kind: 'failed', code: 'migration_required' });
@@ -189,7 +255,7 @@ describe('durable IM delivery outbox', () => {
       idempotency_key: 'delivery-a', text: 'alpha' });
     await outbox.reserve({ sender_scope: 'tenant-a:agent-a', binding_ref: BINDING_B, conversation_id: 'conv-b',
       idempotency_key: 'delivery-b', text: 'beta' });
-    const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+    const db = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
     const other = db.prepare(`SELECT payload_nonce,payload_cipher,payload_tag FROM delivery_outbox_v3
       WHERE idempotency_key='delivery-b'`).get() as Record<string, unknown>;
     db.prepare(`UPDATE delivery_outbox_v3 SET payload_nonce=?,payload_cipher=?,payload_tag=?
@@ -412,6 +478,95 @@ describe('authenticated IM delivery routes', () => {
     await close(server); outbox.close();
   });
 });
+
+interface FixtureRow {
+  readonly sender_scope: string;
+  readonly idempotency_key: string;
+  readonly request_sha256: string;
+  readonly binding_ref: string;
+  readonly payload: { readonly binding_ref: string; readonly conversation_id: string; readonly text: string };
+  readonly state: 'pending' | 'receipt' | 'failed';
+  readonly receipt?: { readonly message_id: string; readonly seq: number };
+  readonly error_code?: string;
+}
+
+function scopeKey(idempotency_key: string) {
+  return { sender_scope: 'tenant-a:agent-a', idempotency_key };
+}
+
+function v2Row(idempotency_key: string, payload: FixtureRow['payload'], state: 'pending' | 'receipt',
+  receipt?: FixtureRow['receipt']): FixtureRow {
+  return { ...scopeKey(idempotency_key), request_sha256: computeDeliveryDigest(payload),
+    binding_ref: payload.binding_ref, payload, state, ...(receipt === undefined ? {} : { receipt }) };
+}
+
+function v3Row(idempotency_key: string, payload: FixtureRow['payload'], state: FixtureRow['state'],
+  receipt?: FixtureRow['receipt'], error_code?: string): FixtureRow {
+  return { ...scopeKey(idempotency_key), request_sha256: computeDeliveryDigest(payload),
+    binding_ref: payload.binding_ref, payload, state, ...(receipt === undefined ? {} : { receipt }),
+    ...(error_code === undefined ? {} : { error_code }) };
+}
+
+function writeC03V2(dir: string, rows: readonly FixtureRow[]): void {
+  const db = new DatabaseSync(join(dir, 'delivery-outbox-v2.db'));
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE delivery_outbox_v2 (
+      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+      binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','conflict')),
+      payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
+      owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
+      message_id TEXT, seq INTEGER, error_code TEXT,
+      PRIMARY KEY(sender_scope,idempotency_key)
+    ) STRICT`);
+  const insert = db.prepare(`INSERT INTO delivery_outbox_v2
+    (sender_scope,idempotency_key,request_sha256,binding_ref,state,payload_nonce,payload_cipher,payload_tag,
+     message_id,seq,error_code) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const row of rows) {
+    const encrypted = fixtureCipher(row, false);
+    insert.run(row.sender_scope, row.idempotency_key, row.request_sha256, row.binding_ref, row.state,
+      encrypted.nonce, encrypted.cipher, encrypted.tag, row.receipt?.message_id ?? null,
+      row.receipt?.seq ?? null, row.error_code ?? null);
+  }
+  db.close();
+}
+
+function write889V3(dir: string, rows: readonly FixtureRow[]): void {
+  const db = new DatabaseSync(join(dir, 'delivery-outbox-v3.db'));
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE delivery_outbox_v3 (
+      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+      binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','failed')),
+      payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
+      owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
+      message_id TEXT, seq INTEGER, error_code TEXT,
+      PRIMARY KEY(sender_scope,idempotency_key)
+    ) STRICT`);
+  const insert = db.prepare(`INSERT INTO delivery_outbox_v3
+    (sender_scope,idempotency_key,request_sha256,binding_ref,state,payload_nonce,payload_cipher,payload_tag,
+     message_id,seq,error_code) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const row of rows) {
+    const encrypted = fixtureCipher(row, true);
+    insert.run(row.sender_scope, row.idempotency_key, row.request_sha256, row.binding_ref, row.state,
+      encrypted.nonce, encrypted.cipher, encrypted.tag, row.receipt?.message_id ?? null,
+      row.receipt?.seq ?? null, row.error_code ?? null);
+  }
+  db.close();
+}
+
+function fixtureCipher(row: FixtureRow, aad: boolean) {
+  const nonce = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  if (aad) cipher.setAAD(fixtureAad(row));
+  const bytes = Buffer.from(JSON.stringify(row.payload), 'utf8');
+  return { nonce, cipher: Buffer.concat([cipher.update(bytes), cipher.final()]), tag: cipher.getAuthTag() };
+}
+
+function fixtureAad(row: FixtureRow): Buffer {
+  const chunks = [Buffer.from('blockagent-im-outbox-aad-v3\0', 'utf8')];
+  for (const value of [row.sender_scope, row.idempotency_key, row.request_sha256, row.binding_ref]) {
+    const bytes = Buffer.from(value, 'utf8'); chunks.push(Buffer.from(`${bytes.length}:`, 'ascii'), bytes);
+  }
+  return Buffer.concat(chunks);
+}
 
 async function listen(handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>) {
   const server = createServer(handler); await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

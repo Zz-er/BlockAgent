@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -104,10 +104,12 @@ export class DurableImDeliveryOutbox {
     this.#leaseMs = options.lease_ms; this.#remoteTimeoutMs = remoteTimeout;
     this.#now = options.now ?? Date.now; this.#remote = options.remote;
     const legacyPath = join(options.dir, 'delivery-outbox-v2.db');
-    const interimV3Path = join(options.dir, 'delivery-outbox-v3.db');
-    this.#db = new DatabaseSync(existsSync(legacyPath) || !existsSync(interimV3Path) ? legacyPath : interimV3Path);
+    this.#db = new DatabaseSync(join(options.dir, 'delivery-outbox-v3.db'));
     this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
-    this.#initializeSchema();
+    try {
+      if (existsSync(legacyPath)) this.#mergeLegacyV2(legacyPath);
+      else this.#initializeSchema();
+    } catch (error) { this.#db.close(); throw error; }
   }
 
   async reserve(request: DeliveryRequest): Promise<ImDeliveryServiceOutcome> {
@@ -203,66 +205,124 @@ export class DurableImDeliveryOutbox {
   #initializeSchema(): void {
     this.#db.exec('BEGIN IMMEDIATE');
     try {
-      this.#db.exec(`CREATE TABLE IF NOT EXISTS delivery_outbox_schema (
-        component TEXT PRIMARY KEY, version INTEGER NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS delivery_outbox_v3 (
-        sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
-        binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','failed')),
-        payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
-        owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
-        message_id TEXT, seq INTEGER, error_code TEXT,
-        PRIMARY KEY(sender_scope,idempotency_key)
-      ) STRICT`);
-      const legacy = this.#db.prepare(`SELECT name FROM sqlite_master
-        WHERE type='table' AND name='delivery_outbox_v2'`).get();
-      if (legacy !== undefined) this.#migrateV2Rows();
-      this.#db.prepare(`INSERT INTO delivery_outbox_schema(component,version) VALUES('outbox',3)
-        ON CONFLICT(component) DO UPDATE SET version=excluded.version`).run();
+      this.#createCanonicalSchema(); this.#markCanonicalVersion();
       this.#db.exec('COMMIT');
     } catch (error) { rollback(this.#db); throw error; }
   }
 
-  #migrateV2Rows(): void {
-    const columns = new Set((this.#db.prepare('PRAGMA table_info(delivery_outbox_v2)').all() as
-      Array<Record<string, unknown>>).map((column) => String(column.name)));
-    const rows = this.#db.prepare('SELECT * FROM delivery_outbox_v2').all() as Array<Record<string, unknown>>;
-    for (const row of rows) this.#migrateV2Row(row, columns);
-    this.#db.exec('DROP TABLE delivery_outbox_v2');
+  #createCanonicalSchema(): void {
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS delivery_outbox_schema (
+      component TEXT PRIMARY KEY, version INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS delivery_outbox_migrations (
+      source TEXT PRIMARY KEY, source_version INTEGER NOT NULL, target_version INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state='complete'), completed_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS delivery_outbox_v3 (
+      sender_scope TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+      binding_ref TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','receipt','failed')),
+      payload_nonce BLOB NOT NULL, payload_cipher BLOB NOT NULL, payload_tag BLOB NOT NULL,
+      owner_id TEXT, lease_until INTEGER, attempt INTEGER NOT NULL DEFAULT 0,
+      message_id TEXT, seq INTEGER, error_code TEXT,
+      PRIMARY KEY(sender_scope,idempotency_key)
+    ) STRICT`);
   }
 
-  #migrateV2Row(row: Record<string, unknown>, columns: ReadonlySet<string>): void {
-    const identity = outboxIdentity(row);
-    let state = String(row.state); let errorCode: DeliveryErrorCode | null = null;
-    let payload: DeliveryPayload | null = null;
-    if (state === 'pending') {
-      try {
-        if (columns.has('conversation_id') && columns.has('text')) {
-          payload = { binding_ref: identity.binding_ref, conversation_id: String(row.conversation_id),
-            text: String(row.text) };
-        } else if (columns.has('payload_nonce') && columns.has('payload_cipher') && columns.has('payload_tag')) {
-          payload = decryptLegacyV2(this.#key, row);
-        }
-        if (payload === null || payload.binding_ref !== identity.binding_ref
-            || computeDeliveryDigest(payload) !== identity.request_sha256) throw new Error('unverifiable v2 payload');
-      } catch { state = 'failed'; errorCode = 'migration_required'; payload = null; }
-    } else if (state === 'receipt') {
-      try { validateReceipt({ message_id: String(row.message_id), seq: Number(row.seq) }); }
-      catch { state = 'failed'; errorCode = 'migration_required'; }
-    } else if (state === 'failed') {
-      errorCode = DELIVERY_ERROR_CODES.has(String(row.error_code) as DeliveryErrorCode)
-        ? String(row.error_code) as DeliveryErrorCode : 'migration_required';
-    } else { state = 'failed'; errorCode = 'migration_required'; }
-    const encrypted = encrypt(this.#key, payload ?? {
-      binding_ref: identity.binding_ref, conversation_id: '', text: '',
-    }, identity);
-    this.#db.prepare(`INSERT OR IGNORE INTO delivery_outbox_v3
+  #markCanonicalVersion(): void {
+    const current = this.#db.prepare(`SELECT version FROM delivery_outbox_schema WHERE component='outbox'`).get() as
+      Record<string, unknown> | undefined;
+    if (current !== undefined && Number(current.version) > 3) throw new Error('unsupported delivery outbox schema');
+    this.#db.prepare(`INSERT INTO delivery_outbox_schema(component,version) VALUES('outbox',3)
+      ON CONFLICT(component) DO UPDATE SET version=excluded.version`).run();
+  }
+
+  #mergeLegacyV2(path: string): void {
+    const source = new DatabaseSync(path); let canonicalCommitted = false;
+    try {
+      source.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+      this.#db.exec('BEGIN IMMEDIATE');
+      this.#createCanonicalSchema();
+      const table = source.prepare(`SELECT name FROM sqlite_master
+        WHERE type='table' AND name='delivery_outbox_v2'`).get();
+      if (table === undefined) throw new Error('delivery outbox migration conflict: missing v2 table');
+      const legacyRows = (source.prepare('SELECT * FROM delivery_outbox_v2').all() as
+        Array<Record<string, unknown>>).map((row) => this.#decodeLegacyV2Row(row));
+      const canonicalRows = new Map((this.#db.prepare('SELECT * FROM delivery_outbox_v3').all() as
+        Array<Record<string, unknown>>).map((row) => {
+          const decoded = this.#decodeCanonicalRow(row);
+          return [migrationKey(decoded), decoded] as const;
+        }));
+      for (const incoming of legacyRows) {
+        const key = migrationKey(incoming); const current = canonicalRows.get(key);
+        const selected = current === undefined ? incoming : mergeMigrationRows(current, incoming);
+        if (selected !== current) this.#writeMigrationRow(selected);
+        canonicalRows.set(key, selected);
+      }
+      this.#markCanonicalVersion();
+      this.#db.prepare(`INSERT INTO delivery_outbox_migrations
+        (source,source_version,target_version,state,completed_at) VALUES ('delivery-outbox-v2.db',2,3,'complete',?)
+        ON CONFLICT(source) DO UPDATE SET source_version=excluded.source_version,
+          target_version=excluded.target_version,state=excluded.state,completed_at=excluded.completed_at`).run(this.#now());
+      this.#db.exec('COMMIT'); canonicalCommitted = true;
+    } catch (error) {
+      rollback(this.#db); throw error;
+    } finally {
+      rollback(source); source.close();
+    }
+    if (canonicalCommitted) {
+      try { unlinkSync(path); } catch { /* committed migration is idempotent; retry cleanup on next start */ }
+    }
+  }
+
+  #decodeLegacyV2Row(row: Record<string, unknown>): MigrationRow {
+    const identity = checkedOutboxIdentity(row); const originalState = String(row.state);
+    let payload: DeliveryPayload;
+    try {
+      payload = decryptLegacyV2(this.#key, row);
+      if (payload.binding_ref !== identity.binding_ref || computeDeliveryDigest(payload) !== identity.request_sha256) {
+        throw new Error('legacy payload identity mismatch');
+      }
+    } catch (error) {
+      if (originalState !== 'pending') throw new Error('delivery outbox migration conflict: unverifiable terminal');
+      return migrationFailure(this.#key, identity, 'migration_required', 'pending');
+    }
+    const encrypted = encrypt(this.#key, payload, identity);
+    if (originalState === 'pending') return migrationRow(identity, encrypted, 'pending', 'pending');
+    if (originalState === 'receipt') {
+      const receipt = { message_id: String(row.message_id), seq: Number(row.seq) }; validateReceipt(receipt);
+      return migrationRow(identity, encrypted, 'receipt', 'receipt', receipt);
+    }
+    return migrationFailure(this.#key, identity, 'migration_required', originalState);
+  }
+
+  #decodeCanonicalRow(row: Record<string, unknown>): MigrationRow {
+    const identity = checkedOutboxIdentity(row); const state = String(row.state);
+    if (!(state === 'failed' && row.error_code === 'migration_required')) decryptAndValidate(this.#key, row);
+    const encrypted = { nonce: row.payload_nonce as Buffer, cipher: row.payload_cipher as Buffer,
+      tag: row.payload_tag as Buffer };
+    if (state === 'pending') return migrationRow(identity, encrypted, 'pending', 'pending');
+    if (state === 'receipt') {
+      const receipt = { message_id: String(row.message_id), seq: Number(row.seq) }; validateReceipt(receipt);
+      return migrationRow(identity, encrypted, 'receipt', 'receipt', receipt);
+    }
+    if (state === 'failed' && DELIVERY_ERROR_CODES.has(String(row.error_code) as DeliveryErrorCode)) {
+      return migrationRow(identity, encrypted, 'failed', 'failed', undefined,
+        String(row.error_code) as DeliveryErrorCode);
+    }
+    throw new Error('delivery outbox migration conflict: invalid canonical row');
+  }
+
+  #writeMigrationRow(row: MigrationRow): void {
+    this.#db.prepare(`INSERT INTO delivery_outbox_v3
       (sender_scope,idempotency_key,request_sha256,binding_ref,state,payload_nonce,payload_cipher,payload_tag,
-       message_id,seq,error_code)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(identity.sender_scope, identity.idempotency_key,
-        identity.request_sha256, identity.binding_ref, state, encrypted.nonce, encrypted.cipher, encrypted.tag,
-        state === 'receipt' ? String(row.message_id) : null, state === 'receipt' ? Number(row.seq) : null,
-        state === 'failed' ? errorCode : null);
+       owner_id,lease_until,attempt,message_id,seq,error_code) VALUES (?,?,?,?,?,?,?,?,NULL,NULL,0,?,?,?)
+      ON CONFLICT(sender_scope,idempotency_key) DO UPDATE SET
+       request_sha256=excluded.request_sha256,binding_ref=excluded.binding_ref,state=excluded.state,
+       payload_nonce=excluded.payload_nonce,payload_cipher=excluded.payload_cipher,payload_tag=excluded.payload_tag,
+       owner_id=NULL,lease_until=NULL,message_id=excluded.message_id,seq=excluded.seq,error_code=excluded.error_code`)
+      .run(row.identity.sender_scope, row.identity.idempotency_key, row.identity.request_sha256,
+        row.identity.binding_ref, row.state, row.encrypted.nonce, row.encrypted.cipher, row.encrypted.tag,
+        row.receipt?.message_id ?? null, row.receipt?.seq ?? null, row.error_code ?? null);
   }
 
   #commitReceipt(key: DeliveryKey, receipt: DeliveryReceiptV1): void {
@@ -448,6 +508,61 @@ interface OutboxIdentity {
   readonly idempotency_key: string;
   readonly request_sha256: string;
   readonly binding_ref: string;
+}
+interface MigrationRow {
+  readonly identity: OutboxIdentity;
+  readonly encrypted: { readonly nonce: Buffer; readonly cipher: Buffer; readonly tag: Buffer };
+  readonly state: 'pending' | 'receipt' | 'failed';
+  readonly source_state: string;
+  readonly receipt?: DeliveryReceiptV1;
+  readonly error_code?: DeliveryErrorCode;
+}
+
+function checkedOutboxIdentity(row: Record<string, unknown>): OutboxIdentity {
+  const identity = outboxIdentity(row);
+  validateKey(identity); assertNonEmpty(identity.binding_ref, 'binding_ref');
+  if (!/^[a-f0-9]{64}$/.test(identity.request_sha256)) {
+    throw new Error('delivery outbox migration conflict: invalid digest');
+  }
+  return identity;
+}
+
+function migrationRow(identity: OutboxIdentity, encrypted: MigrationRow['encrypted'],
+  state: MigrationRow['state'], source_state: string, receipt?: DeliveryReceiptV1,
+  error_code?: DeliveryErrorCode): MigrationRow {
+  return { identity, encrypted, state, source_state,
+    ...(receipt === undefined ? {} : { receipt }), ...(error_code === undefined ? {} : { error_code }) };
+}
+
+function migrationFailure(key: Buffer, identity: OutboxIdentity, error_code: DeliveryErrorCode,
+  source_state: string): MigrationRow {
+  const encrypted = encrypt(key, { binding_ref: identity.binding_ref, conversation_id: '', text: '' }, identity);
+  return migrationRow(identity, encrypted, 'failed', source_state, undefined, error_code);
+}
+
+function migrationKey(row: MigrationRow): string {
+  return `${row.identity.sender_scope}\0${row.identity.idempotency_key}`;
+}
+
+function mergeMigrationRows(current: MigrationRow, incoming: MigrationRow): MigrationRow {
+  if (current.identity.request_sha256 !== incoming.identity.request_sha256
+      || current.identity.binding_ref !== incoming.identity.binding_ref) {
+    throw new Error('delivery outbox migration conflict: binding or digest mismatch');
+  }
+  const currentTerminal = current.state !== 'pending';
+  const incomingTerminal = incoming.source_state === 'receipt' || incoming.source_state === 'failed';
+  if (currentTerminal && !incomingTerminal) return current;
+  if (!currentTerminal && incomingTerminal) return incoming;
+  if (!currentTerminal) return current;
+  if (current.state !== incoming.state || terminalSignature(current) !== terminalSignature(incoming)) {
+    throw new Error('delivery outbox migration conflict: different terminal outcomes');
+  }
+  return current;
+}
+
+function terminalSignature(row: MigrationRow): string {
+  return row.state === 'receipt' ? `receipt:${row.receipt?.message_id}:${row.receipt?.seq}`
+    : `failed:${row.error_code}`;
 }
 
 function encrypt(key: Buffer, payload: DeliveryPayload, identity: OutboxIdentity) {
