@@ -1,4 +1,5 @@
 import type {
+  ExecutionEventEnvelopeV1,
   ExecutionState,
   KernelCallRecordV1,
   KernelTurnContextRecordV1,
@@ -41,6 +42,42 @@ export interface ExecutionQuerySnapshot {
   readonly turns: readonly KernelTurnRecordV1[];
   readonly commands: readonly KernelCallRecordV1[];
   readonly contexts: readonly KernelTurnContextRecordV1[];
+  readonly completion_evidence: readonly ExecutionEvidenceSummary[];
+  readonly deliveries: readonly ExecutionDeliverySummary[];
+  readonly reconciliations: readonly ExecutionReconciliationSummary[];
+  readonly command_receipts: readonly ExecutionReceiptSummary[];
+  readonly observation_receipts: readonly ExecutionReceiptSummary[];
+}
+
+export interface ExecutionEvidenceSummary {
+  readonly evidence_id: string;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly kind: string;
+  readonly journal_seq: number;
+}
+
+export interface ExecutionDeliverySummary {
+  readonly delivery_id: string;
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly state: string;
+  readonly journal_seq: number;
+}
+
+export interface ExecutionReconciliationSummary {
+  readonly kind: 'command' | 'delivery';
+  readonly objective_id: string;
+  readonly run_id: string;
+  readonly turn_id: string;
+  readonly operation_id: string;
+  readonly journal_seq: number;
+}
+
+export interface ExecutionReceiptSummary {
+  readonly call_id: string;
+  readonly journal_seq: number;
 }
 
 /** Captures a cloned read model from a journal state getter without exposing journal methods. */
@@ -50,6 +87,7 @@ export class JournalExecutionQueryPort implements ExecutionQueryPort {
     readonly organization_id: string,
     private readonly read_state: () => ExecutionState,
     private readonly context_blobs?: ContextBlobStore,
+    private readonly read_events?: () => readonly ExecutionEventEnvelopeV1[],
   ) {}
 
   async snapshot(): Promise<ExecutionQuerySnapshot> {
@@ -63,6 +101,33 @@ export class JournalExecutionQueryPort implements ExecutionQueryPort {
       turns: Object.values(state.kernel_turns_by_turn_id).sort(byId('turn_id')),
       commands: Object.values(state.kernel_calls_by_call_id).sort(byId('call_id')),
       contexts: Object.values(state.kernel_context_by_turn_id).sort(byId('turn_id')),
+      completion_evidence: Object.values(state.completion_evidence_by_id).map((value) => ({
+        evidence_id: value.evidence_id, objective_id: value.objective_id, run_id: value.run_id,
+        kind: value.kind, journal_seq: value.journal_seq,
+      })).sort(byId('evidence_id')),
+      deliveries: Object.values(state.kernel_deliveries_by_run_id).map((value) => ({
+        delivery_id: value.delivery_id, objective_id: value.objective_id, run_id: value.run_id,
+        turn_id: value.turn_id, state: value.state, journal_seq: value.journal_seq,
+      })).sort(byId('delivery_id')),
+      reconciliations: (this.read_events?.() ?? []).flatMap((event): ExecutionReconciliationSummary[] => {
+        if (event.payload.type === 'delivery.reconcile_started') return [{
+          kind: 'delivery', objective_id: event.payload.delivery.objective_id,
+          run_id: event.payload.delivery.run_id, turn_id: event.payload.delivery.turn_id,
+          operation_id: event.payload.delivery.delivery_id, journal_seq: event.seq,
+        }];
+        if (event.payload.type === 'command.reconcile_started') return [{
+          kind: 'command', objective_id: event.payload.call.objective_id,
+          run_id: event.payload.call.run_id, turn_id: event.payload.call.turn_id,
+          operation_id: event.payload.call.call_id, journal_seq: event.seq,
+        }];
+        return [];
+      }),
+      command_receipts: Object.values(state.command_receipts_by_call_id).map((value) => ({
+        call_id: value.envelope.call_id, journal_seq: value.journal_seq,
+      })).sort(byId('call_id')),
+      observation_receipts: Object.values(state.observation_receipts_by_call_id).map((value) => ({
+        call_id: value.call_id, journal_seq: value.journal_seq,
+      })).sort(byId('call_id')),
     });
   }
 

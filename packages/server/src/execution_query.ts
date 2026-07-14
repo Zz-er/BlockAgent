@@ -123,11 +123,15 @@ export class ExecutionQueryService {
     switch (row.surface) {
       case 'objective': {
         const value = row.value as typeof snapshot.objectives[number];
-        return { objective_id: value.objective_id, state: value.state, admitted_source_revision: value.admitted_source_revision, completion: { version: value.completion.version, mode: value.completion.mode } };
+        const evidence_count = snapshot.completion_evidence.filter((item) => item.objective_id === value.objective_id).length;
+        return { objective_id: value.objective_id, state: value.state, admitted_source_revision: value.admitted_source_revision, completion: { version: value.completion.version, mode: value.completion.mode, requirement_count: value.completion.requirements.length, evidence_count } };
       }
       case 'run': {
         const value = row.value as typeof snapshot.runs[number];
-        return { run_id: value.run_id, objective_id: value.objective_id, state: value.state, authorization_epoch: value.authorization_epoch, turn_count: value.turn_count, command_count: value.command_count, deadline_at: value.deadline_at };
+        const evidence_count = snapshot.completion_evidence.filter((item) => item.run_id === value.run_id).length;
+        const delivery = snapshot.deliveries.find((item) => item.run_id === value.run_id);
+        const reconciliation_count = snapshot.reconciliations.filter((item) => item.run_id === value.run_id).length;
+        return { run_id: value.run_id, objective_id: value.objective_id, state: value.state, authorization_epoch: value.authorization_epoch, turn_count: value.turn_count, command_count: value.command_count, deadline_at: value.deadline_at, evidence_count, ...(delivery === undefined ? {} : { delivery_state: delivery.state }), reconciliation_count };
       }
       case 'turn': {
         const value = row.value as typeof snapshot.turns[number];
@@ -135,7 +139,7 @@ export class ExecutionQueryService {
       }
       case 'command': {
         const value = row.value as typeof snapshot.commands[number];
-        return { call_id: value.call_id, objective_id: value.objective_id, run_id: value.run_id, turn_id: value.turn_id, ordinal: value.ordinal, name: value.call.name, state: value.state, attempt: value.attempt, journal_seq: value.journal_seq };
+        return { call_id: value.call_id, objective_id: value.objective_id, run_id: value.run_id, turn_id: value.turn_id, ordinal: value.ordinal, name: value.call.name, state: value.state, attempt: value.attempt, journal_seq: value.journal_seq, receipt_committed: snapshot.command_receipts.some((item) => item.call_id === value.call_id), observation_committed: snapshot.observation_receipts.some((item) => item.call_id === value.call_id) };
       }
       case 'context': {
         const value = row.value as typeof snapshot.contexts[number];

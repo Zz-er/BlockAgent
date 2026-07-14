@@ -35,18 +35,32 @@ export interface OrganizationDeliveryBindingResolver {
 export class OrganizationAdmissionAdapter {
   readonly #authority: string;
   readonly #organizationId: string;
-  constructor(options: { readonly authority: string; readonly organization_id: string }) {
+  readonly #acceptDeliveryBinding: (value: string) => boolean;
+  readonly #imTriggerMode: 'task' | 'reply';
+  constructor(options: {
+    readonly authority: string;
+    readonly organization_id: string;
+    readonly accept_delivery_binding?: (value: string) => boolean;
+    readonly im_trigger_mode?: 'task' | 'reply';
+  }) {
     required(options.authority, 'Organization admission authority'); required(options.organization_id, 'Organization admission organization_id');
     this.#authority = options.authority; this.#organizationId = options.organization_id;
+    this.#acceptDeliveryBinding = options.accept_delivery_binding ?? isIssuedDeliveryBinding;
+    this.#imTriggerMode = options.im_trigger_mode ?? 'task';
   }
   async admit(port: ObjectiveAdmissionPort, input: OrganizationAdmissionInput): Promise<ObjectiveAdmissionReceipt> {
-    validateAdmission(input);
+    validateAdmission(input, this.#acceptDeliveryBinding);
     const subject = { authority: this.#authority, organization_id: this.#organizationId, object_type: 'task', object_id: input.object_ref } as const;
+    const reply = input.source === 'im_trigger' && this.#imTriggerMode === 'reply';
+    if (reply && input.delivery_binding_ref === undefined) throw new Error('reply admission requires a delivery binding');
     return port.admit({
       version: 1, delivery_dedupe_key: input.delivery_dedupe_key, canonical_subject: subject,
       source_revision: input.source_revision,
       completion_contract: {
-        version: 1, mode: 'task', requirements: [{
+        version: 1, mode: reply ? 'reply' : 'task', requirements: [reply ? {
+          requirement_id: 'reply-delivered', kind: 'delivery_receipt', subject,
+          minimum_source_revision: input.source_revision, trusted_issuers: ['im-delivery'], expected_state: 'sent',
+        } : {
           requirement_id: 'organization-task-terminal', kind: 'task_terminal', subject,
           minimum_source_revision: input.source_revision, trusted_issuers: [this.#authority], expected_state: 'complete',
         }],
@@ -638,7 +652,7 @@ function receiptOutcome(request: ManagedExternalStatus | ManagedExternalDispatch
 function pending(request: ManagedExternalStatus | ManagedExternalDispatch): ManagedAdapterDispatchOutcome { return { kind: 'pending', call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256 }; }
 function conflict(row: StoredRow, request: ManagedExternalStatus | ManagedExternalDispatch): ManagedAdapterDispatchOutcome { return { kind: 'conflict', call_id: request.call_id, idempotency_key: request.idempotency_key, request_sha256: request.request_sha256, existing_call_id: row.call_id, existing_idempotency_key: request.idempotency_key, existing_request_sha256: row.request_sha256 }; }
 
-function validateAdmission(input: OrganizationAdmissionInput): void { if (!['im_trigger', 'task_event', 'scheduled_scan'].includes(input.source)) throw new Error('Organization admission source is invalid'); required(input.delivery_dedupe_key, 'Organization admission delivery_dedupe_key'); opaque(input.object_ref, 'Organization admission object_ref'); if (!Number.isSafeInteger(input.source_revision) || input.source_revision < 1 || (input.terminal_operation !== undefined && !['complete', 'cancel'].includes(input.terminal_operation))) throw new Error('Organization admission source_revision is invalid'); if (input.delivery_binding_ref !== undefined && !isIssuedDeliveryBinding(input.delivery_binding_ref)) throw new Error('Organization admission delivery binding is invalid'); }
+function validateAdmission(input: OrganizationAdmissionInput, acceptDeliveryBinding: (value: string) => boolean): void { if (!['im_trigger', 'task_event', 'scheduled_scan'].includes(input.source)) throw new Error('Organization admission source is invalid'); required(input.delivery_dedupe_key, 'Organization admission delivery_dedupe_key'); opaque(input.object_ref, 'Organization admission object_ref'); if (!Number.isSafeInteger(input.source_revision) || input.source_revision < 1 || (input.terminal_operation !== undefined && !['complete', 'cancel'].includes(input.terminal_operation))) throw new Error('Organization admission source_revision is invalid'); if (input.delivery_binding_ref !== undefined && !acceptDeliveryBinding(input.delivery_binding_ref)) throw new Error('Organization admission delivery binding is invalid'); }
 function validateAuthentication(value: OrganizationTaskAuthentication): void { opaque(value.organization_id, 'Organization Node organization_id'); opaque(value.scope, 'Organization Node scope'); opaque(value.session_id, 'Organization Node session_id'); }
 function validateDispatch(value: ManagedExternalDispatch, now: string): void { validateStatus(value); validateMutationArgs(value.args); if (!plain(value.envelope) || value.envelope.call_id !== value.call_id || value.envelope.idempotency_key !== value.idempotency_key || !opaqueValue(value.envelope.objective_id) || !opaqueValue(value.envelope.run_id) || !opaqueValue(value.envelope.turn_id) || !opaqueValue(value.envelope.fence_token) || !Number.isSafeInteger(value.envelope.attempt) || value.envelope.attempt < 1 || new Date(value.envelope.deadline_at).toISOString() !== value.envelope.deadline_at || Date.parse(value.envelope.deadline_at) <= Date.parse(now) || managedRequestDigest('organization_assistant.task_mutate', value.args, value.envelope) !== value.request_sha256) throw new Error('Organization Node keyed task request is invalid or expired'); }
 function validateStatus(value: ManagedExternalStatus): void { if (!opaqueValue(value.call_id) || !opaqueValue(value.idempotency_key) || !sha(value.request_sha256)) throw new Error('Organization Node keyed task binding is invalid'); }

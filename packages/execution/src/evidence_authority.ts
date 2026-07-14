@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 import type { ObjectiveSubjectV1 } from '@block-agent/core/runtime/execution_contract.js';
 import {
@@ -382,8 +383,8 @@ function assertEvidenceMatchesResolved(
     throw new Error('committed evidence does not match resolver semantics');
   }
   if ('call_id' in evidence && (evidence.call_id !== resolved.call_id
-      || JSON.stringify(evidence.subject) !== JSON.stringify(resolved.subject)
-      || JSON.stringify(evidence.attested_state) !== JSON.stringify(resolved.attested_state)
+      || !isDeepStrictEqual(evidence.subject, resolved.subject)
+      || !isDeepStrictEqual(evidence.attested_state, resolved.attested_state)
       || (evidence.attested_state.kind === 'delivered'
         && evidence.attested_state.delivery_binding_ref !== resolved.delivery_binding_ref))) {
     throw new Error('completion evidence does not match resolved receipt');

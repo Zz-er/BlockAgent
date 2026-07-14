@@ -203,7 +203,7 @@ export function default_policy_table(): PolicyTable {
       denied: new Set<string>(),
     },
     kernel: {
-      granted: new Set([CAP.reply_current_trigger]),
+      granted: new Set([CAP.reply_current_trigger, CAP.net_http]),
       needs_approval: new Set<string>(),
       denied: new Set<string>(),
     },
@@ -357,9 +357,13 @@ export class PolicyEngine implements PolicyEngineContract {
       if (!allowed?.includes('kernel')) {
         return deny(`kernel invoker is not explicitly permitted to run '${call.full_name}'`);
       }
-      if (declared.length !== 1 || declared[0] !== CAP.reply_current_trigger) {
+      if (declared.length === 0) {
+        return deny(`kernel command '${call.full_name}' must declare a capability`);
+      }
+      if (call.full_name === 'im_proxy.reply_current_trigger'
+          && (declared.length !== 1 || declared[0] !== CAP.reply_current_trigger)) {
         return deny(
-          `kernel command '${call.full_name}' must declare exactly '${CAP.reply_current_trigger}'`,
+          `delivery command '${call.full_name}' must declare exactly '${CAP.reply_current_trigger}'`,
         );
       }
     }

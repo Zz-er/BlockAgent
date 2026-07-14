@@ -51,7 +51,7 @@ import { FocusApp } from '@block-agent/app-focus/manifest.js';
 // which must hold no app-domain knowledge); launch registers it so the im/task proxies'
 // `consumes` bind resolves.
 import { ImProxyApp } from '@block-agent/app-im_proxy/manifest.js';
-import { HttpImDeliveryServiceClient, ImDeliveryBindingResolver } from '@block-agent/app-im_proxy/keyed_delivery.js';
+import { HttpImDeliveryServiceClient, IM_DELIVERY_POLICY_CATALOG_ENTRY, ImDeliveryBindingResolver } from '@block-agent/app-im_proxy/keyed_delivery.js';
 import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js';
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
@@ -185,7 +185,10 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    subscribe to onReply (reply=Option B, §6). The boot path and any future hot
   //    install share this ONE mapping (no second wiring path to drift, design §6.3).
   const organizationTaskAuthority = organizationTaskAuthorityFromEnv();
-  const registry = new AppRegistry({ managed_catalog: organizationTaskAuthority === null ? [] : [organizationTaskPolicyCatalogEntry(organizationTaskAuthority)] });
+  const registry = new AppRegistry({ managed_catalog: [
+    ...(organizationTaskAuthority === null ? [] : [organizationTaskPolicyCatalogEntry(organizationTaskAuthority)]),
+    ...(config.execution_kernel?.enabled === true ? [IM_DELIVERY_POLICY_CATALOG_ENTRY] : []),
+  ] });
 
   // 2-ceiling) Inject the REAL capability ceiling (UH-2 §3.8 — prerequisite-2). The
   //   resolver maps an authorship trust LEVEL to the capability NAMES that level may
@@ -359,7 +362,8 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    turn. The runtime contract is unchanged (still `() => ToolCatalog`); only the
   //    value the thunk closes over can change (agent_runtime already anticipates a
   //    dynamic command set, launch.ts §5).
-  let currentToolCatalog = buildToolCatalog(registry);
+  const managedInvoker = organization_admission?.kernel === undefined ? 'agent' : 'kernel';
+  let currentToolCatalog = buildToolCatalog(registry, managedInvoker);
   const runtime = new AgentRuntime({
     operations,
     renderer,
@@ -543,7 +547,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
       await registry.dispose_app(app_id);
       registry.forget(app_id);
       // (e) rebuild the advertised command catalog (app's commands now gone).
-      currentToolCatalog = buildToolCatalog(registry);
+      currentToolCatalog = buildToolCatalog(registry, managedInvoker);
       return { ok: true, removed_blocks: removed };
     } catch (err) {
       return { ok: false, reason: 'error', error: err instanceof Error ? err.message : String(err) };
@@ -735,7 +739,10 @@ async function createOrganizationAdmissionRuntime(
   let next = 0;
   const create_id = (kind: 'objective' | 'trigger' | 'event') => `organization-${kind}-${++next}`;
   const managedEntry = organizationTaskAuthority === null ? undefined : organizationTaskPolicyCatalogEntry(organizationTaskAuthority);
-  const observation = createObservationAppendAuthority({ managed_declarations: managedEntry === undefined ? {} : { [managedEntry.full_name]: managedEntry.declaration } });
+  const observation = createObservationAppendAuthority({ managed_declarations: {
+    ...(managedEntry === undefined ? {} : { [managedEntry.full_name]: managedEntry.declaration }),
+    ...(kernelConfig === undefined ? {} : { [IM_DELIVERY_POLICY_CATALOG_ENTRY.full_name]: IM_DELIVERY_POLICY_CATALOG_ENTRY.declaration }),
+  } });
   const evidence = createEvidenceAttestationAuthority({
     authority_id: ORGANIZATION_NODE_ISSUER, authority_version: 1, semantics_sha256: 'a'.repeat(64), accepted_history: [],
     verifiers: {
@@ -776,7 +783,14 @@ async function createOrganizationAdmissionRuntime(
     },
   };
   const admission = new OrganizationAdmissionComposition({
-    adapter: new OrganizationAdmissionAdapter({ authority: ORGANIZATION_NODE_ISSUER, organization_id }), port: admissionPort,
+    adapter: new OrganizationAdmissionAdapter({
+      authority: ORGANIZATION_NODE_ISSUER,
+      organization_id,
+      ...(delivery === undefined ? {} : {
+        accept_delivery_binding: delivery.accepts_issued_ref,
+        im_trigger_mode: 'reply' as const,
+      }),
+    }), port: admissionPort,
     ...(kernelConfig === undefined ? {} : {
       delivery_binding_resolver: delivery?.admission_bindings ?? { resolve_logical_ref: () => undefined },
     }),
@@ -787,6 +801,7 @@ async function createOrganizationAdmissionRuntime(
     kernelConfig.organization_id,
     () => journal.state,
     context_blobs,
+    () => journal.events,
   );
   const completion_attestor = new CompletionEvidenceAttestor({
     journal, verifier: issueEvidenceVerifierHandle(evidence, ORGANIZATION_NODE_ISSUER),
@@ -826,6 +841,7 @@ async function createOrganizationAdmissionRuntime(
 function configuredImDeliveryRuntime(): {
   readonly resolver: ImDeliveryBindingResolver;
   readonly admission_bindings: { resolve_logical_ref(logical_ref: string): string | undefined };
+  readonly accepts_issued_ref: (binding_ref: string) => boolean;
 } | undefined {
   const base_url = process.env['BLOCK_AGENT_IM_DELIVERY_URL'];
   const token = process.env['BLOCK_AGENT_IM_DELIVERY_TOKEN'];
@@ -859,6 +875,7 @@ function configuredImDeliveryRuntime(): {
   return {
     resolver: new ImDeliveryBindingResolver({ client, bindings }),
     admission_bindings: { resolve_logical_ref: (logical_ref) => logical[logical_ref] },
+    accepts_issued_ref: (binding_ref) => Object.hasOwn(bindings, binding_ref),
   };
 }
 
@@ -915,7 +932,7 @@ function managedExecutionAdapter(operations: Operations) {
   const grants = new Map<string, { readonly call_id: string; readonly deadline_at: string }>();
   return {
     authorize: async (call: import('@block-agent/core/runtime/execution_contract.js').ProposedCall, envelope: import('@block-agent/core/runtime/execution_contract.js').InvocationEnvelopeV1) => {
-      const decision = operations.authorize_managed(call.name, call.args, { invoker: 'agent' });
+      const decision = operations.authorize_managed(call.name, call.args, { invoker: 'kernel', identity: 'execution-kernel' });
       if (decision.kind === 'deny') return { kind: 'denied' as const, reason: 'managed command denied by policy' };
       if (decision.kind === 'pending') return { kind: 'approval_required' as const, approval_id: decision.token };
       const token = randomUUID();
@@ -928,10 +945,10 @@ function managedExecutionAdapter(operations: Operations) {
         throw new Error('managed authorization grant is invalid');
       }
       grants.delete(grant.token);
-      return operations.invoke_managed(call.name, call.args, envelope, { invoker: 'agent' });
+      return operations.invoke_managed(call.name, call.args, envelope, { invoker: 'kernel', identity: 'execution-kernel' });
     },
     reconcile: (call: import('@block-agent/core/runtime/execution_contract.js').ProposedCall, envelope: import('@block-agent/core/runtime/execution_contract.js').InvocationEnvelopeV1) =>
-      operations.reconcile_managed(call.name, call.args, envelope, { invoker: 'agent' }),
+      operations.reconcile_managed(call.name, call.args, envelope, { invoker: 'kernel', identity: 'execution-kernel' }),
   };
 }
 
@@ -995,14 +1012,14 @@ function capabilityCeilingFor(level: AppTrustLevel): ReadonlySet<string> {
  * v3.0, so this is computed once at launch (the runtime holds it behind a thunk so a
  * future dynamic command set still works).
  */
-function buildToolCatalog(registry: AppRegistry): ToolCatalog {
+function buildToolCatalog(registry: AppRegistry, invoker: 'agent' | 'kernel' = 'agent'): ToolCatalog {
   const tools: ToolCatalog = [];
   for (const manifest of registry.list()) {
     for (const factory of manifest.commands) {
       const cmd = factory(manifest.initial_state);
-      const agentAllowed =
-        cmd.allowed_invokers === undefined || cmd.allowed_invokers.includes('agent');
-      if (!agentAllowed) continue;
+      const invokerAllowed =
+        cmd.allowed_invokers === undefined || cmd.allowed_invokers.includes(invoker);
+      if (!invokerAllowed) continue;
       tools.push({
         name: `${manifest.id}.${cmd.name}`,
         description: cmd.description,

@@ -8,18 +8,26 @@ const KERNEL = { invoker: 'kernel', identity: 'execution-kernel' } as InvokerCon
 function decision(options: {
   readonly allowed?: readonly InvokerContext['invoker'][];
   readonly capabilities?: readonly string[];
+  readonly full_name?: string;
 }) {
   const policy = new PolicyEngine({
     capability_resolver: () => (options.capabilities ?? []).map((name) => ({ name })),
     allowed_invokers_resolver: () => options.allowed ?? null,
   });
-  return policy.check({ full_name: 'im_proxy.reply', args: { body: 'hello' } }, KERNEL);
+  return policy.check({ full_name: options.full_name ?? 'im_proxy.reply_current_trigger', args: { body: 'hello' } }, KERNEL);
 }
 
 describe('fail-closed Kernel policy lane', () => {
   it('allows only an explicitly Kernel-bound current-trigger reply', () => {
     expect(decision({
       allowed: ['kernel'], capabilities: [CAP.reply_current_trigger],
+    })).toEqual({ kind: 'allow' });
+  });
+
+  it('allows a different explicitly Kernel-bound managed capability without weakening delivery', () => {
+    expect(decision({
+      full_name: 'organization_assistant.task_mutate',
+      allowed: ['kernel'], capabilities: [CAP.net_http],
     })).toEqual({ kind: 'allow' });
   });
 

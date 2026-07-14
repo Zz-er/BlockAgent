@@ -19,6 +19,7 @@ import {
 } from '../src/final_delivery.js';
 import { ExecutionKernel, type KernelTimeoutRunner } from '../src/kernel.js';
 import { ExecutionJournal } from '../src/journal.js';
+import { canonicalJournalJson } from '../src/jsonl_journal.js';
 import { ProgressTracker } from '../src/progress.js';
 import { issueKernelProgressFinalizerHandle } from '../src/kernel_authority.js';
 import { READ, ScriptedPort, TELEMETRY, fixture } from './kernel_test_support.js';
@@ -284,6 +285,12 @@ describe('safe final delivery', () => {
     const result = await recovered.execute_admission(context.admission_id, port);
     expect(result.stop_reason).toBe('completed');
     expect(handle.deliveries).toHaveLength(0);
+    expect(() => new ExecutionJournal({
+      journal_id: 'journal-1', create_id: (kind) => context.next(kind),
+      hash_event: (event) => `hash-${event.seq}`,
+      initial_events: journal.events.map((event) => JSON.parse(canonicalJournalJson(event))),
+      evidence_authority: authority, kernel_authority: context.kernel_authority,
+    })).not.toThrow();
   });
 
   it('uses the Task 8 control epoch as a final pre-send fence', async () => {

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { ExecutionQueryService } from '../src/execution_query.js';
 import type { ExecutionQueryPort, ExecutionQuerySnapshot } from '@block-agent/execution/execution_query_port.js';
 
-const snapshot: ExecutionQuerySnapshot = {
+const snapshot = {
   instance_id: 'agent-a',
   organization_id: 'org-a',
   cursor: 7,
@@ -27,6 +27,23 @@ const snapshot: ExecutionQuerySnapshot = {
   contexts: [
     { version: 1, objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', content_sha256: 'b'.repeat(64), content_bytes: 10, projection_sha256: 'c'.repeat(64), storage: 'deferred_blob_v1', authority_fingerprint_sha256: 'a'.repeat(64), journal_seq: 6 },
   ],
+  completion_evidence: [
+    { evidence_id: 'evidence-1', objective_id: 'objective-1', run_id: 'run-1', kind: 'task_terminal', journal_seq: 6 },
+  ],
+  deliveries: [
+    { delivery_id: 'delivery-1', objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', state: 'receipt_committed', journal_seq: 7 },
+  ],
+  reconciliations: [
+    { kind: 'delivery', objective_id: 'objective-1', run_id: 'run-1', turn_id: 'turn-1', operation_id: 'delivery-1', journal_seq: 7 },
+  ],
+  command_receipts: [{ call_id: 'call-1', journal_seq: 6 }],
+  observation_receipts: [{ call_id: 'call-1', journal_seq: 7 }],
+} as ExecutionQuerySnapshot & {
+  completion_evidence: Array<Record<string, unknown>>;
+  deliveries: Array<Record<string, unknown>>;
+  reconciliations: Array<Record<string, unknown>>;
+  command_receipts: Array<Record<string, unknown>>;
+  observation_receipts: Array<Record<string, unknown>>;
 };
 
 const port: ExecutionQueryPort = {
@@ -69,6 +86,26 @@ describe('ExecutionQueryService', () => {
     expect(missing).toMatchObject({ status: 404, body: { error: 'not_found' } });
     expect(JSON.stringify(commands.body)).not.toContain('synthetic-sensitive-value');
     expect(JSON.stringify(commands.body)).not.toContain('C:/private');
+  });
+
+  it('projects allowlisted receipt, evidence, delivery, and reconciliation diagnostics onto existing surfaces', async () => {
+    const service = new ExecutionQueryService(port, options);
+    const objectives = await service.query({ token: 'query-token', instance_id: 'agent-a', organization_id: 'org-a', surface: 'objective', objective_id: 'objective-1' });
+    const runs = await service.query({ token: 'query-token', instance_id: 'agent-a', organization_id: 'org-a', surface: 'run', run_id: 'run-1' });
+    const commands = await service.query({ token: 'query-token', instance_id: 'agent-a', organization_id: 'org-a', surface: 'command', call_id: 'call-1' });
+
+    expect(objectives.body.items).toMatchObject([{
+      completion: { mode: 'task', requirement_count: 0, evidence_count: 1 },
+    }]);
+    expect(runs.body.items).toMatchObject([{
+      evidence_count: 1, delivery_state: 'receipt_committed', reconciliation_count: 1,
+    }]);
+    expect(commands.body.items).toMatchObject([{
+      receipt_committed: true, observation_committed: true,
+    }]);
+    const serialized = JSON.stringify({ objectives, runs, commands });
+    expect(serialized).not.toContain('evidence-1');
+    expect(serialized).not.toContain('delivery-1');
   });
 
   it('requires an exact context turn and never projects nested adversarial payloads', async () => {
