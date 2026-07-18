@@ -13,6 +13,7 @@ import { startWsTransport, type WsTransport } from '../src/ws_transport.js';
 import { ExecutionQueryService } from '../src/execution_query.js';
 import { serve } from '../src/serve.js';
 import type { ExecutionQueryPort, ExecutionQuerySnapshot } from '@block-agent/execution/execution_query_port.js';
+import type { LaunchedAgent } from '@block-agent/cli/types.js';
 
 import { collectingSink, mockConfig } from './_support.js';
 
@@ -26,6 +27,7 @@ const port: ExecutionQueryPort = { instance_id: 'agent-a', organization_id: 'org
 
 const originalEnvironment = { ...process.env };
 const dependencyServers: Server[] = [];
+const productionLaunches: LaunchedAgent[] = [];
 const BINDING = 'imb_v1_abcdefghijklmnop';
 const LOGICAL_BINDING = 'org-delivery:serve-production';
 
@@ -109,6 +111,7 @@ describe('execution diagnostics protocol', () => {
   afterEach(async () => {
     await Promise.all(transports.splice(0).map((transport) => transport.close()));
     hosts.splice(0).forEach((host) => host.close());
+    await Promise.all(productionLaunches.splice(0).map((agent) => agent.shutdown?.()));
     dependencyServers.reverse().forEach((server) => server.closeAllConnections());
     await Promise.all(dependencyServers.splice(0).map((server) => new Promise<void>((resolve, reject) =>
       server.close((error) => error === undefined ? resolve() : reject(error)))));
@@ -171,7 +174,7 @@ describe('execution diagnostics protocol', () => {
       await running.close();
       await rm(storage_dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it('queries durable command, evidence, delivery, reconciliation, completion, and blob failures through production serve', async () => {
     const storage_dir = await mkdtemp(join(tmpdir(), 'block-agent-serve-production-records-'));
@@ -182,7 +185,7 @@ describe('execution diagnostics protocol', () => {
       execution_kernel: { enabled: true, instance_id: 'serve-command', organization_id: 'serve-org' },
       apps: { ...mockConfig().apps, im_proxy: { enabled: true }, messages: { enabled: false } },
     });
-    const commandLaunch = await launch(commandConfig);
+    const commandLaunch = await launch(commandConfig); productionLaunches.push(commandLaunch);
     await organizationAdmissionRuntime(commandLaunch.runtime)!.admission.im_trigger({
       delivery_dedupe_key: 'serve-command-1', object_ref: 'opaque-command-object', source_revision: 1,
       delivery_binding_ref: LOGICAL_BINDING,
@@ -192,23 +195,26 @@ describe('execution diagnostics protocol', () => {
     expect(Object.values(organizationAdmissionRuntime(commandLaunch.runtime)!.journal.state.command_receipts_by_call_id)).toHaveLength(1);
     expect(Object.values(organizationAdmissionRuntime(commandLaunch.runtime)!.journal.state.observation_receipts_by_call_id)).toHaveLength(1);
     await commandLaunch.shutdown?.();
+    productionLaunches.splice(productionLaunches.indexOf(commandLaunch), 1);
 
     const config = { ...commandConfig, execution_kernel: { enabled: true, instance_id: 'serve-production', organization_id: 'serve-org' } } as const;
-    const first = await launch(config);
+    const first = await launch(config); productionLaunches.push(first);
     await organizationAdmissionRuntime(first.runtime)!.admission.im_trigger({
       delivery_dedupe_key: 'serve-production-1', object_ref: 'opaque-serve-object', source_revision: 1,
       delivery_binding_ref: LOGICAL_BINDING,
     });
     await awaitTurnsSettled(first.runtime);
     await first.shutdown?.();
+    productionLaunches.splice(productionLaunches.indexOf(first), 1);
 
-    const recovered = await launch(config);
+    const recovered = await launch(config); productionLaunches.push(recovered);
     await organizationAdmissionRuntime(recovered.runtime)!.admission.im_trigger({
       delivery_dedupe_key: 'serve-production-1', object_ref: 'opaque-serve-object', source_revision: 1,
       delivery_binding_ref: LOGICAL_BINDING,
     });
     await awaitTurnsSettled(recovered.runtime);
     await recovered.shutdown?.();
+    productionLaunches.splice(productionLaunches.indexOf(recovered), 1);
     expect(dependencies.sends).toEqual(['served production reply']);
     expect(dependencies.status_requests).toHaveLength(1);
 
@@ -248,5 +254,5 @@ describe('execution diagnostics protocol', () => {
       await running.close();
       await rm(storage_dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 });

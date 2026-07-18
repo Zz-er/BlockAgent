@@ -2,7 +2,7 @@
 
 Date: 2026-07-14
 
-Status: release gates green locally on Windows; Kernel enabled by default.
+Status: release review failed; the prior local results below are historical pending a fresh full release-gate pass.
 
 ## Delivered release gate
 

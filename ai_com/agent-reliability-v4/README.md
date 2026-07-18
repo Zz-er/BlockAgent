@@ -37,10 +37,11 @@ Kernel startup fails closed for invalid IDs or Organization scope mismatch, unsu
 
 ## Runtime and diagnostics
 
-The authoritative runtime for an instance is stored under:
+The authoritative runtime path differs only because Server nests each named instance under its storage root:
 
 ```text
-<root>/.block-agent/execution/<instance_id>/
+CLI:    <root>/.block-agent/execution/<instance_id>/
+Server: <root>/<name>/.block-agent/execution/<instance_id>/
 ```
 
 It contains the hash-chained Journal, writer lock, snapshots, and content-addressed context blobs. Diagnostic trace data under app storage is not recovery authority and may be deleted without changing execution recovery.

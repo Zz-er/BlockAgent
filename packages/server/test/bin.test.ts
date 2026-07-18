@@ -92,6 +92,23 @@ describe('resolveServeConfig — headless serve instance keying', () => {
     })).rejects.toThrow(/Organization Node/);
   });
 
+  it('rejects partial Organization authority settings when the enabled flag is absent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'blockagent-bin-authority-partial-')); roots.push(dir);
+    await expect(launchServeInstance(['--name', 'authority', '--provider', 'mock', '--storage-dir', dir, '--port', '0'], {
+      ORGANIZATION_NODE_TASK_SCOPE: 'kernel',
+    })).rejects.toThrow(/Organization Node.*configuration/i);
+  });
+
+  it('rejects an invalid Organization authority scope before binding the server', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'blockagent-bin-authority-scope-')); roots.push(dir);
+    await expect(launchServeInstance(['--name', 'authority', '--provider', 'mock', '--storage-dir', dir, '--port', '0'], {
+      ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED: '1', ORGANIZATION_NODE_EVIDENCE_KEY: Buffer.alloc(32, 1).toString('base64'),
+      ORGANIZATION_NODE_TASK_AUTH_TOKEN: 'route-token', ORGANIZATION_NODE_TASK_MUTATOR_TOKEN: 'mutator-token',
+      ORGANIZATION_NODE_TASK_ORGANIZATION_ID: 'org-a', ORGANIZATION_NODE_TASK_SCOPE: 'invalid scope',
+      ORGANIZATION_NODE_TASK_MUTATOR_URL: 'http://127.0.0.1/mutate', ORGANIZATION_NODE_TASK_RECONCILER_URL: 'http://127.0.0.1/reconcile',
+    })).rejects.toThrow(/Organization Node.*scope/i);
+  });
+
   it('fails closed when enabled Organization authority storage is not writable as a directory', async () => {
     const file = join(await mkdtemp(join(tmpdir(), 'blockagent-bin-authority-file-')), 'not-a-directory'); roots.push(join(file, '..'));
     await writeFile(file, 'not a storage directory');

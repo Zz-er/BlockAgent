@@ -55,8 +55,8 @@ import { HttpImDeliveryServiceClient, IM_DELIVERY_POLICY_CATALOG_ENTRY, ImDelive
 import { OaProxyApp, ORG_DIRECTORY } from '@block-agent/app-oa_proxy/manifest.js';
 import { TaskProxyApp } from '@block-agent/app-task_proxy/manifest.js';
 import { ProjectProxyApp } from '@block-agent/app-project_proxy/manifest.js';
-import { OrganizationAssistantApp } from '@block-agent/app-organization_assistant/manifest.js';
-import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskAuthorityFromEnv, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
+import { bootstrapOrganizationAuthorityFromEnv, OrganizationAssistantApp, type OrganizationAuthorityBootstrap } from '@block-agent/app-organization_assistant/manifest.js';
+import { ORGANIZATION_NODE_ISSUER, OrganizationAdmissionAdapter, OrganizationAdmissionComposition, organizationTaskEvidencePolicy, organizationTaskPolicyCatalogEntry, type OrganizationTaskAuthority } from '@block-agent/app-organization_assistant/task_authority.js';
 import { CompletionEvidenceAttestor, CompletionGate, ContextBlobStore, DeliveryEvidenceAttestor, DurableObservationCommitter, ExecutionKernel, JsonlExecutionJournal, JournalExecutionQueryPort, ProgressTracker, createDeliveryEvidenceVerifierPolicy, createEvidenceAttestationAuthority, createKernelExecutionAuthority, createNodeJournalIo, createObservationAppendAuthority, issueEvidenceVerifierHandle, issueKernelBlockerProjectionHandle, issueKernelCommandHandle, issueKernelControlHandle, issueKernelDeliveryHandle, issueKernelOutcomeHandle, issueKernelProgressFinalizerHandle, issueKernelRecoveryHandle, issueKernelTerminalHandle, issueKernelTurnFinishHandle, type ExecutionQueryPort } from '@block-agent/execution/index.js';
 
 import { SkillApp } from '@block-agent/app-skill/manifest.js';
@@ -177,6 +177,11 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    Throws MissingProviderKeyError if a needed key is absent.
   const provider = buildProviderOrThrow(config);
 
+  const organizationAuthority = await bootstrapOrganizationAuthorityFromEnv({
+    required_for_task_mode: config.execution_kernel?.enabled === true && config.apps.organization_assistant?.enabled === true,
+    ...(config.execution_kernel?.organization_id === undefined ? {} : { expected_organization_id: config.execution_kernel.organization_id }),
+  });
+
   // 1) Empty tree (synthetic `core:root`; apps fill it via commands at runtime).
   const tree = new BlockTree();
 
@@ -184,7 +189,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   //    factory. installEnabledApps keeps the MessagesApp handle so the CLI can
   //    subscribe to onReply (reply=Option B, §6). The boot path and any future hot
   //    install share this ONE mapping (no second wiring path to drift, design §6.3).
-  const organizationTaskAuthority = organizationTaskAuthorityFromEnv();
+  const organizationTaskAuthority = organizationAuthority?.task_authority ?? null;
   const registry = new AppRegistry({ managed_catalog: [
     ...(organizationTaskAuthority === null ? [] : [organizationTaskPolicyCatalogEntry(organizationTaskAuthority)]),
     ...(config.execution_kernel?.enabled === true ? [IM_DELIVERY_POLICY_CATALOG_ENTRY] : []),
@@ -238,7 +243,7 @@ export async function launch(config: LauncherConfig): Promise<LaunchedAgent> {
   // P1#1: hand the elastic byte budget `E` (= budget.E_hard, the same value the Renderer
   // clips the `base` stream to) into installEnabledApps so the BaseApp's byte-bounded
   // window + context_pressure ratio share the Renderer's denominator (one source of truth).
-  const { messages, organization_admission } = await installEnabledApps(config, registry, base, budget.E_hard, organizationTaskAuthority);
+  const { messages, organization_admission } = await installEnabledApps(config, registry, base, budget.E_hard, organizationTaskAuthority, organizationAuthority);
 
   // 2b) turn_log — the persistent per-turn telemetry ledger (D1 §4). A presence-only app
   //     (no agent commands, no render builders — two-cadence rule §2.5): it exists so the
@@ -615,6 +620,7 @@ async function installEnabledApps(
   base: string,
   elasticBudgetBytes: number,
   organizationTaskAuthority: OrganizationTaskAuthority | null,
+  organizationAuthority: OrganizationAuthorityBootstrap | null,
 ): Promise<{ messages: MessagesApp | null; organization_admission?: OrganizationAdmissionRuntime }> {
   let messages: MessagesApp | null = null;
   const kernelConfig = config.execution_kernel;
@@ -736,7 +742,7 @@ async function installEnabledApps(
     registry.install(new ProjectProxyApp().manifest() as Parameters<typeof registry.install>[0]);
   }
   if (config.apps.organization_assistant?.enabled) {
-    registry.install(new OrganizationAssistantApp(undefined, organizationTaskAuthority, organizationAdmission?.admission ?? null).manifest() as Parameters<typeof registry.install>[0]);
+    registry.install(new OrganizationAssistantApp(organizationAuthority?.client ?? null, organizationTaskAuthority, organizationAdmission?.admission ?? null, organizationAuthority?.context ?? null).manifest() as Parameters<typeof registry.install>[0]);
   }
 
   return { messages, ...(organizationAdmission === undefined ? {} : { organization_admission: organizationAdmission }) };

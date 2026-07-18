@@ -487,7 +487,16 @@ export function createOrganizationTaskNodeCompositionFromEnv(options: {
   readonly fetch?: typeof fetch;
 }): OrganizationTaskNodeComposition | undefined {
   const enabled = options.env['ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED'];
-  if (enabled === undefined || enabled === '0') return undefined;
+  const related = [
+    'ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED', 'ORGANIZATION_NODE_EVIDENCE_KEY',
+    'ORGANIZATION_NODE_TASK_AUTH_TOKEN', 'ORGANIZATION_NODE_TASK_MUTATOR_TOKEN',
+    'ORGANIZATION_NODE_TASK_ORGANIZATION_ID', 'ORGANIZATION_NODE_TASK_SCOPE',
+    'ORGANIZATION_NODE_TASK_MUTATOR_URL', 'ORGANIZATION_NODE_TASK_RECONCILER_URL',
+    'ORGANIZATION_NODE_TASK_REMOTE_TIMEOUT_MS', 'ORGANIZATION_NODE_TASK_RECOVERY_TIMEOUT_MS',
+    'ORGANIZATION_NODE_TASK_RECOVERY_POLL_MS',
+  ].filter((name) => options.env[name] !== undefined);
+  if (related.length === 0) return undefined;
+  if (enabled === undefined || enabled === '0') throw new Error('Organization Node task authority configuration is partial while authority is disabled');
   if (enabled !== '1') throw new Error('Organization Node task authority enabled flag is invalid');
   required(options.dir, 'Organization Node task authority storage');
   const evidence = decodeEvidenceKey(options.env['ORGANIZATION_NODE_EVIDENCE_KEY']);
@@ -620,11 +629,51 @@ export class HttpOrganizationTaskTransport implements OrganizationTaskTransport 
   }
 }
 
-export function organizationTaskAuthorityFromEnv(): OrganizationTaskAuthority | null {
-  const base_url = process.env['ORGANIZATION_NODE_URL']; const session = process.env['ORGANIZATION_NODE_SESSION']; const encoded = process.env['ORGANIZATION_NODE_EVIDENCE_KEY'];
-  if (base_url === undefined || session === undefined || encoded === undefined) return null;
-  const evidence_key = decodeEvidenceKey(encoded);
-  return new OrganizationTaskAuthority({ transport: new HttpOrganizationTaskTransport({ base_url, session }), evidence_key });
+export interface OrganizationTaskAuthorityConfig {
+  readonly base_url: string;
+  readonly session: string;
+  readonly evidence_key: Buffer;
+  readonly organization_id: string;
+  readonly startup_timeout_ms: number;
+}
+
+const ORGANIZATION_AUTHORITY_ENV = [
+  'ORGANIZATION_NODE_URL', 'ORGANIZATION_NODE_SESSION', 'ORGANIZATION_NODE_EVIDENCE_KEY',
+  'ORGANIZATION_NODE_ORGANIZATION_ID', 'ORGANIZATION_NODE_STARTUP_TIMEOUT_MS',
+] as const;
+export function organizationTaskAuthorityConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  requiredForTaskMode = false,
+): OrganizationTaskAuthorityConfig | null {
+  const configured = ['ORGANIZATION_NODE_URL', 'ORGANIZATION_NODE_SESSION', 'ORGANIZATION_NODE_STARTUP_TIMEOUT_MS']
+    .filter((name) => env[name] !== undefined);
+  if (env['ORGANIZATION_NODE_EVIDENCE_KEY'] !== undefined && env['ORGANIZATION_NODE_TASK_AUTHORITY_ENABLED'] === undefined) configured.push('ORGANIZATION_NODE_EVIDENCE_KEY');
+  if (configured.length === 0) {
+    if (requiredForTaskMode) throw new Error('Organization Node authority is required for task-mode Kernel launch');
+    return null;
+  }
+  const requiredNames = ORGANIZATION_AUTHORITY_ENV.slice(0, 4);
+  const missing = requiredNames.filter((name) => env[name] === undefined || env[name]!.trim() === '');
+  if (missing.length > 0) throw new Error(`Organization Node authority configuration is incomplete: ${missing.join(', ')}`);
+  const base_url = configuredHttpUrl(env, 'ORGANIZATION_NODE_URL');
+  const session = requiredEnv(env, 'ORGANIZATION_NODE_SESSION');
+  const organization_id = requiredEnv(env, 'ORGANIZATION_NODE_ORGANIZATION_ID');
+  opaque(session, 'Organization Node session');
+  opaque(organization_id, 'Organization Node organization_id');
+  const startup_timeout_ms = configuredPositiveInteger(env, 'ORGANIZATION_NODE_STARTUP_TIMEOUT_MS', 5_000);
+  if (startup_timeout_ms > 30_000) throw new Error('Organization Node ORGANIZATION_NODE_STARTUP_TIMEOUT_MS is invalid');
+  return { base_url, session, evidence_key: decodeEvidenceKey(env['ORGANIZATION_NODE_EVIDENCE_KEY']), organization_id, startup_timeout_ms };
+}
+
+export function organizationTaskAuthorityFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  requiredForTaskMode = false,
+): OrganizationTaskAuthority | null {
+  const config = organizationTaskAuthorityConfigFromEnv(env, requiredForTaskMode);
+  return config === null ? null : new OrganizationTaskAuthority({
+    transport: new HttpOrganizationTaskTransport({ base_url: config.base_url, session: config.session }),
+    evidence_key: config.evidence_key,
+  });
 }
 
 function normalizeOutcome(value: unknown, request: ManagedExternalDispatch | ManagedExternalStatus, operation: 'mutation' | 'status', key: Buffer): ManagedAdapterDispatchOutcome | ManagedAdapterStatusOutcome {

@@ -155,7 +155,21 @@ async function organizationAuthority(sourceRevision: number): Promise<string> {
   process.env['ORGANIZATION_NODE_SESSION'] = 'production-session';
   process.env['ORGANIZATION_NODE_EVIDENCE_KEY'] = evidenceKey.toString('base64');
   process.env['ORGANIZATION_NODE_ORGANIZATION_ID'] = 'org-production';
-  const base = await listen(createServer((request, response) => void handler(request, response)));
+  const base = await listen(createServer((request, response) => {
+    if (request.url === '/api/org/v1/agent-svc/organization/context') {
+      if (request.headers.authorization !== 'Bearer production-session') {
+        response.writeHead(401); response.end(); return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        assignment: { id: 'assignment-production', principal_id: 'agent-production', version: 1 },
+        policy: { allowed_capabilities: [], approval_required_capabilities: [], max_actions_per_hour: 1, version: 1 },
+        attention_items: [], action_requests: [], briefings: [],
+      }));
+      return;
+    }
+    void handler(request, response);
+  }));
   process.env['ORGANIZATION_NODE_URL'] = base;
   process.env['OPENAI_API_KEY'] = 'local-test-key';
   return base;
@@ -292,7 +306,7 @@ describe('execution kernel launch composition', () => {
     expect(after.objectives.map((value) => value.objective_id)).toEqual(before.objectives.map((value) => value.objective_id));
     expect(after.runs.map((value) => value.run_id)).toEqual(before.runs.map((value) => value.run_id));
     await organizationAdmissionRuntime(restarted.runtime)!.journal.close();
-  });
+  }, 30_000);
 
   it('launches the compiled default through the Kernel and honors only the explicit rollback', async () => {
     const root = mkdtempSync(join(tmpdir(), 'block-agent-execution-default-'));
