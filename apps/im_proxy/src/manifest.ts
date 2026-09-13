@@ -1997,10 +1997,23 @@ export class ImProxyApp {
       const incoming = byConv.get(c.id);
       return incoming === undefined ? c : foldIntoConv(c, incoming, window);
     });
+    // BUG-006: a self-mention in the batch outranks bare recency for the focus. The mention
+    // is what shouldWakeForBatch woke the turn for; if a NEWER inbound message in a different
+    // conversation could steal the focus here, the mention never enters the im_proxy:chat
+    // window (only the focused conv renders) and the agent stays silent on the very message
+    // it was woken to answer. Latest mention in the batch wins; without any mention the
+    // focus keeps its existing latest-inbound behavior (DM-first flows unchanged).
+    const mentionConv =
+      opts.focusLatestInbound && selfId !== undefined
+        ? [...batch]
+            .reverse()
+            .find(({ msg }) => Array.isArray(msg.mentions) && messageMentionsPrincipal(msg.mentions, selfId))
+            ?.conv
+        : undefined;
     const latestInbound = opts.focusLatestInbound
       ? [...batch].reverse().find(({ msg }) => msg.from !== selfId)?.conv
       : undefined;
-    const focus = latestInbound ?? discovered[0]?.id ?? state.focus;
+    const focus = mentionConv ?? latestInbound ?? discovered[0]?.id ?? state.focus;
     return { ...state, conversations, ...(focus !== undefined ? { focus } : {}) };
   }
 

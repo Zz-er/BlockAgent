@@ -1957,3 +1957,104 @@ describe('BUG-004: poll cursors seeded from durable state before the first poll'
 // silent. The mention (the wake REASON) now outranks recency for the focus.
 // ============================================================================
 
+describe('BUG-006: a self-mention keeps the focus against newer inbound traffic', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it('mention + later non-mention burst in another group: focus STAYS on the mention conv and the mention renders', async () => {
+    const client = new FakeImClient();
+    client.conversations = [
+      { id: 'g_mention', kind: 'group', members: ['agent_me', 'operator'] },
+      { id: 'g_noise', kind: 'group', members: ['agent_me', 'tester-b'] },
+    ];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    // The mention arrives first; a flood of newer non-mention messages lands right after.
+    client.pushFrame({
+      type: 'message',
+      conv: 'g_mention',
+      msg: wireMsg({ id: 'm_at', conv: 'g_mention', from: 'operator', seq: 1, body: '@agent_me please confirm the deploy', mentions: ['agent_me'] }),
+    });
+    client.pushFrame({
+      type: 'message',
+      conv: 'g_noise',
+      msg: wireMsg({ id: 'n1', conv: 'g_noise', from: 'tester-b', seq: 1, body: 'bulk 1' }),
+    });
+    client.pushFrame({
+      type: 'message',
+      conv: 'g_noise',
+      msg: wireMsg({ id: 'n2', conv: 'g_noise', from: 'tester-b', seq: 2, body: 'bulk 2' }),
+    });
+    await vi.advanceTimersByTimeAsync(250);
+
+    // The mention DID wake the turn (unchanged)…
+    expect(ctx.wakes).toHaveLength(1);
+    // …and the focused conversation is the MENTION's, not the newer traffic's (BUG-006).
+    expect(ctx.state.focus).toBe('g_mention');
+    // The chat block the agent actually reads renders the mention body (it can answer).
+    const chat = await getBuilder(app.manifest(), CHAT_BLOCK).build(FAKE_BUILD_CTX, ctx);
+    expect(chat!.content_text).toContain('@agent_me please confirm the deploy');
+    expect(chat!.content_text).toContain('@me');
+    expect(chat!.content_text).not.toContain('bulk 2');
+  });
+
+  it('without any mention, the latest inbound conversation still takes the focus (DM-first flows unchanged)', async () => {
+    const client = new FakeImClient();
+    client.conversations = [
+      { id: 'd1', kind: 'dm', members: ['agent_me', 'alice'] },
+      { id: 'd2', kind: 'dm', members: ['agent_me', 'bob'] },
+    ];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({ type: 'message', conv: 'd1', msg: wireMsg({ id: 'd1_1', conv: 'd1', seq: 1, body: 'first' }) });
+    client.pushFrame({ type: 'message', conv: 'd2', msg: wireMsg({ id: 'd2_1', conv: 'd2', seq: 1, body: 'second' }) });
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(ctx.state.focus).toBe('d2'); // latest inbound — the pre-existing behavior
+    expect(ctx.wakes).toHaveLength(1); // a DM batch still wakes
+  });
+
+  it('two mentions in one batch: the LATEST mention wins the focus', async () => {
+    const client = new FakeImClient();
+    client.conversations = [
+      { id: 'gA', kind: 'group', members: ['agent_me', 'x'] },
+      { id: 'gB', kind: 'group', members: ['agent_me', 'y'] },
+    ];
+    const app = new ImProxyApp({ client, dir: defaultDir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    client.pushFrame({ type: 'message', conv: 'gA', msg: wireMsg({ id: 'a1', conv: 'gA', from: 'x', seq: 1, body: '@agent_me first ask', mentions: ['agent_me'] }) });
+    client.pushFrame({ type: 'message', conv: 'gB', msg: wireMsg({ id: 'b1', conv: 'gB', from: 'y', seq: 1, body: '@agent_me latest ask', mentions: ['agent_me'] }) });
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(ctx.state.focus).toBe('gB');
+  });
+
+  it('a plain (non-burst) ingest batch with a mention focuses that conversation (restore, not only keep)', async () => {
+    const app = new ImProxyApp({ client: new FakeImClient(), dir: defaultDir });
+    const cmd = getCommand(app.manifest(), 'ingest');
+    // Focus currently on a DIFFERENT conversation; the batch carries a mention elsewhere.
+    const ctx = makeCtx(
+      app,
+      makeState({
+        focus: 'g_other',
+        conversations: [
+          { id: 'g_other', kind: 'group', members: [], recent: [], unread: 0, consumed_seq: 9 },
+          { id: 'g_mention', kind: 'group', members: [], recent: [], unread: 0, consumed_seq: 0 },
+        ],
+      }),
+    );
+    await cmd.invoke(
+      { messages: [{ conv: 'g_mention', msg: wireMsg({ seq: 1, conv: 'g_mention', from: 'operator', body: '@agent_me ping', mentions: ['agent_me'] }) }] },
+      ctx,
+      { invoker: 'app' },
+    );
+    expect(ctx.state.focus).toBe('g_mention');
+  });
+});
