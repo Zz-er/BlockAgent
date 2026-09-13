@@ -50,8 +50,10 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
+  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -167,6 +169,17 @@ const IM_HISTORY_CLIP_MARKER = '…[clipped]';
  * This file is durable substrate — INV #5: on_uninstall NEVER deletes it.
  */
 const CURSORS_FILE = 'cursors.jsonl' as const;
+
+/**
+ * send_seq.json under the same dir — the DURABLE high-water mark of the outbound
+ * `client_msg_id` counter (BUG-002). The IM service dedupes sends on `client_msg_id`; when
+ * the counter was a per-PROCESS number it reset to 1 on every restart, so a post-restart
+ * reply re-issued a key a pre-crash send had already used and the service answered with the
+ * OLD message (HTTP 200) — the agent's reply silently vanished. Persisting the counter makes
+ * every issued key unique across the agent's whole lifetime. Durable substrate — INV #5:
+ * on_uninstall NEVER deletes it.
+ */
+const SEND_SEQ_FILE = 'send_seq.json' as const;
 
 /** §12.2: each jsonl line MUST be ≤ 64KB (mirrors focus.jsonl). */
 const MAX_LINE_BYTES = 64 * 1024;
@@ -1451,6 +1464,55 @@ function acquireLock(lockPath: string): () => void {
 }
 
 // ============================================================================
+// Durable outbound send counter (BUG-002) — client_msg_id keys must never repeat across
+// restarts; the service treats a repeated key as a RETRY of the original send.
+// ============================================================================
+
+/**
+ * Load the durable `last_issued` send counter from `<dir>/send_seq.json`. Missing / torn /
+ * corrupt → a seeded base (see below). Never throws at boot.
+ *
+ * SEEDING (the upgrade path matters): a first run under this fix has NO file, but the
+ * conversations may already hold messages sent by the legacy per-process counter
+ * (`<selfId>.1`, `<selfId>.2`, … — tiny numbers). Starting from 0 would replay exactly
+ * BUG-002's collision on the first post-upgrade boot. The seed is therefore time-derived
+ * (`Date.now()`, ms epoch ≈ 1.7e12) — strictly above every count a per-boot `1,2,3…` counter
+ * could ever have issued, so no legacy key can collide — and it is persisted immediately so
+ * the base itself survives a crash right after boot.
+ */
+function loadSendSeq(dir: string): number {
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, SEND_SEQ_FILE), 'utf8')) as {
+      last_issued?: unknown;
+    };
+    if (
+      typeof raw.last_issued === 'number' &&
+      Number.isFinite(raw.last_issued) &&
+      raw.last_issued > 0
+    ) {
+      return Math.floor(raw.last_issued);
+    }
+  } catch {
+    // missing / torn / corrupt → fall through to a fresh seed
+  }
+  const seeded = Date.now();
+  try {
+    saveSendSeq(dir, seeded);
+  } catch {
+    // best-effort: the counter still starts above every legacy key for THIS process.
+  }
+  return seeded;
+}
+
+/** Persist `last_issued` atomically: tmp write + rename (same discipline as cursors appends). */
+function saveSendSeq(dir: string, lastIssued: number): void {
+  const finalPath = join(dir, SEND_SEQ_FILE);
+  const tmpPath = `${finalPath}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify({ last_issued: lastIssued })}\n`, 'utf8');
+  renameSync(tmpPath, finalPath); // rename replaces on POSIX and Windows (MoveFileEx)
+}
+
+// ============================================================================
 // ImProxyApp — the BlockApp (manifest + push→wake→ingest seam)
 // ============================================================================
 
@@ -1511,8 +1573,14 @@ export class ImProxyApp {
   readonly organizationSession: string | undefined;
   readonly organizationFetch: typeof fetch;
   private ctx: AppContext<ImProxyState> | null = null;
-  /** Monotonic counter for deterministic client_msg_ids within this instance. */
-  private clientMsgSeq = 0;
+  /**
+   * Monotonic client_msg_id counter, seeded from + persisted to `<dir>/send_seq.json`
+   * (BUG-002): a restart must never re-issue a key the service already deduped a
+   * pre-restart send against, or the "new" reply is answered with the OLD message.
+   */
+  private clientMsgSeq: number;
+  /** The dir holding send_seq.json (`opts.dir`, or an injected CursorStore's dir). */
+  private readonly sendSeqDir: string | undefined;
   /** Buffered inbound frames awaiting coalesce flush. */
   private pending: { conv: string; msg: WireMessage }[] = [];
   /** The active coalesce timer (null between bursts). */
@@ -1575,6 +1643,13 @@ export class ImProxyApp {
       restored = new Map(); // belt-and-suspenders: never block boot on a cursor read.
     }
     this.restoredCursors = restored;
+
+    // BUG-002: the outbound client_msg_id counter is DURABLE, not per-process. It lives in
+    // the same data dir as cursors.jsonl (`opts.dir`, or the injected CursorStore's dir —
+    // tests inject one of the two, production always passes `dir`). Only a degenerate
+    // injection with NEITHER falls back to the old in-memory counter (never crashes boot).
+    this.sendSeqDir = opts.dir ?? opts.cursors?.dir;
+    this.clientMsgSeq = this.sendSeqDir !== undefined ? loadSendSeq(this.sendSeqDir) : 0;
   }
 
   /**
@@ -1857,9 +1932,23 @@ export class ImProxyApp {
     return out.size > 0 ? Array.from(out) : undefined;
   }
 
-  /** A deterministic, per-instance client_msg_id (idempotency key for im.send). */
+  /**
+   * A client_msg_id (idempotency key for im.send / im.reply): `<selfId>.<monotonic seq>`.
+   * The seq is DURABLE (BUG-002): persisted BEFORE the key is handed out, so a restart
+   * resumes above every key any prior process issued — the service's duplicate-delivery
+   * dedupe still sees a fresh key for each NEW logical send, while a transport-level
+   * double-delivery of the SAME POST keeps its one key (idempotency semantics unchanged).
+   */
   nextClientMsgId(): string {
     this.clientMsgSeq += 1;
+    if (this.sendSeqDir !== undefined) {
+      try {
+        saveSendSeq(this.sendSeqDir, this.clientMsgSeq);
+      } catch {
+        // Durable-persist failed (read-only dir, disk full): still issue the key — a send
+        // must not fail on telemetry-grade state; the exposure is the old crash-window only.
+      }
+    }
     const selfId = this.ctx?.state.account?.principal_id ?? 'anon';
     return `${selfId}.${this.clientMsgSeq}`;
   }

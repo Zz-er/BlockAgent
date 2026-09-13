@@ -1765,3 +1765,125 @@ describe('im.history (P1.5 agent-facing history navigation)', () => {
     expect(ctx.state.history_view).toBeUndefined();
   });
 });
+
+// ============================================================================
+// BUG-002 — the outbound client_msg_id counter is DURABLE, not per-process.
+//
+// The IM service (org-node collaboration) dedupes sends on `client_msg_id`: a repeated key
+// is answered with the ALREADY-STORED message (HTTP 200, no error). When the counter reset
+// to 0 on every process restart, a post-restart reply re-issued a key a pre-restart send had
+// used (`agent-alice.2`), the service returned the OLD message, and the agent's reply
+// silently vanished from the conversation. The counter now persists in send_seq.json under
+// the app's data dir and is seeded above every legacy count on first run.
+// ============================================================================
+
+describe('BUG-002: durable client_msg_id counter survives restarts', () => {
+  /** Send once through `app` and return the client_msg_id the service saw. */
+  async function sendOnce(dir: string, body: string): Promise<{ client: FakeImClient; id: string }> {
+    const client = new FakeImClient();
+    client.conversations = [{ id: 'c1', kind: 'dm', members: [] }];
+    const app = new ImProxyApp({ client, dir });
+    const ctx = makeCtx(app, makeState({ focus: 'c1' }));
+    await app.manifest().on_install!(ctx);
+    const res = await getCommand(app.manifest(), 'send').invoke({ conv: 'c1', body }, ctx, { invoker: 'agent' });
+    expect(res.ok).toBe(true);
+    expect(client.sendCalls).toHaveLength(1);
+    return { client, id: client.sendCalls[0]!.client_msg_id };
+  }
+
+  it('ids never repeat across a restart (a fresh ImProxyApp on the same dir resumes above the persisted high-water)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im_proxy_sendseq_'));
+    try {
+      const first = await sendOnce(dir, 'reply-1');
+      const second = await sendOnce(dir, 'reply-2');
+      expect(second.id).not.toBe(first.id);
+      expect(second.id.startsWith('agent_me.')).toBe(true);
+      expect(Number(second.id.split('.')[1])).toBeGreaterThan(Number(first.id.split('.')[1]));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a first run seeds the counter above every LEGACY per-process id (no upgrade collision)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im_proxy_sendseq_seed_'));
+    try {
+      // Simulate the upgrade path: the conv ALREADY holds messages sent by the legacy
+      // in-process counter (keys `agent_me.1`, `agent_me.2`, … — small numbers), and there is
+      // no send_seq.json yet. The new counter must start OUTSIDE that range, or the first
+      // post-upgrade reply would collide exactly like BUG-002.
+      const { id } = await sendOnce(dir, 'post-upgrade-reply');
+      const seq = Number(id.split('.')[1]);
+      expect(seq).toBeGreaterThan(1_000_000); // far above any per-boot 1,2,3… count
+      // And the seed is persisted immediately (survives a crash before the first send).
+      expect(existsSync(join(dir, 'send_seq.json'))).toBe(true);
+      expect(JSON.parse(readFileSync(join(dir, 'send_seq.json'), 'utf8')).last_issued).toBe(seq);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('idempotency semantics preserved: every LOGICAL send keeps its own key — 4 sends, 2 boots, 4 distinct keys', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im_proxy_sendseq_idem_'));
+    try {
+      const ids: string[] = [];
+      for (let boot = 0; boot < 2; boot++) {
+        // Two independent sends per boot (two forwardSend calls = two logical sends).
+        ids.push((await sendOnce(dir, `a-${boot}`)).id);
+        ids.push((await sendOnce(dir, `b-${boot}`)).id);
+      }
+      expect(new Set(ids).size).toBe(4); // a key is never handed to two different sends
+      const seqs = ids.map((id) => Number(id.split('.')[1])).sort((x, y) => x - y);
+      expect(seqs[3]! - seqs[0]!).toBe(3); // strictly monotonic, no reset between boots
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a corrupt/torn send_seq.json never blocks boot and reseeds safely', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im_proxy_sendseq_torn_'));
+    try {
+      writeFileSync(join(dir, 'send_seq.json'), '{"last_issued": 4', 'utf8'); // torn JSON
+      const { id } = await sendOnce(dir, 'after-torn');
+      expect(Number(id.split('.')[1])).toBeGreaterThan(1_000_000); // reseeded, not crashed
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('an injected CursorStore contributes its dir for the send counter (no `dir` opt)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im_proxy_sendseq_cursors_'));
+    try {
+      const client = new FakeImClient();
+      client.conversations = [{ id: 'c1', kind: 'dm', members: [] }];
+      const app = new ImProxyApp({ client, cursors: new CursorStore(dir) });
+      const ctx = makeCtx(app, makeState({ focus: 'c1' }));
+      await getCommand(app.manifest(), 'send').invoke({ conv: 'c1', body: 'x' }, ctx, { invoker: 'agent' });
+      expect(existsSync(join(dir, 'send_seq.json'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ============================================================================
+// BUG-004 — a POLLING client (OrganizationImClient, org mode) must resume polling from the
+// durable/bootstrapped consumed positions. Its poll cursor Map used to start empty, so the
+// FIRST poll after every start replayed each conversation's whole history as "new" frames →
+// ingest → wake on stale (July-old) messages, hijacking focus and burning a real model call.
+// The host now seeds the poll cursors from the post-backfill state BEFORE subscribe.
+// ============================================================================
+
+/** FakeImClient + the optional polling seam, recording the seed/subscribe ORDER. */
+class PollingFakeImClient extends FakeImClient {
+  readonly events: string[] = [];
+  seeded: Map<string, number> | null = null;
+  override subscribe(onFrame: (f: ImPushFrame) => void): () => void {
+    this.events.push('subscribe');
+    return super.subscribe(onFrame);
+  }
+  seedCursors(cursors: ReadonlyMap<string, number>): void {
+    this.events.push('seed');
+    this.seeded = new Map(cursors);
+  }
+}
+
