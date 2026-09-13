@@ -17,7 +17,8 @@
  * Phase 0.5 — concurrency guard (§4 / Q1): acquire `<root>/.block-agent/agent.lock`
  *   (O_EXCL, pid inside; realpathSync(root) first to defeat a symlink alias). A second
  *   process pointed at the SAME root is REFUSED (it prints the holder pid); a stale lock
- *   (holder pid no longer alive) is preempted. Released on process exit.
+ *   (holder pid no longer alive) is preempted. Released on process exit. Liveness of the
+ *   holder pid is resolved Windows-safely (EPERM there is ambiguous — see isProcessAlive).
  *
  * Phase 1 — load `.env` from the root (loadDotenv writes process.env, file > env). The
  *   byte-identical branch: when root === cwd we call `loadDotenv()` with NO argument (the
@@ -30,6 +31,7 @@
  * `launch()` can read `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` from `process.env` env-only.
  */
 
+import { execFileSync } from 'node:child_process';
 import {
   closeSync,
   existsSync,
@@ -151,14 +153,68 @@ function readLockPid(lockPath: string): number | undefined {
   }
 }
 
-/** Is `pid` a live process? `kill(pid, 0)` probes without signaling (ESRCH = gone). */
-function isProcessAlive(pid: number): boolean {
+/**
+ * Injectable liveness probes — exported so tests can simulate the Windows EPERM ambiguity
+ * deterministically (a real protected/freed pid that answers signal-0 with EPERM cannot be
+ * minted on demand in CI). Defaults run the real probes.
+ */
+export interface LivenessProbes {
+  /** A `kill(pid, 0)`-equivalent signal-0 probe; throws an ErrnoException like process.kill. */
+  signalZero(pid: number): void;
+  /**
+   * The Windows EPERM ambiguity resolver: true = a process with this pid exists (default:
+   * the `tasklist` quoted-CSV pid match below). Only consulted on win32 when signal-0 said EPERM.
+   */
+  windowsEpermProbe(pid: number): boolean;
+  /** Whether the Windows EPERM path applies (default: `process.platform === 'win32'`). */
+  isWindows(): boolean;
+}
+
+/**
+ * Is `pid` a live process? `kill(pid, 0)` probes without signaling: success = alive;
+ * ESRCH = gone. EPERM is the subtle one (BUG-001):
+ *   - POSIX: the process exists but we may not signal it → alive.
+ *   - Windows: libuv maps ERROR_ACCESS_DENIED to EPERM — which a DEAD pid also produces
+ *     (a freed pid slot reused by a protected process, a not-fully-reaped zombie, …), so
+ *     EPERM there is AMBIGUOUS. Treating it as "alive" made a crashed holder's stale
+ *     agent.lock look held forever → the next start refused → Supervisor crash-looped the
+ *     instance. On win32 we therefore resolve the ambiguity with a `tasklist` probe before
+ *     trusting the lock as held; a dead holder's lock becomes preemptable again.
+ */
+export function isProcessAlive(pid: number, probes: Partial<LivenessProbes> = {}): boolean {
+  const signalZero = probes.signalZero ?? ((p: number) => process.kill(p, 0));
+  const isWindows = probes.isWindows ?? (() => process.platform === 'win32');
+  const windowsEpermProbe = probes.windowsEpermProbe ?? windowsPidExists;
   try {
-    process.kill(pid, 0);
+    signalZero(pid);
     return true;
   } catch (err) {
-    // EPERM means it exists but we cannot signal it (still alive); ESRCH means it is gone.
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
+    if ((err as NodeJS.ErrnoException).code === 'EPERM') {
+      return isWindows() ? windowsEpermProbe(pid) : true;
+    }
+    // ESRCH (and anything unexpected) = gone.
+    return false;
+  }
+}
+
+/**
+ * Windows secondary existence probe (BUG-001): `tasklist /FI "PID eq N" /FO CSV /NH` lists the
+ * process if it exists. CSV quotes every field (`"node.exe","8668","Console",…`), so matching
+ * the QUOTED pid cannot substring-hit a longer pid (`"866"` never matches inside `"1866"`),
+ * and the localized "no tasks" notice never contains a quoted pid. If the probe itself fails
+ * (tasklist missing / timeout), answer CONSERVATIVELY true (alive) — refusing to preempt a
+ * maybe-live holder is safe; preempting a live one is data corruption.
+ */
+function windowsPidExists(pid: number): boolean {
+  try {
+    const out = execFileSync('tasklist.exe', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    return out.includes(`"${pid}"`);
+  } catch {
+    return true;
   }
 }
 

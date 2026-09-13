@@ -16,11 +16,12 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { bootstrap, BootstrapError } from '../src/bootstrap.js';
+import { bootstrap, BootstrapError, isProcessAlive } from '../src/bootstrap.js';
 
 const EMPTY_ENV: NodeJS.ProcessEnv = {};
 
@@ -152,5 +153,104 @@ describe('bootstrap — single-root concurrency lock (§4 / Q1)', () => {
     // bootstrap should treat it as stale and take over rather than refuse.
     const { root } = boot(['--root-dir', dir]);
     expect(root).toBe(dir);
+  });
+
+  // BUG-001 regression: on Windows a dead pid can answer signal-0 with EPERM (libuv maps
+  // ERROR_ACCESS_DENIED to EPERM for freed/reused pid slots). The old isProcessAlive treated
+  // EPERM as "alive", so a crashed holder's lock looked held forever → the Supervisor
+  // crash-looped the instance. The ambiguity must be RESOLVED (secondary probe), not trusted.
+  it('preempts a stale lock held by a genuinely-exited pid (Windows EPERM shape)', () => {
+    // Mint a pid that provably exited (spawnSync waits for the child to die). On Windows this
+    // is exactly the July-crash shape: the lock names a pid whose process object is gone.
+    const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 15_000 });
+    expect(dead.status).toBe(0);
+    const deadPid = dead.pid!;
+    expect(deadPid).toBeGreaterThan(0);
+    mkdirSync(join(dir, '.block-agent'), { recursive: true });
+    writeFileSync(join(dir, '.block-agent', 'agent.lock'), String(deadPid), 'utf8');
+    // bootstrap must resolve liveness to "gone" (whatever errno signal-0 produced) and preempt.
+    const { root } = boot(['--root-dir', dir]);
+    expect(root).toBe(dir);
+  });
+});
+
+// ============================================================================
+// isProcessAlive — holder-pid liveness semantics (BUG-001). The EPERM-on-Windows ambiguity
+// is exercised through the injectable probes (a real EPERM-ing dead pid cannot be minted
+// deterministically in CI): the function must resolve EPERM via the secondary probe on
+// win32, and preserve the POSIX meaning (EPERM = alive) everywhere else.
+// ============================================================================
+
+describe('isProcessAlive (holder-pid liveness)', () => {
+  /** An ErrnoException-shaped throw for a signal-0 probe. */
+  const errno = (code: string): never => {
+    throw Object.assign(new Error(`probe failed: ${code}`), { code });
+  };
+
+  it('success → alive (own pid, real probes)', () => {
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it('ESRCH → dead (real probes, a provably-exited child)', () => {
+    const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 15_000 });
+    expect(dead.status).toBe(0);
+    // If the pid got instantly reused by a live process this can flake to true; retry a few
+    // times with fresh pids so the assertion is about semantics, not pid-reuse luck.
+    let sawDead = false;
+    for (let i = 0; i < 3 && !sawDead; i++) {
+      const d = i === 0 ? dead : spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 15_000 });
+      if (!isProcessAlive(d.pid!)) sawDead = true;
+    }
+    expect(sawDead).toBe(true);
+  });
+
+  it('POSIX: EPERM means alive (exists but unsignalable) — no secondary probe', () => {
+    expect(
+      isProcessAlive(123, {
+        signalZero: () => errno('EPERM'),
+        isWindows: () => false,
+        windowsEpermProbe: () => false, // must NOT be consulted off-Windows
+      }),
+    ).toBe(true);
+  });
+
+  it('Windows: EPERM resolved via the secondary probe — dead → preemptable (BUG-001)', () => {
+    expect(
+      isProcessAlive(123, {
+        signalZero: () => errno('EPERM'),
+        isWindows: () => true,
+        windowsEpermProbe: () => false,
+      }),
+    ).toBe(false);
+  });
+
+  it('Windows: EPERM resolved via the secondary probe — alive → still held', () => {
+    expect(
+      isProcessAlive(123, {
+        signalZero: () => errno('EPERM'),
+        isWindows: () => true,
+        windowsEpermProbe: () => true,
+      }),
+    ).toBe(true);
+  });
+
+  it('unexpected errno → dead (never wedges the lock)', () => {
+    expect(
+      isProcessAlive(123, { signalZero: () => errno('EINVAL') }),
+    ).toBe(false);
+  });
+
+  // The REAL Windows secondary probe (tasklist), run only on Windows: a live pid exists, a
+  // freshly-exited pid does not. This pins the probe the injected tests above stand in for.
+  it.runIf(process.platform === 'win32')('windowsPidExists via tasklist: live vs exited pid', () => {
+    // A live pid: this very process.
+    expect(
+      isProcessAlive(process.pid, { signalZero: () => errno('EPERM'), isWindows: () => true }),
+    ).toBe(true);
+    // An exited pid: the tasklist lookup must not find it (and must not substring-match).
+    const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { timeout: 15_000 });
+    expect(
+      isProcessAlive(dead.pid!, { signalZero: () => errno('EPERM'), isWindows: () => true }),
+    ).toBe(false);
   });
 });
