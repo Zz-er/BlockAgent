@@ -1717,6 +1717,16 @@ export class ImProxyApp {
         app.ctx = ctx as AppContext<ImProxyState>;
         // First screen + WS subscribe (best-effort; degrades if the service is down).
         await app.bootstrap();
+        // BUG-004: a POLLING client (org mode) must resume polling from the POST-backfill
+        // consumed positions, not `since=0`. Seeding AFTER bootstrap (not from the raw
+        // restoredCursors) also covers the fresh-boot case, where bootstrap has just walked
+        // every conversation up to latest — otherwise the first poll would re-deliver the
+        // whole history as "new" frames and wake the turn on stale messages at every start.
+        // A conversation first seen by the poller AFTER this point still starts at 0 once
+        // (one bounded catch-up), matching the discovery fold semantics.
+        app.client.seedCursors?.(
+          new Map(ctx.state.conversations.map((c) => [c.id, c.consumed_seq] as const)),
+        );
         app.unsubscribe = app.client.subscribe((frame) => app.onFrame(frame));
       },
       async on_uninstall() {

@@ -63,6 +63,15 @@ export interface ImClientApi {
    * coalesce + ingest on top of this raw frame feed (manifest.ts §4).
    */
   subscribe(onFrame: (frame: ImPushFrame) => void): () => void;
+  /**
+   * OPTIONAL polling-client seam (D2d / BUG-004): seed the per-conversation poll cursors
+   * from the host's durable/bootstrapped `consumed_seq` BEFORE `subscribe`, so the first
+   * poll resumes at the persisted position instead of replaying the whole history from
+   * `since=0` (which re-wakes the agent on stale messages at every start). Push-based
+   * clients (the WS ImClient — the server only pushes new frames) have no poll cursor and
+   * simply do not implement this.
+   */
+  seedCursors?(cursors: ReadonlyMap<string, number>): void;
   /** Graceful teardown — close the WS (on_uninstall; never deletes durable data, INV #5). */
   close(): void;
 }
@@ -234,5 +243,7 @@ export class OrganizationImClient implements ImClientApi {
   async removeMember(req: { conv: string; principal_id: string }): Promise<ImGroupMemberResponse> { return { conv: await this.request('DELETE', `/api/org/v1/collaboration/groups/${encodeURIComponent(req.conv)}/members/${encodeURIComponent(req.principal_id)}`) } as ImGroupMemberResponse; }
   async setOwner(req: { conv: string; owner_id: string }): Promise<ImGroupSetOwnerResponse> { return { conv: await this.request('PUT', `/api/org/v1/collaboration/groups/${encodeURIComponent(req.conv)}/owner`, { owner_id: req.owner_id }) } as ImGroupSetOwnerResponse; }
   subscribe(onFrame: (frame: ImPushFrame) => void): () => void { if (this.pollTimer !== null) return () => this.close(); const poll = async (): Promise<void> => { if (this.polling) return; this.polling = true; try { const { conversations } = await this.listConversations(); for (const conversation of conversations) { const since = this.cursors.get(conversation.id) ?? 0; const page = await this.history(conversation.id, since, 100); for (const msg of page.messages) onFrame({ type: 'message', conv: conversation.id, msg }); this.cursors.set(conversation.id, Math.max(since, page.latest_seq)); } } finally { this.polling = false; } }; void poll(); this.pollTimer = setInterval(() => void poll(), 2000); this.pollTimer.unref?.(); return () => this.close(); }
+  /** Seed the poll cursors from the host's consumed positions (BUG-004) — never moves one backwards. */
+  seedCursors(cursors: ReadonlyMap<string, number>): void { for (const [conversation, seq] of cursors) { const prior = this.cursors.get(conversation) ?? 0; if (seq > prior) this.cursors.set(conversation, seq); } }
   close(): void { if (this.pollTimer !== null) clearInterval(this.pollTimer); this.pollTimer = null; }
 }

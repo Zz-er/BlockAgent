@@ -1887,3 +1887,73 @@ class PollingFakeImClient extends FakeImClient {
   }
 }
 
+describe('BUG-004: poll cursors seeded from durable state before the first poll', () => {
+  let dir: string;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    dir = mkdtempSync(join(tmpdir(), 'im_proxy_pollease_'));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('restart: seeds the POST-backfill cursor (not the raw restored one), before subscribe', async () => {
+    // Pre-crash cursor at 50; bootstrap backfills 51–52 → consumed_seq 52. The poll must
+    // resume at 52 — seeding the RAW restored cursor (50) would re-deliver 51–52 as new.
+    new CursorStore(dir).append({ conv_id: 'c1', consumed_seq: 50 });
+    const client = new PollingFakeImClient();
+    client.conversations = [{ id: 'c1', kind: 'dm', members: ['alice'] }];
+    client.historyByConv.set('c1', [
+      wireMsg({ id: 'old', conv: 'c1', seq: 50, body: 'pre-crash' }),
+      wireMsg({ id: 'm51', conv: 'c1', seq: 51, body: 'missed-1' }),
+      wireMsg({ id: 'm52', conv: 'c1', seq: 52, body: 'missed-2' }),
+    ]);
+    const app = new ImProxyApp({ client, dir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    expect(client.seeded).toEqual(new Map([['c1', 52]]));
+    // Seed happens BEFORE subscribe (a subscribe-first poll would race the seeding).
+    expect(client.events).toEqual(['seed', 'subscribe']);
+  });
+
+  it('fresh boot: seeds each conversation at the position bootstrap advanced it to (no history replay)', async () => {
+    // No cursor file → fresh boot. bootstrap folds the pre-existing history (a first-see, no
+    // wake), leaving consumed_seq at latest. The poll must start AT latest — since=0 would
+    // replay the entire history as new frames and wake the agent on it (BUG-004).
+    const client = new PollingFakeImClient();
+    client.conversations = [
+      { id: 'c1', kind: 'dm', members: [] },
+      { id: 'c2', kind: 'dm', members: [] },
+    ];
+    client.historyByConv.set('c1', [wireMsg({ id: 'h1', conv: 'c1', seq: 1, body: 'old-1' }), wireMsg({ id: 'h2', conv: 'c1', seq: 2, body: 'old-2' })]);
+    client.historyByConv.set('c2', [wireMsg({ id: 'g1', conv: 'c2', seq: 7, body: 'old-c2' })]);
+    const app = new ImProxyApp({ client, dir });
+    const ctx = makeCtx(app, makeState());
+    await app.manifest().on_install!(ctx);
+
+    expect(client.seeded).toEqual(new Map([['c1', 2], ['c2', 7]]));
+    // And the fresh-boot no-wake ruling still holds (only the restart backfill wakes).
+    expect(ctx.wakes).toHaveLength(0);
+  });
+
+  it('a client without the optional seam (WS ImClient shape) installs unchanged', async () => {
+    const client = new FakeImClient(); // no seedCursors method
+    client.conversations = [{ id: 'c1', kind: 'dm', members: [] }];
+    const app = new ImProxyApp({ client, dir });
+    const ctx = makeCtx(app, makeState());
+    await expect(app.manifest().on_install!(ctx)).resolves.toBeUndefined();
+    expect(ctx.state.conversations.map((c) => c.id)).toEqual(['c1']);
+  });
+});
+
+// ============================================================================
+// BUG-006 — a self-mention decides the RENDER FOCUS of an ingest batch.
+//
+// shouldWakeForBatch wakes a group turn on a mention of self, but the fold used to aim the
+// focus at the batch's LATEST inbound message; under concurrent conversation traffic the
+// mention's conversation lost the focus, its body never entered im_proxy:chat (only the
+// focused conversation renders), and the agent — woken for the mention — ended the turn
+// silent. The mention (the wake REASON) now outranks recency for the focus.
+// ============================================================================
+
